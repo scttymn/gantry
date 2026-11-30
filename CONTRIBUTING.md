@@ -134,7 +134,7 @@ git config core.hooksPath .githooks
 ```
 
 The hook (`.githooks/pre-push`) runs every check for a push to `main` or with
-`GANTRY_CI_FULL=1`, and otherwise `bin/ci --changed` since the remote branch's
+`GANTRY_CI_FULL=1`, and otherwise `bin/ci --fast --changed` since the remote branch's
 commit, or `origin/main` for a new branch; it blocks the push when they fail.
 `bin/ci` checks the checkout, so the hook refuses a push of any commit
 but `HEAD`, or from a tree with changes or untracked files; a push that only
