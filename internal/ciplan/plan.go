@@ -64,7 +64,7 @@ type Run struct {
 
 var (
 	strictRun    = Run{"./devcheck", "^TestGantryPassesStrict$"}
-	docsRun      = Run{"./cmd/gantry", "^(TestDocsCommands|TestDocsCodeSpansCloseOnTheirLine)$"}
+	docsRun      = Run{"./cmd/gantry", "^(TestDocsCommands|TestDocsCodeSpansCloseOnTheirLine|TestTheDocsListWhatRunsEverything)$"}
 	benchFeedRun = Run{"./cmd/gantry", "^TestBenchFeedIsANewApp$"}
 	releaseRun   = Run{"./cmd/gantry", "^TestReleasePublishesBinstubAssets$"}
 )
