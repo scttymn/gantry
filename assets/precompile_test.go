@@ -134,3 +134,39 @@ func TestPrecompilePictures(t *testing.T) {
 		t.Error("the build's copies weren't found")
 	}
 }
+
+func TestPrecompileSkipsAlreadyMinified(t *testing.T) {
+	var alreadyMin strings.Builder
+	for i := range 300 {
+		alreadyMin.WriteString("export const v")
+		alreadyMin.WriteString(strings.Repeat("a", 1+i%3))
+		alreadyMin.WriteString(string(rune('0' + i%10)))
+		alreadyMin.WriteString("=")
+		alreadyMin.WriteString(string(rune('0' + i%10)))
+		alreadyMin.WriteString(";")
+	}
+	vendorBytes := []byte(alreadyMin.String())
+	if len(vendorBytes) < minShrinkSize {
+		t.Fatalf("fixture too small: %d", len(vendorBytes))
+	}
+	unminified := []byte(strings.Repeat("// comment line to remove\nexport function f() { return 1 + 2; }\n", 100))
+
+	src := fstest.MapFS{
+		"js/vendor/min.js": {Data: vendorBytes},
+		"js/app.js":        {Data: unminified},
+	}
+	a, err := New(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if _, err := a.Precompile(context.Background(), dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "js", sourceHash(vendorBytes)+".js")); err == nil {
+		t.Error("already-minified vendor bundle wrote a redundant built/js copy")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "js", sourceHash(unminified)+".js")); err != nil {
+		t.Errorf("unminified script missing built/js copy: %v", err)
+	}
+}
