@@ -1,9 +1,9 @@
 # Shop: notes for agents
 
-A [Gantry](https://github.com/scttymn/gantry) app on Postgres. It was made with Gantry v0.18.0; `go.mod` says which version it uses now. Read the docs for that version, not `main`, which may describe newer features:
+A [Gantry](https://github.com/scttymn/gantry) app on Postgres. It was made with Gantry v0.18.1; `go.mod` says which version it uses now. Read the docs for that version, not `main`, which may describe newer features:
 
-- [Building an app with Gantry](https://github.com/scttymn/gantry/blob/v0.18.0/docs/agents.md): the order of work and how to verify it
-- [Gantry Strict](https://github.com/scttymn/gantry/blob/v0.18.0/docs/strict.md): what `bin/gantry check` enforces, and why
+- [Building an app with Gantry](https://github.com/scttymn/gantry/blob/v0.18.1/docs/agents.md): the order of work and how to verify it
+- [Gantry Strict](https://github.com/scttymn/gantry/blob/v0.18.1/docs/strict.md): what `bin/gantry check` enforces, and why
 
 After raising Gantry in `go.mod`, read them at the new version's tag.
 
