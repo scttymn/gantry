@@ -25,6 +25,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"io/fs"
 	"mime"
 	"net/http"
@@ -44,30 +45,47 @@ import (
 const Year = 31556952
 
 type asset struct {
-	body        []byte
+	body        []byte // populated only for transformed in-memory assets (CSS, Styles bundles)
+	fsPath      string // path inside Assets.fsys when uncompressed bytes stay in fsys
+	size        int64
 	gzipped     []byte
 	digested    string
 	contentType string
 }
 
+type builtCopy struct {
+	fsPath string
+	size   int64
+}
+
 // Assets is an app's files, digested.
 type Assets struct {
+	fsys     fs.FS
 	byName   map[string]*asset
 	byDigest map[string]*asset
 	public   map[string]*asset
 	images   *Images
-	copies   map[string]map[string][]byte
-	minified map[string][]byte
-	sources  map[string][]byte
+	copies   map[string]map[string]builtCopy
 }
 
 var cssURL = regexp.MustCompile(`url\(\s*["']?([^"')]+?)["']?\s*\)`)
 
+type pendingFile struct {
+	name, fsPath string
+}
+
 // New reads every file in fsys (see the package doc). Two files with the
 // same name under different top folders are an error.
 func New(fsys fs.FS) (*Assets, error) {
-	a := &Assets{byName: map[string]*asset{}, byDigest: map[string]*asset{}, public: map[string]*asset{}, copies: map[string]map[string][]byte{}, minified: map[string][]byte{}, sources: map[string][]byte{}}
-	var css []string
+	a := &Assets{
+		fsys:     fsys,
+		byName:   map[string]*asset{},
+		byDigest: map[string]*asset{},
+		public:   map[string]*asset{},
+		copies:   map[string]map[string]builtCopy{},
+	}
+	minified := map[string]string{}
+	var css, js []pendingFile
 	err := fs.WalkDir(fsys, ".", func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() || strings.HasPrefix(path.Base(p), ".") {
 			return err
@@ -76,59 +94,79 @@ func New(fsys fs.FS) (*Assets, error) {
 		if !ok {
 			return nil
 		}
-		body, err := fs.ReadFile(fsys, p)
-		if err != nil {
-			return err
-		}
 		if top == "public" {
-			a.public[name] = a.digest(name, body)
+			f, err := a.digestFromFS(name, p)
+			if err != nil {
+				return err
+			}
+			a.public[name] = f
 			return nil
 		}
 		if top == "built" {
 			kind, rest, _ := strings.Cut(name, "/")
 			switch key, copyName, ok := strings.Cut(rest, "/"); {
 			case kind == "images" && ok && !strings.Contains(copyName, "/"):
-				if a.copies[key] == nil {
-					a.copies[key] = map[string][]byte{}
+				info, err := d.Info()
+				if err != nil {
+					return err
 				}
-				a.copies[key][copyName] = body
+				if a.copies[key] == nil {
+					a.copies[key] = map[string]builtCopy{}
+				}
+				a.copies[key][copyName] = builtCopy{fsPath: p, size: info.Size()}
 			case kind == "js" && !ok:
-				a.minified[strings.TrimSuffix(rest, ".js")] = body
+				minified[strings.TrimSuffix(rest, ".js")] = p
 			}
 			return nil
 		}
 		if _, dup := a.byName[name]; dup {
 			return fmt.Errorf("assets: two files named %s", name)
 		}
-		a.byName[name] = &asset{body: body}
-		if path.Ext(name) == ".css" {
-			css = append(css, name)
+		switch path.Ext(name) {
+		case ".css":
+			a.byName[name] = &asset{fsPath: p}
+			css = append(css, pendingFile{name: name, fsPath: p})
+		case ".js":
+			a.byName[name] = &asset{fsPath: p}
+			js = append(js, pendingFile{name: name, fsPath: p})
+		default:
+			f, err := a.digestFromFS(name, p)
+			if err != nil {
+				return err
+			}
+			a.byName[name] = f
+			a.byDigest[f.digested] = f
 		}
 		return nil
 	})
 	if err != nil {
 		return nil, err
 	}
-	for name, f := range a.byName {
-		switch path.Ext(name) {
-		case ".css":
-		case ".js":
-			body := f.body
-			a.sources[name] = body
-			if min, ok := a.minified[sourceHash(body)]; ok {
-				body = min
-			}
-			*f = *a.digest(name, body)
-		default:
-			*f = *a.digest(name, f.body)
+	for _, entry := range js {
+		sum, _, err := hashFile(fsys, entry.fsPath)
+		if err != nil {
+			return nil, err
 		}
+		servePath := entry.fsPath
+		if minPath, ok := minified[hex.EncodeToString(sum[:])[:16]]; ok {
+			servePath = minPath
+		}
+		f, err := a.digestFromFS(entry.name, servePath)
+		if err != nil {
+			return nil, err
+		}
+		a.byName[entry.name] = f
+		a.byDigest[f.digested] = f
 	}
-	sort.Strings(css)
+	sort.Slice(css, func(i, j int) bool { return css[i].name < css[j].name })
 	minifier := minify.New()
 	minifier.AddFunc("text/css", cssmin.Minify)
-	for _, name := range css {
-		f := a.byName[name]
-		body := cssURL.ReplaceAllFunc(f.body, func(m []byte) []byte {
+	for _, entry := range css {
+		raw, err := fs.ReadFile(fsys, entry.fsPath)
+		if err != nil {
+			return nil, err
+		}
+		body := cssURL.ReplaceAllFunc(raw, func(m []byte) []byte {
 			ref := strings.TrimPrefix(string(cssURL.FindSubmatch(m)[1]), "/")
 			if target, ok := a.byName[ref]; ok && target.digested != "" {
 				return []byte(`url("/assets/` + target.digested + `")`)
@@ -137,9 +175,11 @@ func New(fsys fs.FS) (*Assets, error) {
 		})
 		min, err := minifier.Bytes("text/css", body)
 		if err != nil {
-			return nil, fmt.Errorf("assets: minify %s: %w", name, err)
+			return nil, fmt.Errorf("assets: minify %s: %w", entry.name, err)
 		}
-		*f = *a.digest(name, min)
+		f := a.digestBytes(entry.name, min)
+		a.byName[entry.name] = f
+		a.byDigest[f.digested] = f
 	}
 	return a, nil
 }
@@ -154,19 +194,84 @@ func MustNew(fsys fs.FS) *Assets {
 	return a
 }
 
-func (a *Assets) digest(name string, body []byte) *asset {
+func contentTypeFor(ext string) string {
+	if ext == ".woff2" {
+		return "font/woff2"
+	}
+	return mime.TypeByExtension(ext)
+}
+
+func hashFile(fsys fs.FS, p string) (sum [sha256.Size]byte, size int64, err error) {
+	f, err := fsys.Open(p)
+	if err != nil {
+		return sum, 0, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	size, err = io.Copy(h, f)
+	if err != nil {
+		return sum, 0, err
+	}
+	h.Sum(sum[:0])
+	return sum, size, nil
+}
+
+func (a *Assets) digestFromFS(name, fsPath string) (*asset, error) {
+	ext := path.Ext(name)
+	ct := contentTypeFor(ext)
+	var sum [sha256.Size]byte
+	var size int64
+	var gz []byte
+	if compress.Compressible(ct) {
+		body, err := fs.ReadFile(a.fsys, fsPath)
+		if err != nil {
+			return nil, err
+		}
+		sum = sha256.Sum256(body)
+		size = int64(len(body))
+		gz = compress.Bytes(body)
+	} else {
+		var err error
+		sum, size, err = hashFile(a.fsys, fsPath)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return &asset{
+		fsPath:      fsPath,
+		size:        size,
+		gzipped:     gz,
+		digested:    strings.TrimSuffix(name, ext) + "-" + hex.EncodeToString(sum[:])[:8] + ext,
+		contentType: ct,
+	}, nil
+}
+
+func (a *Assets) digestBytes(name string, body []byte) *asset {
 	sum := sha256.Sum256(body)
 	ext := path.Ext(name)
-	f := &asset{body: body, digested: strings.TrimSuffix(name, ext) + "-" + hex.EncodeToString(sum[:])[:8] + ext}
-	f.contentType = mime.TypeByExtension(ext)
-	if ext == ".woff2" {
-		f.contentType = "font/woff2"
+	ct := contentTypeFor(ext)
+	var gz []byte
+	if compress.Compressible(ct) {
+		gz = compress.Bytes(body)
 	}
-	if compress.Compressible(f.contentType) {
-		f.gzipped = compress.Bytes(body)
+	return &asset{
+		body:        body,
+		size:        int64(len(body)),
+		gzipped:     gz,
+		digested:    strings.TrimSuffix(name, ext) + "-" + hex.EncodeToString(sum[:])[:8] + ext,
+		contentType: ct,
 	}
-	a.byDigest[f.digested] = f
-	return f
+}
+
+func (a *Assets) readAsset(f *asset) []byte {
+	if f.body != nil {
+		return f.body
+	}
+	body, err := fs.ReadFile(a.fsys, f.fsPath)
+	if err != nil {
+		panic(fmt.Sprintf("assets: read %s: %v", f.fsPath, err))
+	}
+	return body
 }
 
 // Path is an asset's URL, "/assets/site-1a2b3c4d.css". An unknown name is a
@@ -186,7 +291,7 @@ func (a *Assets) Read(name string) []byte {
 	if !ok {
 		panic("no asset " + name)
 	}
-	return f.body
+	return a.readAsset(f)
 }
 
 // PublicPath is a root file's URL with a version of its content:
@@ -208,7 +313,7 @@ func (a *Assets) Public(name string) ([]byte, bool) {
 	if !ok {
 		return nil, false
 	}
-	return f.body, true
+	return a.readAsset(f), true
 }
 
 // Handler serves /assets/<digested name>. Anything else is 404.
@@ -219,7 +324,7 @@ func (a *Assets) Handler() http.Handler {
 			http.NotFound(w, r)
 			return
 		}
-		serve(w, r, f)
+		a.serve(w, r, f)
 	})
 }
 
@@ -232,7 +337,7 @@ func (a *Assets) PublicHandler() http.Handler {
 			http.NotFound(w, r)
 			return
 		}
-		serve(w, r, f)
+		a.serve(w, r, f)
 	})
 }
 
@@ -258,23 +363,46 @@ func (a *Assets) Routes(mount func(pattern string, h http.Handler)) {
 	}
 }
 
-func serve(w http.ResponseWriter, r *http.Request, f *asset) {
+func (a *Assets) serve(w http.ResponseWriter, r *http.Request, f *asset) {
 	h := w.Header()
 	h.Set("Content-Type", f.contentType)
 	h.Set("Cache-Control", "public, max-age="+strconv.Itoa(Year)+", immutable")
-	body := f.body
 	if f.gzipped != nil {
 		h.Add("Vary", "Accept-Encoding")
 		if compress.Accepts(r) && r.Header.Get("Range") == "" {
 			h.Set("Content-Encoding", "gzip")
-			body = f.gzipped
+			h.Set("Content-Length", strconv.Itoa(len(f.gzipped)))
+			if r.Method == http.MethodHead {
+				return
+			}
+			w.Write(f.gzipped)
+			return
 		}
 	}
-	h.Set("Content-Length", strconv.Itoa(len(body)))
-	if r.Method == http.MethodHead {
+	if f.body != nil {
+		h.Set("Content-Length", strconv.Itoa(len(f.body)))
+		if r.Method == http.MethodHead {
+			return
+		}
+		w.Write(f.body)
 		return
 	}
-	w.Write(body)
+	a.serveFS(w, r, f.fsPath, f.size)
+}
+
+func (a *Assets) serveFS(w http.ResponseWriter, r *http.Request, fsPath string, size int64) {
+	if r.Method == http.MethodHead {
+		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+		return
+	}
+	file, err := a.fsys.Open(fsPath)
+	if err != nil {
+		http.Error(w, "asset read error", http.StatusInternalServerError)
+		return
+	}
+	defer file.Close()
+	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+	_, _ = io.Copy(w, file) // client gone, like ResponseWriter.Write
 }
 
 func sourceHash(body []byte) string {

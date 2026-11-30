@@ -233,3 +233,91 @@ func TestPublic(t *testing.T) {
 		t.Error("an asset outside public/ read as a public file")
 	}
 }
+
+func TestAssetsLeanHeapAndHead(t *testing.T) {
+	bigBin := bytes.Repeat([]byte{0x89, 'P', 'N', 'G', 1, 2, 3, 4}, 8<<10) // 64 KiB
+	bigJS := []byte(strings.Repeat("export const x = 'hello world';\n", 2<<10))
+	fsys := fstest.MapFS{
+		"fonts/big.woff2":                     {Data: bigBin},
+		"public/big.png":                      {Data: bigBin},
+		"js/app.js":                           {Data: bigJS},
+		"css/site.css":                        {Data: []byte("body { color: red; }\n")},
+		"built/images/hero-12345678/160.webp": {Data: bigBin},
+	}
+	a, err := New(fsys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Binary assets, public assets, and JS keep no uncompressed body copy on the heap.
+	if a.byName["big.woff2"].body != nil || a.byName["big.woff2"].gzipped != nil {
+		t.Error("binary font retained heap bytes")
+	}
+	if a.public["big.png"].body != nil || a.public["big.png"].gzipped != nil {
+		t.Error("binary public file retained heap bytes")
+	}
+	if a.byName["app.js"].body != nil || a.byName["app.js"].gzipped == nil {
+		t.Error("js asset should retain only pre-gzipped bytes on heap")
+	}
+	if cp := a.copies["hero-12345678"]["160.webp"]; cp.size != int64(len(bigBin)) || cp.fsPath == "" {
+		t.Errorf("built image copy metadata wrong: %+v", cp)
+	}
+
+	// Verify HEAD and GET return exact Content-Length and bodies.
+	h := a.Handler()
+	for _, tc := range []struct {
+		url      string
+		enc      string
+		wantSize int
+	}{
+		{a.Path("big.woff2"), "", len(bigBin)},
+		{a.Path("app.js"), "", len(bigJS)},
+		{a.Path("app.js"), "gzip", len(a.byName["app.js"].gzipped)},
+		{a.Path("site.css"), "", len(a.Read("site.css"))},
+	} {
+		req := httptest.NewRequest(http.MethodHead, tc.url, nil)
+		if tc.enc != "" {
+			req.Header.Set("Accept-Encoding", tc.enc)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != 200 || rec.Body.Len() != 0 || rec.Header().Get("Content-Length") != strconv.Itoa(tc.wantSize) {
+			t.Errorf("HEAD %s (%s): code=%d len=%d cl=%s want=%d", tc.url, tc.enc, rec.Code, rec.Body.Len(), rec.Header().Get("Content-Length"), tc.wantSize)
+		}
+	}
+	if got := get(t, h, a.Path("big.woff2")).Body.Bytes(); !bytes.Equal(got, bigBin) {
+		t.Errorf("streamed binary mismatch: got %d bytes, want %d", len(got), len(bigBin))
+	}
+}
+
+func BenchmarkAssetsNew(b *testing.B) {
+	bigBin := bytes.Repeat([]byte{0x55}, 256<<10)
+	bigJS := []byte(strings.Repeat("export function f(x){return x+1}\n", 2<<10))
+	fsys := fstest.MapFS{
+		"fonts/inter.woff2":                     {Data: bigBin},
+		"public/icon.png":                       {Data: bigBin},
+		"js/app.js":                             {Data: bigJS},
+		"css/site.css":                          {Data: []byte("body { color: #111; margin: 0; }\n")},
+		"built/images/hero-12345678/720w.webp":  {Data: bigBin},
+		"built/images/hero-12345678/720w.avif":  {Data: bigBin},
+		"built/images/hero-12345678/1440w.webp": {Data: bigBin},
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := New(fsys); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkAssetsServeGzip(b *testing.B) {
+	bigJS := []byte(strings.Repeat("export function f(x){return x+1}\n", 2<<10))
+	a := MustNew(fstest.MapFS{"js/app.js": {Data: bigJS}})
+	h := a.Handler()
+	req := httptest.NewRequest(http.MethodGet, a.Path("app.js"), nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	b.ReportAllocs()
+	for b.Loop() {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+	}
+}
