@@ -235,7 +235,7 @@ func TestPublic(t *testing.T) {
 }
 
 func TestAssetsLeanHeapAndHead(t *testing.T) {
-	bigBin := bytes.Repeat([]byte{0x89, 'P', 'N', 'G', 1, 2, 3, 4}, 8<<10) // 64 KiB
+	bigBin := bytes.Repeat([]byte{0x89, 'P', 'N', 'G', 1, 2, 3, 4}, 8<<10)
 	bigJS := []byte(strings.Repeat("export const x = 'hello world';\n", 2<<10))
 	fsys := fstest.MapFS{
 		"fonts/big.woff2":                     {Data: bigBin},
@@ -248,7 +248,6 @@ func TestAssetsLeanHeapAndHead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Binary assets, public assets, and JS keep no uncompressed body copy on the heap.
 	if a.byName["big.woff2"].body != nil || a.byName["big.woff2"].gzipped != nil {
 		t.Error("binary font retained heap bytes")
 	}
@@ -262,7 +261,6 @@ func TestAssetsLeanHeapAndHead(t *testing.T) {
 		t.Errorf("built image copy metadata wrong: %+v", cp)
 	}
 
-	// Verify HEAD and GET return exact Content-Length and bodies.
 	h := a.Handler()
 	for _, tc := range []struct {
 		url      string

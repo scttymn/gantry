@@ -136,7 +136,6 @@ func TestPrecompilePictures(t *testing.T) {
 }
 
 func TestPrecompileSkipsAlreadyMinified(t *testing.T) {
-	// An already-minified vendor bundle >= 4KB should not emit a duplicate copy into built/js.
 	var alreadyMin strings.Builder
 	for i := range 300 {
 		alreadyMin.WriteString("export const v")
@@ -150,7 +149,6 @@ func TestPrecompileSkipsAlreadyMinified(t *testing.T) {
 	if len(vendorBytes) < minShrinkSize {
 		t.Fatalf("fixture too small: %d", len(vendorBytes))
 	}
-	// An unminified script >= 4KB with comments and indentation should still be minified.
 	unminified := []byte(strings.Repeat("// comment line to remove\nexport function f() { return 1 + 2; }\n", 100))
 
 	src := fstest.MapFS{

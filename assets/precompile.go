@@ -13,8 +13,6 @@ import (
 	jsmin "github.com/tdewolff/minify/v2/js"
 )
 
-// minShrinkSize is the threshold above which already-minified scripts (less
-// than 2% reduction) skip writing a redundant built/js/ copy.
 const minShrinkSize = 4 << 10
 
 // Precompile is what the build does to the assets before go build embeds

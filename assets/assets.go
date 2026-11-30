@@ -45,8 +45,8 @@ import (
 const Year = 31556952
 
 type asset struct {
-	body        []byte // populated only for transformed in-memory assets (CSS, Styles bundles)
-	fsPath      string // path inside Assets.fsys when uncompressed bytes stay in fsys
+	body        []byte
+	fsPath      string
 	size        int64
 	gzipped     []byte
 	digested    string
@@ -402,7 +402,7 @@ func (a *Assets) serveFS(w http.ResponseWriter, r *http.Request, fsPath string, 
 	}
 	defer file.Close()
 	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
-	_, _ = io.Copy(w, file) // client gone, like ResponseWriter.Write
+	_, _ = io.Copy(w, file)
 }
 
 func sourceHash(body []byte) string {
