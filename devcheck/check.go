@@ -118,7 +118,7 @@ func ScanWithRules(root string, rules []Rule) ([]Warning, error) {
 		}
 		if entry.IsDir() {
 			switch entry.Name() {
-			case ".git", ".gantry", ".cache", "node_modules", "vendor", "built", "testdata":
+			case ".git", ".gantry", ".houston", ".cache", "node_modules", "vendor", "built", "testdata":
 				return filepath.SkipDir
 			}
 			return nil

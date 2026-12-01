@@ -102,6 +102,10 @@ if [ "$repo" != scttymn/gantry ] || [ "$workflow" != scttymn/gantry/.github/work
 	echo "Error: not signed by gantry's release workflow" >&2
 	exit 1
 fi
+case $bundle in
+*.json | *.jsonl) ;;
+*) echo "Error: bundle file extension not supported, must be json or jsonl" >&2; exit 1 ;;
+esac
 sum=$( (sha256sum "$file" 2>/dev/null || shasum -a 256 "$file") | awk '{print $1}')
 grep -qx "$sum $ref" "$bundle" || { echo "Error: no attestation for sha256:$sum at $ref" >&2; exit 1; }
 `)
