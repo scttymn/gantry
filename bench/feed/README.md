@@ -18,6 +18,8 @@ bin/gantry verify          # each feature in test/features.yaml, visited as each
 bin/gantry console         # sqlite3 on the dev database
 ```
 
+Every `git push` runs `bin/gantry check --strict` and `bin/gantry test` first (`.githooks/pre-push`), and stops when either fails; `git push --no-verify` skips them. In a fresh clone, run `bin/gantry hooks install` once to turn it on.
+
 ## Guide for agents
 
 Start with [AGENTS.md](AGENTS.md): the checks to run, and Gantry's guide for agents at this app's version.

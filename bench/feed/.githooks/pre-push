@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+
+cd "$(git rev-parse --show-toplevel)"
+
+echo "pre-push: bin/gantry check --strict" >&2
+bin/gantry check --strict </dev/null
+
+echo "pre-push: bin/gantry test (the test stage a deploy runs)" >&2
+bin/gantry test </dev/null

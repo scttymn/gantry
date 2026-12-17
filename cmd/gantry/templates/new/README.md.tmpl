@@ -12,6 +12,10 @@ bin/gantry routes          # every route, from the app's router (--json for tool
 bin/gantry verify          # each feature in test/features.yaml, visited as each role
 bin/gantry console         # {{if .Postgres}}psql{{else}}sqlite3{{end}} on the dev database
 ```
+{{- if not .InModule}}
+
+Every `git push` runs `bin/gantry check --strict` and `bin/gantry test` first (`.githooks/pre-push`), and stops when either fails; `git push --no-verify` skips them. In a fresh clone, run `bin/gantry hooks install` once to turn it on.
+{{- end}}
 
 ## Guide for agents
 

@@ -27,6 +27,7 @@ func TestUsage(t *testing.T) {
 		"gantry test [ARGS...] [--base REF] [--changed] [--local]",
 		"gantry g features [--local]",
 		"gantry secret ",
+		"gantry hooks install ",
 		"gantry dev|",
 	} {
 		if !strings.Contains(help, want) {
@@ -65,6 +66,8 @@ func TestUsage(t *testing.T) {
 		{[]string{"g", "api-tokens", "--prefixes", "x_"}, []string{"usage: gantry g api-tokens [--prefix PREFIX_]"}},
 		{[]string{"importmap", "pin"}, []string{"usage: gantry importmap pin|unpin PACKAGE[@VERSION]..."}},
 		{[]string{"secret", "32"}, []string{"takes no arguments", "usage: gantry secret"}},
+		{[]string{"hooks"}, []string{"usage: gantry hooks install"}},
+		{[]string{"hooks", "install", "pre-push"}, []string{"usage: gantry hooks install"}},
 	} {
 		var out, errOut strings.Builder
 		code := run(tc.args, t.TempDir(), &out, &errOut)

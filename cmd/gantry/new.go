@@ -189,7 +189,7 @@ func newApp(root string, args []string, out, errOut io.Writer) error {
 		{houston, "exec", "go", "mod", "tidy"},
 	}
 	if !a.InModule {
-		steps = append(steps, []string{"git", "init", "-q"})
+		steps = append(steps, []string{"git", "init", "-q"}, []string{"git", "config", "core.hooksPath", hooksDir})
 	}
 	for _, step := range steps {
 		shown := strings.Join(append([]string{filepath.Base(step[0])}, step[1:]...), " ")
@@ -235,6 +235,11 @@ func writeApp(dir string, a NewApp) error {
 			out = ".github/workflows/ci.yml"
 		case "assets/built/gitkeep":
 			out = "assets/built/.gitkeep"
+		case "githooks/pre-push":
+			if a.InModule {
+				return nil
+			}
+			out = prePushHook
 		case "dockerignore":
 			if a.InModule {
 				return nil
@@ -335,7 +340,7 @@ func write(path string, body []byte) error {
 		}
 	}
 	mode := os.FileMode(0o644)
-	if strings.HasSuffix(path, "/bin/gantry") {
+	if strings.HasSuffix(path, "/bin/gantry") || strings.HasSuffix(filepath.ToSlash(path), "/"+prePushHook) {
 		mode = 0o755
 	}
 	return os.WriteFile(path, body, mode)
