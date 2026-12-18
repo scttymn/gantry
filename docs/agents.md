@@ -214,6 +214,15 @@ bin/gantry verify
 `check --strict`, `check --generated`, the test suite and `verify` are
 separate checks; an app's `.github/workflows/ci.yml`, which `gantry new`
 writes, runs all four on every pull request, the tests as `test --changed`.
+Its `.githooks/pre-push`, which `gantry new` writes and turns on, runs
+`check --strict` and the whole of `test` before every `git push`, and stops a
+push when either fails. `bin/gantry test` runs the test stage a deploy runs,
+with the assets built and minified as production has them, so it catches what
+a test of the raw sources misses. Don't push with `--no-verify` to get past a
+failure. An app made before it, or a fresh clone (git doesn't clone
+`core.hooksPath`), turns it on with `bin/gantry hooks install`, which writes
+the hook unless the app has one and sets
+`git config core.hooksPath .githooks`.
 `check --json` gives the findings
 to a tool with stable field names. A route you add needs a feature in
 `test/features.yaml`, or the tests fail: `bin/gantry g features` adds one for

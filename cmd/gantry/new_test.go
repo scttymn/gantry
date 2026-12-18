@@ -191,7 +191,7 @@ func TestNewCI(t *testing.T) {
 	if code, _, stderr := gantry(t, filepath.Join(root, "apps"), "new", "control", "--in-module", "--skip-houston"); code != 0 {
 		t.Fatal(stderr)
 	}
-	for _, absent := range []string{".github", ".golangci.yml"} {
+	for _, absent := range []string{".github", ".golangci.yml", ".githooks"} {
 		if _, err := os.Stat(filepath.Join(root, "apps", "control", absent)); err == nil {
 			t.Errorf("an app in a module has a %s of its own", absent)
 		}
@@ -263,6 +263,7 @@ func TestNewSteps(t *testing.T) {
 		{"shop", "houston", "exec", "templ", "generate"},
 		{"shop", "houston", "exec", "go", "mod", "tidy"},
 		{"shop", "git", "init", "-q"},
+		{"shop", "git", "config", "core.hooksPath", ".githooks"},
 	}
 	if code != 0 || !reflect.DeepEqual(*got, want) {
 		t.Fatalf("exit %d, ran %q\n%s", code, *got, stderr)
@@ -291,12 +292,14 @@ func TestNewHouston(t *testing.T) {
 		{"shop", "shop/.gantry/bin/houston", "exec", "templ", "generate"},
 		{"shop", "shop/.gantry/bin/houston", "exec", "go", "mod", "tidy"},
 		{"shop", "git", "init", "-q"},
+		{"shop", "git", "config", "core.hooksPath", ".githooks"},
 	}
 	onPath := [][]string{
 		{"shop", "houston", "init", "--name", "shop"},
 		{"shop", "houston", "exec", "templ", "generate"},
 		{"shop", "houston", "exec", "go", "mod", "tidy"},
 		{"shop", "git", "init", "-q"},
+		{"shop", "git", "config", "core.hooksPath", ".githooks"},
 	}
 	for _, c := range []struct {
 		found string

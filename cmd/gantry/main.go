@@ -59,6 +59,8 @@ var commands = []command{
 	{name: "verify", about: "visit each feature in test/features.yaml as each role", flags: func() *flag.FlagSet { fs, _, _, _, _, _ := verifyFlags(); return fs }, run: verify},
 	{name: "test", args: "[ARGS...]", about: "the tests, in Houston's test stack (--changed: only the packages a change affects)", flags: func() *flag.FlagSet { fs, _, _, _ := testFlags(); return fs }, run: testCommand,
 		help: "Without --local, --changed or --base, ARGS go to houston test: houston test --help lists them."},
+	{name: "hooks", args: "install", about: "a git pre-push hook that runs check --strict and test", run: hooksCommand,
+		help: "Writes .githooks/pre-push, unless the app has one, and sets git config core.hooksPath .githooks. git push --no-verify skips it."},
 	{name: "dev", houston: true, run: func(root string, args []string, _, errOut io.Writer) error {
 		if err := developmentCheck(root, nil, errOut); err != nil {
 			fmt.Fprintln(errOut, "gantry check:", err)

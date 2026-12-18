@@ -650,8 +650,8 @@ func TestPrePushHook(t *testing.T) {
 		wantArgs string
 	}{
 		{"HEAD, clean: bin/ci", false, "refs/heads/main " + head + " refs/heads/main " + zero + "\n", true, true, ""},
-		{"HEAD, incremental remote base: bin/ci --changed", false, "refs/heads/feat " + head + " refs/heads/feat " + first + "\n", true, true, "--changed " + first},
-		{"HEAD behind its remote branch (reset, force-pushed): not --changed from it", false, "refs/heads/feat " + head + " refs/heads/feat " + ahead + "\n", true, true, ""},
+		{"HEAD, incremental remote base: bin/ci --fast --changed", false, "refs/heads/feat " + head + " refs/heads/feat " + first + "\n", true, true, "--fast --changed " + first},
+		{"HEAD behind its remote branch (reset, force-pushed): not --changed from it", false, "refs/heads/feat " + head + " refs/heads/feat " + ahead + "\n", true, true, "--fast"},
 		{"HEAD to main, which has a commit: bin/ci", false, "refs/heads/main " + head + " refs/heads/main " + first + "\n", true, true, ""},
 		{"HEAD to a branch and main: bin/ci", false, "refs/heads/feat " + head + " refs/heads/feat " + first + "\nrefs/heads/main " + head + " refs/heads/main " + first + "\n", true, true, ""},
 		{"deletes only: nothing to check", true, "(delete) " + zero + " refs/heads/gone " + head + "\n", true, false, ""},

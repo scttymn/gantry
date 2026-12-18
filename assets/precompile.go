@@ -2,7 +2,9 @@ package assets
 
 import (
 	"context"
+	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -10,6 +12,8 @@ import (
 	"github.com/tdewolff/minify/v2"
 	jsmin "github.com/tdewolff/minify/v2/js"
 )
+
+const minShrinkSize = 4 << 10
 
 // Precompile is what the build does to the assets before go build embeds
 // them (Rails' assets:precompile), into dir (assets/built): each script
@@ -34,22 +38,42 @@ func (a *Assets) minifyScripts(dir string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
+	var paths []string
+	err := fs.WalkDir(a.fsys, ".", func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || strings.HasPrefix(path.Base(p), ".") {
+			return err
+		}
+		top, name, ok := strings.Cut(p, "/")
+		if !ok || top == "public" || top == "built" {
+			return nil
+		}
+		if path.Ext(name) == ".js" {
+			paths = append(paths, p)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	sort.Strings(paths)
 	m := minify.New()
 	m.AddFunc("text/javascript", jsmin.Minify)
 	keep := map[string]bool{}
-	names := make([]string, 0, len(a.sources))
-	for name := range a.sources {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	for _, name := range names {
-		src := a.sources[name]
+	for _, p := range paths {
+		src, err := fs.ReadFile(a.fsys, p)
+		if err != nil {
+			return err
+		}
+		origLen := len(src)
 		file := sourceHash(src) + ".js"
-		keep[file] = true
 		out, err := m.Bytes("text/javascript", src)
 		if err != nil {
 			continue
 		}
+		if len(out) >= origLen || (origLen >= minShrinkSize && len(out) >= origLen*98/100) {
+			continue
+		}
+		keep[file] = true
 		if err := os.WriteFile(filepath.Join(dir, file), out, 0o644); err != nil {
 			return err
 		}
