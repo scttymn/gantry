@@ -6,7 +6,7 @@ package pins
 
 const (
 	// Go is go.mod's go line, which a new app's go.mod and go.work have too.
-	Go = "1.27.4"
+	Go = "1.27.5"
 	// Templ is go.mod's templ, so an app generates with the one gantry builds with.
 	Templ = "v0.3.1118"
 	// GolangciLint is the golangci-lint release CI and generated apps' CI run.
@@ -14,7 +14,7 @@ const (
 	// GolangImage is the toolchain stage's base: gantry's (bin/go) and an app's.
 	// The images are tag@digest, the multi-arch index's: the digest is what's
 	// pulled. They're bumped by hand, with their copies (CONTRIBUTING.md).
-	GolangImage = "golang:1.27-bookworm@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea"
+	GolangImage = "golang:1.27-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f"
 	// SqlcImage is where the toolchain stage copies sqlc from.
 	SqlcImage = "sqlc/sqlc:1.31.1@sha256:70f53171d27b2424e9358869975455a6e955a5aa8e58a998a270a6e34e525537"
 	// PostgresImage is a Postgres app's database, and the workflows' for
