@@ -39,7 +39,7 @@ func installHooks(root string, out io.Writer) error {
 		return fmt.Errorf("the app isn't at the top of its git repository (%s): add bin/gantry check --strict and bin/gantry test, run in the app's folder, to that repository's pre-push hook instead", top)
 	}
 	hooksPath, _ := git(root, "config", "--get", "core.hooksPath")
-	if hooksPath != "" && !sameDir(underRoot(root, hooksPath), filepath.Join(root, hooksDir)) {
+	if hooksPath != "" && !sameDir(underRoot(top, hooksPath), filepath.Join(top, hooksDir)) {
 		return fmt.Errorf("git runs the hooks in %s (core.hooksPath), not %s: add bin/gantry check --strict and bin/gantry test to the pre-push hook there instead", hooksPath, hooksDir)
 	}
 	if hooksPath == "" {
@@ -52,10 +52,12 @@ func installHooks(root string, out io.Writer) error {
 		}
 	}
 
-	path := filepath.Join(root, filepath.FromSlash(prePushHook))
+	path := filepath.Join(top, filepath.FromSlash(prePushHook))
+	runnable := true
 	switch info, err := os.Stat(path); {
 	case err == nil && info.Mode()&0o111 == 0:
-		fmt.Fprintf(out, "  kept %s, which is there already, but it isn't executable, so git won't run it: chmod +x it\n", prePushHook)
+		runnable = false
+		fmt.Fprintf(out, "  kept %s, which is there already, but it isn't executable, so git won't run it\n", prePushHook)
 	case err == nil:
 		fmt.Fprintf(out, "  kept %s, which is there already\n", prePushHook)
 	case errors.Is(err, fs.ErrNotExist):
@@ -76,6 +78,10 @@ func installHooks(root string, out io.Writer) error {
 			return fmt.Errorf("git config core.hooksPath %s failed (%v)", hooksDir, err)
 		}
 	}
+	if !runnable {
+		fmt.Fprintf(out, "\nA git push checks nothing until %s is executable: chmod +x it and commit that. core.hooksPath is this clone's, so each clone runs bin/gantry hooks install once.\n", prePushHook)
+		return nil
+	}
 	fmt.Fprintf(out, "\nA git push now runs bin/gantry check --strict and bin/gantry test first, and stops when either fails; git push --no-verify skips them. Commit %s; core.hooksPath is this clone's, so each clone runs bin/gantry hooks install once.\n", prePushHook)
 	return nil
 }
@@ -88,17 +94,22 @@ func git(dir string, args ...string) (string, error) {
 }
 
 func sameDir(a, b string) bool {
-	resolve := func(p string) string {
-		abs, err := filepath.Abs(p)
-		if err != nil {
-			return p
-		}
-		if resolved, err := filepath.EvalSymlinks(abs); err == nil {
-			return resolved
-		}
-		return filepath.Clean(abs)
+	return realPath(a) == realPath(b)
+}
+
+func realPath(p string) string {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return p
 	}
-	return resolve(a) == resolve(b)
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved
+	}
+	parent := filepath.Dir(abs)
+	if parent == abs {
+		return abs
+	}
+	return filepath.Join(realPath(parent), filepath.Base(abs))
 }
 
 func underRoot(root, path string) string {

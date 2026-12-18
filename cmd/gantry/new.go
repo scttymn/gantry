@@ -340,7 +340,7 @@ func write(path string, body []byte) error {
 		}
 	}
 	mode := os.FileMode(0o644)
-	if strings.HasSuffix(path, "/bin/gantry") || strings.HasSuffix(filepath.ToSlash(path), "/"+prePushHook) {
+	if slashed := "/" + filepath.ToSlash(filepath.Clean(path)); strings.HasSuffix(slashed, "/bin/gantry") || strings.HasSuffix(slashed, "/"+prePushHook) {
 		mode = 0o755
 	}
 	return os.WriteFile(path, body, mode)

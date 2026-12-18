@@ -71,33 +71,81 @@ func TestNewWritesPrePushHook(t *testing.T) {
 	if got, _ := os.ReadFile(path); string(got) != string(scaffoldedHook(t)) {
 		t.Errorf("gantry new wrote\n%s\nwant the template", got)
 	}
+	ignore, _ := os.ReadFile(filepath.Join(root, "shop", ".dockerignore"))
+	if !strings.Contains("\n"+string(ignore), "\n.githooks\n") {
+		t.Errorf(".dockerignore doesn't leave out .githooks, so editing the hook rebuilds the image's COPY . . layer:\n%s", ignore)
+	}
 }
 
 func TestHooksInstall(t *testing.T) {
-	root := hooksApp(t)
-	code, out, stderr := gantry(t, root, "hooks", "install")
-	if code != 0 {
-		t.Fatalf("exit %d: %s", code, stderr)
-	}
-	path := filepath.Join(root, ".githooks", "pre-push")
-	info, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got, _ := os.ReadFile(path); string(got) != string(scaffoldedHook(t)) || info.Mode().Perm() != 0o755 {
-		t.Errorf("wrote %v\n%s\nwant gantry new's hook, executable", info.Mode().Perm(), got)
-	}
-	if got := hooksPathOf(t, root); got != ".githooks" {
-		t.Errorf("core.hooksPath is %q, want .githooks", got)
-	}
-	for _, want := range []string{"wrote .githooks/pre-push", "run git config core.hooksPath .githooks", "git push --no-verify", "each clone runs bin/gantry hooks install once"} {
-		if !strings.Contains(out, want) {
-			t.Errorf("no %q in\n%s", want, out)
-		}
-	}
+	for _, tc := range []struct {
+		name string
+		arg  func(t *testing.T, root string) string
+	}{
+		{"from a path", func(t *testing.T, root string) string { return root }},
+		{"from the app's folder, as bin/gantry runs it", func(t *testing.T, root string) string {
+			t.Chdir(root)
+			return "."
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := hooksApp(t)
+			arg := tc.arg(t, root)
+			code, out, stderr := gantry(t, arg, "hooks", "install")
+			if code != 0 {
+				t.Fatalf("exit %d: %s", code, stderr)
+			}
+			path := filepath.Join(root, ".githooks", "pre-push")
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := os.ReadFile(path); string(got) != string(scaffoldedHook(t)) || info.Mode().Perm() != 0o755 {
+				t.Errorf("wrote %v\n%s\nwant gantry new's hook, executable: git skips a hook it can't run", info.Mode().Perm(), got)
+			}
+			if got := hooksPathOf(t, root); got != ".githooks" {
+				t.Errorf("core.hooksPath is %q, want .githooks", got)
+			}
+			for _, want := range []string{"wrote .githooks/pre-push", "run git config core.hooksPath .githooks", "A git push now runs", "git push --no-verify", "each clone runs bin/gantry hooks install once"} {
+				if !strings.Contains(out, want) {
+					t.Errorf("no %q in\n%s", want, out)
+				}
+			}
 
-	if code, out, stderr := gantry(t, root, "hooks", "install"); code != 0 || !strings.Contains(out, "kept .githooks/pre-push") || strings.Contains(out, "run git config") {
-		t.Errorf("again: exit %d\n%s%s", code, out, stderr)
+			code, out, stderr = gantry(t, arg, "hooks", "install")
+			if code != 0 || !strings.Contains(out, "kept .githooks/pre-push, which is there already\n") || strings.Contains(out, "run git config") {
+				t.Errorf("again: exit %d\n%s%s", code, out, stderr)
+			}
+		})
+	}
+}
+
+func TestWriteMakesScriptsExecutable(t *testing.T) {
+	for path, want := range map[string]os.FileMode{
+		"bin/gantry":              0o755,
+		"./bin/gantry":            0o755,
+		"shop/bin/gantry":         0o755,
+		".githooks/pre-push":      0o755,
+		"shop/.githooks/pre-push": 0o755,
+		"bin/gantry-notes":        0o644,
+		"hooks/pre-push":          0o644,
+		"shop/README.md":          0o644,
+	} {
+		t.Run(path, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			for _, p := range []string{path, filepath.Join(t.TempDir(), path)} {
+				if err := write(p, []byte("#!/bin/sh\n")); err != nil {
+					t.Fatal(err)
+				}
+				info, err := os.Stat(p)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if info.Mode().Perm() != want {
+					t.Errorf("write(%q) made it %v, want %v", p, info.Mode().Perm(), want)
+				}
+			}
+		})
 	}
 }
 
@@ -120,8 +168,95 @@ func TestHooksInstallKeepsTheAppsHook(t *testing.T) {
 	root = hooksApp(t)
 	put(t, root, map[string]string{".githooks/pre-push": mine})
 	os.Chmod(filepath.Join(root, ".githooks", "pre-push"), 0o644)
-	if code, out, _ := gantry(t, root, "hooks", "install"); code != 0 || !strings.Contains(out, "isn't executable, so git won't run it") {
+	code, out, _ = gantry(t, root, "hooks", "install")
+	if code != 0 || !strings.Contains(out, "isn't executable, so git won't run it") || !strings.Contains(out, "A git push checks nothing until .githooks/pre-push is executable: chmod +x it") {
 		t.Errorf("a hook git won't run: exit %d\n%s", code, out)
+	}
+	if strings.Contains(out, "A git push now runs") {
+		t.Errorf("says a push runs the checks, though git skips a hook it can't run:\n%s", out)
+	}
+	if info, _ := os.Stat(filepath.Join(root, ".githooks", "pre-push")); info.Mode().Perm() != 0o644 {
+		t.Errorf("changed the app's own hook to %v", info.Mode().Perm())
+	}
+}
+
+func TestHooksInstallSymlinkedApp(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		hooksPath func(real, link string) string
+	}{
+		{"core.hooksPath through the real path", func(real, _ string) string { return filepath.Join(real, ".githooks") }},
+		{"core.hooksPath through the link", func(_, link string) string { return filepath.Join(link, ".githooks") }},
+	} {
+		for _, from := range []string{"real", "link"} {
+			t.Run(tc.name+", run from the "+from+" path", func(t *testing.T) {
+				real := hooksApp(t)
+				link := filepath.Join(t.TempDir(), "shop")
+				if err := os.Symlink(real, link); err != nil {
+					t.Skip(err)
+				}
+				runGit(t, real, "config", "core.hooksPath", tc.hooksPath(real, link))
+				dir := map[string]string{"real": real, "link": link}[from]
+				if code, out, stderr := gantry(t, dir, "hooks", "install"); code != 0 || !strings.Contains(out, "wrote .githooks/pre-push") {
+					t.Fatalf("core.hooksPath is the app's .githooks, before it's there: exit %d\n%s%s", code, out, stderr)
+				}
+				if info, err := os.Stat(filepath.Join(real, ".githooks", "pre-push")); err != nil || info.Mode().Perm() != 0o755 {
+					t.Errorf("no executable .githooks/pre-push in the app: %v", err)
+				}
+			})
+		}
+	}
+}
+
+func TestPrePushHookOnAPush(t *testing.T) {
+	root := hooksApp(t)
+	for k, v := range map[string]string{"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"} {
+		t.Setenv(k, v)
+	}
+	calls := filepath.Join(t.TempDir(), "calls")
+	put(t, root, map[string]string{"bin/gantry": "#!/bin/sh\necho \"$*\" >>" + calls + "\n[ \"$1\" != \"${FAIL:-}\" ]\n"})
+	os.Chmod(filepath.Join(root, "bin", "gantry"), 0o755)
+	if code, _, stderr := gantry(t, root, "hooks", "install"); code != 0 {
+		t.Fatalf("exit %d: %s", code, stderr)
+	}
+	remote := t.TempDir()
+	runGit(t, remote, "init", "-q", "--bare")
+	runGit(t, root, "remote", "add", "origin", remote)
+	runGit(t, root, "add", ".")
+	runGit(t, root, "commit", "-q", "-m", "shop")
+
+	push := func(fail string, args ...string) (string, error) {
+		t.Helper()
+		os.Remove(calls)
+		cmd := exec.Command("git", append([]string{"-C", root, "push", "-q", "origin"}, args...)...)
+		cmd.Env = append(os.Environ(), "FAIL="+fail)
+		out, err := cmd.CombinedOutput()
+		ran, _ := os.ReadFile(calls)
+		if err != nil {
+			t.Logf("git push %s: %v\n%s", strings.Join(args, " "), err, out)
+		}
+		return string(ran), err
+	}
+	remoteHas := func(ref string) bool {
+		return exec.Command("git", "-C", remote, "rev-parse", "--verify", "-q", ref).Run() == nil
+	}
+
+	if ran, err := push("check", "HEAD:refs/heads/main"); err == nil || ran != "check --strict\n" || remoteHas("refs/heads/main") {
+		t.Errorf("a failing check: push err %v, ran %q, want it stopped after check --strict", err, ran)
+	}
+	if ran, err := push("test", "HEAD:refs/heads/main"); err == nil || ran != "check --strict\ntest\n" || remoteHas("refs/heads/main") {
+		t.Errorf("a failing test: push err %v, ran %q, want check --strict then test, and no push", err, ran)
+	}
+	if ran, err := push("", "HEAD:refs/heads/main", "HEAD:refs/heads/topic"); err != nil || ran != "check --strict\ntest\n" || !remoteHas("refs/heads/topic") {
+		t.Errorf("a passing push: err %v, ran %q, want check --strict then test, once", err, ran)
+	}
+	if ran, err := push("check", "--delete", "topic"); err != nil || ran != "" || remoteHas("refs/heads/topic") {
+		t.Errorf("deleting a branch pushes no code: err %v, ran %q, want no checks and the branch gone", err, ran)
+	}
+	runGit(t, root, "commit", "-q", "--allow-empty", "-m", "more")
+	runGit(t, root, "push", "-q", "--no-verify", "origin", "HEAD:refs/heads/old")
+	if ran, err := push("check", ":refs/heads/old", "HEAD:refs/heads/main"); err == nil || ran != "check --strict\n" || !remoteHas("refs/heads/old") {
+		t.Errorf("a delete alongside an update: err %v, ran %q, want the checks to run and stop the push", err, ran)
 	}
 }
 
