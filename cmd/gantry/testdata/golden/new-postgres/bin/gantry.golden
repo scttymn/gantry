@@ -5,7 +5,7 @@ root=$(CDPATH='' cd -- "$(dirname "$0")/.." && pwd)
 cd "$root"
 cache=$root/.gantry/bin
 
-houston_version="v0.5.11"
+houston_version="v0.5.12"
 unattested=v0.17.0
 gantry_base=${GANTRY_RELEASE_BASE:-https://github.com/scttymn/gantry/releases/download}
 houston_base=${HOUSTON_RELEASE_BASE:-https://github.com/scttymn/houston/releases/download}
@@ -250,7 +250,7 @@ fetch_release() {
 	fi
 	if [ "$name" = gantry ] && newer_than "$version" "$unattested"; then
 		if gh_checks_provenance; then
-			bundle=$cache/.$kept.provenance.$$
+			bundle=$cache/.$kept.provenance.$$.json
 			bundle_url=$base/$version/provenance.sigstore.json
 			if ! download "$bundle" "$bundle_url"; then
 				rm -f "$partial" "$sums" "$bundle"

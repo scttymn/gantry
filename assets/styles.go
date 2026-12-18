@@ -9,8 +9,6 @@ import (
 	"strings"
 
 	"github.com/a-h/templ"
-
-	"github.com/scttymn/gantry/compress"
 )
 
 // InlineLimit is how small a bundle of stylesheets must be, gzipped, for
@@ -38,26 +36,26 @@ type Styles struct {
 //
 // An unknown name is a programming error, so it panics at start.
 func (a *Assets) Styles(names ...string) *Styles {
-	s := a.bundle(names)
-	s.inline = len(compress.Bytes(s.body)) <= InlineLimit
+	s, gzipLen := a.bundle(names)
+	s.inline = gzipLen <= InlineLimit
 	return s
 }
 
 // InlineStyles always draws the bundle into the page.
 func (a *Assets) InlineStyles(names ...string) *Styles {
-	s := a.bundle(names)
+	s, _ := a.bundle(names)
 	s.inline = true
 	return s
 }
 
 // LinkStyles always links the bundle.
 func (a *Assets) LinkStyles(names ...string) *Styles {
-	s := a.bundle(names)
+	s, _ := a.bundle(names)
 	s.inline = false
 	return s
 }
 
-func (a *Assets) bundle(names []string) *Styles {
+func (a *Assets) bundle(names []string) (*Styles, int) {
 	var b strings.Builder
 	for _, name := range names {
 		b.Write(a.Read(name))
@@ -65,11 +63,11 @@ func (a *Assets) bundle(names []string) *Styles {
 	s := &Styles{body: []byte(b.String())}
 	sum := sha256.Sum256(s.body)
 	s.hash = "sha256-" + base64.StdEncoding.EncodeToString(sum[:])
-	f := a.digest("styles.css", s.body)
+	f := a.digestBytes("styles.css", s.body)
 	f.digested = "styles-" + hex.EncodeToString(sum[:])[:8] + ".css"
 	a.byDigest[f.digested] = f
 	s.path = "/assets/" + f.digested
-	return s
+	return s, len(f.gzipped)
 }
 
 // Tag is the bundle for a page's head: a preload for each face it fetches

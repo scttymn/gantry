@@ -3,6 +3,8 @@ package assets
 import (
 	"context"
 	"fmt"
+	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path"
@@ -27,11 +29,11 @@ import (
 //
 // The build makes the copies, as Rails' assets:precompile does: the app's
 // `assets` command runs Assets.Precompile into assets/built/ before go
-// build, which embeds them with the rest, so the server serves them from memory
-// and never runs the encoder. Precompile makes only what's missing, and a
-// changed picture is a new one (its key is its fingerprint). Without the
-// build's copies (in development, in tests), a copy is made when it's first
-// asked for.
+// build, which embeds them with the rest, so the server serves them directly
+// from embedded data and never runs the encoder. Precompile makes only what's
+// missing, and a changed picture is a new one (its key is its fingerprint).
+// Without the build's copies (in development, in tests), a copy is made when
+// it's first asked for.
 type Images struct {
 	a        *Assets
 	pipeline *images.Pipeline
@@ -43,7 +45,7 @@ type Images struct {
 
 type picture struct {
 	name, key, ext, contentType string
-	body                        []byte
+	fsPath                      string
 	width, height               int
 }
 
@@ -74,13 +76,23 @@ func (a *Assets) Images(p *images.Pipeline) *Images {
 	}
 	im := &Images{a: a, pipeline: p, byName: map[string]*picture{}, byKey: map[string]*picture{}}
 	for name, f := range a.byName {
-		width, height, contentType, err := p.Dimensions(f.body)
+		if f.fsPath == "" {
+			continue
+		}
+		if f.contentType != "" && !p.Resizable(f.contentType) && len(p.Decoders) == 0 {
+			continue
+		}
+		data, err := fs.ReadFile(a.fsys, f.fsPath)
+		if err != nil {
+			continue
+		}
+		width, height, contentType, err := p.Dimensions(data)
 		if err != nil || !p.Resizable(contentType) {
 			continue
 		}
 		ext := path.Ext(f.digested)
 		key := strings.ReplaceAll(strings.TrimSuffix(f.digested, ext), "/", "--")
-		pic := &picture{name: name, key: key, ext: ext, contentType: contentType, body: f.body, width: width, height: height}
+		pic := &picture{name: name, key: key, ext: ext, contentType: contentType, fsPath: f.fsPath, width: width, height: height}
 		im.byName[name], im.byKey[key] = pic, pic
 	}
 	im.avif = &images.Pipeline{Dir: p.Dir, Encoder: images.AVIF{}, Quality: images.AVIFQuality, Widths: p.Widths, Decoders: p.Decoders, Maker: p.Maker, MaxPixels: p.MaxPixels}
@@ -90,18 +102,34 @@ func (a *Assets) Images(p *images.Pipeline) *Images {
 }
 
 func (im *Images) original(pic *picture) (string, error) {
-	path := filepath.Join(os.TempDir(), "gantry-asset-originals", pic.key+pic.ext)
-	if _, err := os.Stat(path); err == nil {
-		return path, nil
+	dstPath := filepath.Join(os.TempDir(), "gantry-asset-originals", pic.key+pic.ext)
+	if _, err := os.Stat(dstPath); err == nil {
+		return dstPath, nil
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
 		return "", err
 	}
-	tmp := fmt.Sprintf("%s.tmp-%d", path, os.Getpid())
-	if err := os.WriteFile(tmp, pic.body, 0o644); err != nil {
+	src, err := im.a.fsys.Open(pic.fsPath)
+	if err != nil {
 		return "", err
 	}
-	return path, os.Rename(tmp, path)
+	defer src.Close()
+	tmp := fmt.Sprintf("%s.tmp-%d", dstPath, os.Getpid())
+	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return "", err
+	}
+	_, copyErr := io.Copy(out, src)
+	closeErr := out.Close()
+	if copyErr != nil {
+		_ = os.Remove(tmp)
+		return "", copyErr
+	}
+	if closeErr != nil {
+		_ = os.Remove(tmp)
+		return "", closeErr
+	}
+	return dstPath, os.Rename(tmp, dstPath)
 }
 
 func (im *Images) find(_ context.Context, key string) (images.Original, bool, error) {
@@ -109,8 +137,8 @@ func (im *Images) find(_ context.Context, key string) (images.Original, bool, er
 	if !ok {
 		return images.Original{}, false, nil
 	}
-	path, err := im.original(pic)
-	return images.Original{Path: path, ContentType: pic.contentType, Width: pic.width}, err == nil, err
+	p, err := im.original(pic)
+	return images.Original{Path: p, ContentType: pic.contentType, Width: pic.width}, err == nil, err
 }
 
 // Precompile writes every picture's copies into dir (Assets.Precompile's
@@ -123,11 +151,11 @@ func (im *Images) Precompile(ctx context.Context, dir string) (made int, err err
 	}
 	originals := map[string]images.Original{}
 	for key, pic := range im.byKey {
-		path, err := im.original(pic)
+		p, err := im.original(pic)
 		if err != nil {
 			return 0, err
 		}
-		originals[key] = images.Original{Path: path, ContentType: pic.contentType, Width: pic.width}
+		originals[key] = images.Original{Path: p, ContentType: pic.contentType, Width: pic.width}
 	}
 	formats := []*images.Pipeline{im.pipeline, im.avif}
 	if avifSlow() != "" {
@@ -163,7 +191,7 @@ func (im *Images) Precompiled() bool {
 	return true
 }
 
-// ServeHTTP serves a copy: the build's, from memory, else one made on
+// ServeHTTP serves a copy: the build's, directly from fsys, else one made on
 // request.
 func (im *Images) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	key, name, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, ImagesPrefix), "/")
@@ -175,13 +203,10 @@ func (im *Images) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if body, ok := im.a.copies[key][name]; ok && im.byKey[key] != nil {
+	if cp, ok := im.a.copies[key][name]; ok && im.byKey[key] != nil {
 		w.Header().Set("Content-Type", p.ContentType())
 		w.Header().Set("Cache-Control", "public, max-age="+strconv.Itoa(Year)+", immutable")
-		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
-		if r.Method != http.MethodHead {
-			w.Write(body)
-		}
+		im.a.serveFS(w, r, cp.fsPath, cp.size)
 		return
 	}
 	im.server.ServeHTTP(w, r)

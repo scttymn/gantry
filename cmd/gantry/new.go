@@ -55,18 +55,18 @@ type NewApp struct {
 	DevWork string
 }
 
-const latestRelease = "v0.17.0"
+const latestRelease = "v0.18.1"
 
 var releaseVersion string
 
 var releaseTag = regexp.MustCompile(`\Av(\d+)\.(\d+)\.(\d+)\z`)
 
-const houstonRelease = "v0.5.11"
+const houstonRelease = "v0.5.12"
 
-const houstonSHA256SUMS = `b4e55360b44347fa7ab2c5d61a6e58bc6f5c75dccdc38339a8511798119127c7  houston-darwin-amd64
-43ef77c9b22b088abcb6a6e71a4727bc77293c0a8ed9f2b6db73e5c277bf98f0  houston-darwin-arm64
-182c451d07db313dd28c3e370fafd72fa35484c34bb4563d35168f1703edc4d8  houston-linux-amd64
-03bd4046a5042c7fa502fe93cbd578160650abed5455d8f466a6ef4d00aa018e  houston-linux-arm64
+const houstonSHA256SUMS = `720b45e97400d990396099e09965f4e75cbd0400bf60562fd55e07b52d5347e1  houston-darwin-amd64
+8f1e45483c8019ca96dde0f7776ac1c054be944b24539a2d03d61fbe65e536c1  houston-darwin-arm64
+0eda095369ab8877bcaeee89e29e7fa3c463bd96ba986d834e8e64e28890c451  houston-linux-amd64
+713170c14e9c571db9d83d24d816a25cb520d16d022316142a2ec2573c05f18a  houston-linux-arm64
 `
 
 var appName = regexp.MustCompile(`\A[a-z][a-z0-9-]{0,62}\z`)
@@ -189,7 +189,7 @@ func newApp(root string, args []string, out, errOut io.Writer) error {
 		{houston, "exec", "go", "mod", "tidy"},
 	}
 	if !a.InModule {
-		steps = append(steps, []string{"git", "init", "-q"})
+		steps = append(steps, []string{"git", "init", "-q"}, []string{"git", "config", "core.hooksPath", hooksDir})
 	}
 	for _, step := range steps {
 		shown := strings.Join(append([]string{filepath.Base(step[0])}, step[1:]...), " ")
@@ -235,6 +235,11 @@ func writeApp(dir string, a NewApp) error {
 			out = ".github/workflows/ci.yml"
 		case "assets/built/gitkeep":
 			out = "assets/built/.gitkeep"
+		case "githooks/pre-push":
+			if a.InModule {
+				return nil
+			}
+			out = prePushHook
 		case "dockerignore":
 			if a.InModule {
 				return nil
@@ -335,7 +340,7 @@ func write(path string, body []byte) error {
 		}
 	}
 	mode := os.FileMode(0o644)
-	if strings.HasSuffix(path, "/bin/gantry") {
+	if slashed := "/" + filepath.ToSlash(filepath.Clean(path)); strings.HasSuffix(slashed, "/bin/gantry") || strings.HasSuffix(slashed, "/"+prePushHook) {
 		mode = 0o755
 	}
 	return os.WriteFile(path, body, mode)
