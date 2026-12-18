@@ -22,6 +22,8 @@ bin/gantry verify          # each feature in test/features.yaml, visited as each
 
 `.github/workflows/ci.yml` runs `check --strict`, `check --generated`, `golangci-lint`, `test` and `verify` on every pull request; its `test` is `test --changed`, the packages the pull request affects and the ones that import them.
 
+`.githooks/pre-push` runs `check --strict` and `test` before every `git push`, and stops the push when either fails. Don't skip it with `--no-verify` to get a push through: fix what failed. A fresh clone turns it on with `bin/gantry hooks install`.
+
 A route needs a feature in `test/features.yaml`, or `TestFeatures` fails. `bin/gantry g features` adds one for each route in none, for you to finish.
 
 ## Where things go
