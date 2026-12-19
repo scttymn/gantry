@@ -12,10 +12,14 @@
 # line (nothing caps it but the app), and what a request costs in CPU, layer
 # by layer. The same as JSON: bench/out/report.json.
 #
-# against REF builds the same app against REF's gantry as well, finds each
-# one's limit, then runs both at one rate, turn about (the one not being
-# measured stopped where it stands), and writes the comparison as Markdown. It exits 1 when the checkout is slower than REF by
-# more than the runs themselves differ. It's what a pull request's job runs.
+# against REF builds REF's bench/feed against REF's gantry as well: the app
+# REF's gantry generates, as bench/feed is the one the checkout's generates,
+# so a change to what gantry generates, or to a format the app's files are
+# written in, is measured too. It finds each one's limit, then runs both at
+# one rate, turn about (the one not being measured stopped where it stands),
+# and writes the comparison as Markdown. It exits 1 when the checkout is
+# slower than REF by more than the runs themselves differ. It's what a pull
+# request's job runs.
 #
 # A share of a core (BENCH_CPUS) stands in for a slower one: the app gets
 # that share of every 10 ms. It's the same code taking the same CPU, with
@@ -68,14 +72,11 @@ echo "building the app and the bench" >&2
 toolchain bench/feed go build -trimpath -tags bench,nodynamic,timetzdata,netgo,osusergo,sqlite_omit_load_extension,sqlite_fts5,sqlite_math_functions,sqlite_dbstat,sqlite_stat4 -o /src/bench/out/feed ./cmd/feed
 toolchain bench sh -c 'go build -trimpath -o /src/bench/out/bench ./cmd/bench && go build -trimpath -o /src/bench/out/compare ./cmd/compare'
 if [ -n "$against" ]; then
-	# The same app, against REF's gantry: its go.mod, with gantry replaced by
-	# REF's worktree where the checkout's go.mod has the checkout.
-	echo "building the app against $against" >&2
+	echo "building the app of $against" >&2
 	base=$(mktemp -d)/base
 	git worktree add -q --detach "$base" "$against"
-	toolchain bench/feed sh -c 'cp go.mod /tmp/base.mod && cp go.sum /tmp/base.sum &&
-		go mod edit -modfile=/tmp/base.mod -replace github.com/scttymn/gantry=/base &&
-		go build -mod=mod -modfile=/tmp/base.mod -trimpath -tags bench,nodynamic,timetzdata,netgo,osusergo,sqlite_omit_load_extension,sqlite_fts5,sqlite_math_functions,sqlite_dbstat,sqlite_stat4 -o /src/bench/out/feed-base ./cmd/feed'
+	toolchain bench/feed sh -c 'cd /base/bench/feed &&
+		go build -trimpath -tags bench,nodynamic,timetzdata,netgo,osusergo,sqlite_omit_load_extension,sqlite_fts5,sqlite_math_functions,sqlite_dbstat,sqlite_stat4 -o /src/bench/out/feed-base ./cmd/feed'
 fi
 
 # An app has core 0, or a share of it; the load has the rest.
@@ -127,8 +128,20 @@ start base feed-base
 start head feed
 # Both up, their databases seeded, before either is measured: one still
 # seeding would be on the core the other is being measured on.
-docker run --rm --name gantry-bench-load-0 --network "$net" "$image" timeout 900 sh -c '
-	for side in base head; do until curl -sf -o /dev/null "http://gantry-bench-$side:8080/up"; do sleep 1; done; done' ||
+# An app that exits on the way up fails the run then, not at the wait's end.
+docker run -d --name gantry-bench-load-0 --network "$net" "$image" timeout 900 sh -c '
+	for side in base head; do until curl -sf -o /dev/null "http://gantry-bench-$side:8080/up"; do sleep 1; done; done' >/dev/null
+up=""
+until [ -n "$up" ]; do
+	for side in base head; do
+		[ "$(docker inspect -f '{{.State.Running}}' "gantry-bench-$side")" = true ] || { echo "bin/bench: the $side app stopped on its way up" >&2; up=no; }
+	done
+	if [ -z "$up" ] && [ "$(docker inspect -f '{{.State.Running}}' gantry-bench-load-0)" = false ]; then
+		[ "$(docker inspect -f '{{.State.ExitCode}}' gantry-bench-load-0)" = 0 ] && up=yes || up=no
+	fi
+	[ -n "$up" ] || sleep 1
+done
+[ "$up" = yes ] ||
 	{ echo "bin/bench: the apps didn't come up" >&2; docker logs --tail 20 gantry-bench-base >&2; docker logs --tail 20 gantry-bench-head >&2; exit 1; }
 measure() { # measure SIDE ARGS...: the bench of that app, with the other stopped where it stands
 	local side=$1 other=base status=0; shift

@@ -189,7 +189,7 @@ The limit: 24,000 req/s, which is about 227,000 of the challenge's users, on thi
 A pull request is measured against its base, in one job, on one machine: `bin/bench against REF`. No number is the line: the base is. It fails when the change makes a request cost more, past what the runs themselves differ by, and it says how high each side goes.
 
 ### Design
-- **`bin/bench against REF [-quick]`** builds the bench's app twice, against the checkout and against REF's gantry (a worktree of it; the app and the bench are the checkout's), and runs both on core 0, each with its own seeded database. An app nobody is asking anything of takes next to none of the core.
+- **`bin/bench against REF [-quick]`** builds the bench's app twice: the checkout's against the checkout, and REF's own (a worktree of it) against REF's gantry, so a change to what gantry generates or to a format the app's files are written in is measured too; the bench is the checkout's. It runs both on core 0, each with its own seeded database. An app nobody is asking anything of takes next to none of the core.
   1. Each side's limit, and its layers at nine tenths of it, as `bin/bench` alone finds them (shorter trials: 10 s).
   2. Then both at one rate, nine tenths of the lower limit, turn about, three times each: a request's CPU.
   3. `bench/cmd/compare` reads the reports and writes the answer as Markdown (the job's summary): the limits, the cost, the layers, and the verdict. It exits 1 on a regression.
@@ -199,7 +199,7 @@ A pull request is measured against its base, in one job, on one machine: `bin/be
 - `cmd/bench` gains `-rate` (measure at this rate, no search), `-trial` and `-for` (how long), and `-cpus` (the app's share of its core, for Idle).
 
 ### Contract pin
-- `bin/bench against REF [-quick]`: REF is a commit of this repository. Output: Markdown on stdout, progress on stderr, the runs' reports in `bench/out/`. Exit 1: a regression, a side that doesn't come up or passes at no rate, or a REF that isn't a commit.
+- `bin/bench against REF [-quick]`: REF is a commit of this repository. Output: Markdown on stdout, progress on stderr, the runs' reports in `bench/out/`. Exit 1: a regression, a side that doesn't come up (at once, if its app exits on the way up) or passes at no rate, or a REF that isn't a commit.
 - `report.Compare(base, head []Run) (Comparison, error)`: an error with fewer than three runs a side, or a run with no requests done: never a verdict from nothing.
 
 ### AC ↔ test map (Batch 3)
