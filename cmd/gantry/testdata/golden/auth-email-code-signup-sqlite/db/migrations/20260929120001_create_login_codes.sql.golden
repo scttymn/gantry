@@ -1,4 +1,4 @@
--- +goose Up
+-- migrate:up
 CREATE TABLE auth_login_codes (
   challenge_digest text PRIMARY KEY,
   email_address text NOT NULL UNIQUE,
@@ -14,6 +14,6 @@ CREATE TABLE auth_code_limits (
 );
 CREATE INDEX auth_code_limits_expiry ON auth_code_limits (expires_at);
 
--- +goose Down
+-- migrate:down
 DROP TABLE auth_code_limits;
 DROP TABLE auth_login_codes;

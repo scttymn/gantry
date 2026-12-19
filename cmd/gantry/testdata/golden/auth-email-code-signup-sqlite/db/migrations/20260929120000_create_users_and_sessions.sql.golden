@@ -1,4 +1,4 @@
--- +goose Up
+-- migrate:up
 CREATE TABLE "users" (
   "id" integer PRIMARY KEY AUTOINCREMENT NOT NULL,
   "email_address" text NOT NULL,
@@ -19,6 +19,6 @@ CREATE TABLE "sessions" (
 CREATE UNIQUE INDEX "index_sessions_on_token_digest" ON "sessions" ("token_digest");
 CREATE INDEX "index_sessions_on_user_id" ON "sessions" ("user_id");
 
--- +goose Down
+-- migrate:down
 DROP TABLE "sessions";
 DROP TABLE "users";

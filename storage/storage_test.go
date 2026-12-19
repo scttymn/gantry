@@ -27,7 +27,7 @@ import (
 	"github.com/scttymn/gantry/testkit"
 )
 
-var schema = fstest.MapFS{"00001_storage.sql": {Data: []byte(`-- +goose Up
+var schema = fstest.MapFS{"00001_storage.sql": {Data: []byte(`-- migrate:up
 CREATE TABLE active_storage_blobs (id integer PRIMARY KEY AUTOINCREMENT NOT NULL, key varchar NOT NULL, filename varchar NOT NULL,
   content_type varchar, metadata text, service_name varchar NOT NULL, byte_size bigint NOT NULL, checksum varchar, created_at datetime(6) NOT NULL);
 CREATE UNIQUE INDEX index_active_storage_blobs_on_key ON active_storage_blobs (key);

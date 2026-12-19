@@ -25,7 +25,7 @@ import (
 	"github.com/scttymn/gantry/web"
 )
 
-var schema = fstest.MapFS{"00001_auth.sql": {Data: []byte(`-- +goose Up
+var schema = fstest.MapFS{"00001_auth.sql": {Data: []byte(`-- migrate:up
 CREATE TABLE users (id integer PRIMARY KEY, email_address text NOT NULL UNIQUE, password_digest text NOT NULL,
   created_at datetime NOT NULL, updated_at datetime NOT NULL);
 CREATE TABLE sessions (id integer PRIMARY KEY, user_id integer NOT NULL REFERENCES users (id), token_digest text NOT NULL UNIQUE,

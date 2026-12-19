@@ -20,7 +20,7 @@ const (
 	commentOnTest      = "Doc comment in a test. Tests aren't documented API; say what the test checks in its name or its failure message."
 	commentedOutCode   = "Commented-out code. Delete it; git keeps the old version."
 	nolintWithoutWhy   = "nolint directive without a linter and a reason. Write //nolint:<linter> // <reason>, or fix what the linter reports."
-	commentGuidance    = "a comment outside a Go doc comment on an exported framework name or package clause, or any comment in an app or a generator's template; put the intent in a name, type or test, and fix a workaround's root cause instead of explaining it. Directives stay: //go:, //nolint:<linter> // <reason>, sqlc's -- name: and goose's -- +goose lines"
+	commentGuidance    = "a comment outside a Go doc comment on an exported framework name or package clause, or any comment in an app or a generator's template; put the intent in a name, type or test, and fix a workaround's root cause instead of explaining it. Directives stay: //go:, //nolint:<linter> // <reason>, sqlc's -- name: and a migration's -- migrate:up and -- migrate:down lines"
 	commentRulePurpose = "Keep intent in names, types and tests, which the compiler and CI check, not in comments, which go stale and give a workaround a place to explain itself instead of being fixed"
 )
 
@@ -37,7 +37,7 @@ var (
 	goDirective      = regexp.MustCompile(`^//go:[a-z]`)
 	nolintDirective  = regexp.MustCompile(`^//\s*nolint\b`)
 	nolintWithReason = regexp.MustCompile(`^//nolint:[a-z0-9-]+(,[a-z0-9-]+)* // \S`)
-	sqlDirective     = regexp.MustCompile(`^-- (name: \S+ :(one|many|exec|execrows|execresult|execlastid|copyfrom|batchexec|batchmany|batchone)|\+goose (Up|Down|StatementBegin|StatementEnd))\s*$`)
+	sqlDirective     = regexp.MustCompile(`^-- (name: \S+ :(one|many|exec|execrows|execresult|execlastid|copyfrom|batchexec|batchmany|batchone)|migrate:(up|down)|\+goose (Up|Down))\s*$`)
 	goModDirective   = regexp.MustCompile(`^// indirect\s*$`)
 )
 

@@ -11,7 +11,7 @@ import (
 	"github.com/scttymn/gantry/internal/testenv"
 )
 
-var schema = fstest.MapFS{"00001_schema.sql": {Data: []byte(`-- +goose Up
+var schema = fstest.MapFS{"00001_schema.sql": {Data: []byte(`-- migrate:up
 CREATE TABLE users (id integer PRIMARY KEY, email text NOT NULL, digest text, admin boolean, created_at datetime NOT NULL, updated_at datetime NOT NULL);
 CREATE TABLE settings (name text PRIMARY KEY, value text);
 `)}}

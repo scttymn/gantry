@@ -1,4 +1,4 @@
--- +goose Up
+-- migrate:up
 
--- +goose Down
+-- migrate:down
 

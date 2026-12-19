@@ -1,4 +1,4 @@
--- +goose Up
+-- migrate:up
 CREATE TABLE IF NOT EXISTS users (
   id          INTEGER PRIMARY KEY,
   username    TEXT NOT NULL UNIQUE,
@@ -23,7 +23,7 @@ CREATE INDEX IF NOT EXISTS posts_created_at_id_idx ON posts (created_at DESC, id
 CREATE INDEX IF NOT EXISTS posts_user_id_idx       ON posts (user_id);
 CREATE INDEX IF NOT EXISTS likes_post_id_idx       ON likes (post_id);
 
--- +goose Down
+-- migrate:down
 DROP TABLE likes;
 DROP TABLE posts;
 DROP TABLE users;
