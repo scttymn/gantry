@@ -106,7 +106,7 @@ static int gantry_busy_wait(void *p, int count) {
 	if (prior + delay > b->timeout) delay = b->timeout - prior;
 	if (delay <= 0 || sqlite3_is_interrupted(b->db)) return 0;
 	sqlite3_sleep(delay);
-	return 1;
+	return !sqlite3_is_interrupted(b->db);
 }
 
 static int gantry_busy_install(gantry_busy *b) {
@@ -522,7 +522,7 @@ func (s *cStmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driv
 		return nil, err
 	}
 	r, err := s.exec(args)
-	if cerr := stop(); cerr != nil {
+	if cerr := stop(); cerr != nil && err != nil {
 		return nil, cerr
 	}
 	return r, err

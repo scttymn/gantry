@@ -280,3 +280,47 @@ func TestSQLiteCScriptFailsOnAnEarlierStatement(t *testing.T) {
 		t.Errorf("a script whose first statement's write is refused: %d, %v", one, err)
 	}
 }
+
+func TestSQLiteAContextEndingAsAWriteFinishesReportsWhatHappened(t *testing.T) {
+	d := sqliteOne(t)
+	mustExec(t, d, `CREATE TABLE n (i integer PRIMARY KEY)`)
+	var failed, wrote int
+	for i := range 2000 {
+		ctx, cancel := context.WithCancel(context.Background())
+		end := time.AfterFunc(time.Duration(i%40)*time.Microsecond, cancel)
+		_, err := d.ExecContext(ctx, `INSERT INTO n VALUES (?)`, i)
+		end.Stop()
+		cancel()
+		var there int
+		if qerr := d.QueryRow(`SELECT count(*) FROM n WHERE i = ?`, i).Scan(&there); qerr != nil {
+			t.Fatalf("insert %d: the connection after it: %v", i, qerr)
+		}
+		if err != nil && there == 1 {
+			t.Fatalf("insert %d reported %v, but its row is there", i, err)
+		}
+		if err == nil && there == 0 {
+			t.Fatalf("insert %d reported success, but its row isn't there", i)
+		}
+		if err != nil {
+			failed++
+		} else {
+			wrote++
+		}
+	}
+	t.Logf("%d inserts failed with their context, %d wrote", failed, wrote)
+	for i := range 2000 {
+		ctx, cancel := context.WithCancel(context.Background())
+		end := time.AfterFunc(time.Duration(i%40)*time.Microsecond, cancel)
+		tx, err := d.BeginTx(ctx, nil)
+		end.Stop()
+		cancel()
+		if err == nil {
+			tx.Rollback()
+		}
+		next, err := d.BeginTx(context.Background(), nil)
+		if err != nil {
+			t.Fatalf("begin %d: the next transaction on the connection: %v", i, err)
+		}
+		next.Rollback()
+	}
+}
