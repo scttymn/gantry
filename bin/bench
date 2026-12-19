@@ -37,6 +37,7 @@ if [ "${1:-}" = against ]; then
 	git rev-parse -q --verify "$against^{commit}" >/dev/null || { echo "bin/bench: $against isn't a commit here" >&2; exit 1; }
 fi
 
+command -v timeout >/dev/null || { echo "bin/bench needs timeout, and it isn't on the PATH" >&2; exit 1; }
 net=gantry-bench base="" # base: REF's worktree, when there is one
 # One at a time: two would share the core, and take each other's app down.
 # Making the network is the lock: Docker makes a name once.
@@ -44,17 +45,30 @@ if ! docker network create "$net" >/dev/null 2>&1; then
 	echo "bin/bench: one is running here already (the network $net is there). If it isn't: docker ps -aq --filter name=^gantry-bench- | xargs docker rm -f; docker network rm $net" >&2
 	exit 1
 fi
+sweep() { # every container of the bench's, the load's too; fails when Docker can't list them
+	local ids
+	ids=$(timeout 30 docker ps -aq --filter "name=^gantry-bench-") || return
+	[ -z "$ids" ] || printf '%s\n' "$ids" | xargs timeout 30 docker rm -f >/dev/null 2>&1 || true
+}
 cleanup() {
 	# Every container of the bench's, the load's too: one left on the network
 	# would keep it, and the next run would find the lock taken.
-	docker ps -aq --filter "name=^gantry-bench-" | xargs docker rm -f >/dev/null 2>&1 || true
-	docker network rm "$net" >/dev/null 2>&1 || true
+	local status
+	for _ in 1 2 3; do
+		sweep || break
+		status=0
+		timeout 30 docker network rm "$net" >/dev/null 2>&1 || status=$?
+		[ "$status" = 1 ] || break
+		sleep 1
+	done
 	if [ -n "$base" ]; then
 		git worktree remove --force "$base" >/dev/null 2>&1 || true
 		rmdir "$(dirname "$base")" 2>/dev/null || true
 	fi
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+sweep
 
 mkdir -p .cache bench/out && [ -f .cache/go.mod ] || printf 'module cache\n' > .cache/go.mod
 rm -f bench/out/*.json bench/out/*.prof
@@ -129,16 +143,24 @@ start head feed
 # Both up, their databases seeded, before either is measured: one still
 # seeding would be on the core the other is being measured on.
 # An app that exits on the way up fails the run then, not at the wait's end.
-docker run -d --name gantry-bench-load-0 --network "$net" "$image" timeout 900 sh -c '
-	for side in base head; do until curl -sf -o /dev/null "http://gantry-bench-$side:8080/up"; do sleep 1; done; done' >/dev/null
+# shellcheck disable=SC2016
+timeout 30 docker run -d --name gantry-bench-load-0 --network "$net" "$image" timeout 900 sh -c '
+	for side in base head; do until curl -sf -o /dev/null "http://gantry-bench-$side:8080/up"; do sleep 1; done; done' >/dev/null ||
+	{ echo "bin/bench: the startup wait's container didn't start" >&2; exit 1; }
+inspect() { # inspect CONTAINER: its state in $state, "exited CODE" or the status alone, nothing when it's gone
+	state=$(timeout 30 docker inspect -f '{{.State.Status}}{{if eq .State.Status "exited"}} {{.State.ExitCode}}{{end}}' "$1") ||
+		[ $? != 124 ] || { echo "bin/bench: Docker didn't answer in 30 s" >&2; exit 1; }
+}
 up=""
 until [ -n "$up" ]; do
 	for side in base head; do
-		[ "$(docker inspect -f '{{.State.Running}}' "gantry-bench-$side")" = true ] || { echo "bin/bench: the $side app stopped on its way up" >&2; up=no; }
+		inspect "gantry-bench-$side"
+		[ "$state" = running ] || { echo "bin/bench: the $side app isn't running on its way up: ${state:-gone}" >&2; up=no; }
 	done
 	if [ -z "$up" ]; then
-		case $(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' gantry-bench-load-0) in
-		running*) ;;
+		inspect gantry-bench-load-0
+		case $state in
+		running) ;;
 		"exited 0") up=yes ;;
 		*) up=no ;;
 		esac
@@ -146,7 +168,7 @@ until [ -n "$up" ]; do
 	[ -n "$up" ] || sleep 1
 done
 [ "$up" = yes ] ||
-	{ echo "bin/bench: the apps didn't come up" >&2; docker logs --tail 20 gantry-bench-base >&2 || true; docker logs --tail 20 gantry-bench-head >&2 || true; exit 1; }
+	{ echo "bin/bench: the apps didn't come up" >&2; timeout 30 docker logs --tail 20 gantry-bench-base >&2 || true; timeout 30 docker logs --tail 20 gantry-bench-head >&2 || true; exit 1; }
 measure() { # measure SIDE ARGS...: the bench of that app, with the other stopped where it stands
 	local side=$1 other=base status=0; shift
 	[ "$side" = base ] && other="head"
