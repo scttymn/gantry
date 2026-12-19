@@ -114,14 +114,7 @@ func (a *Auth) startSocial(w http.ResponseWriter, r *http.Request, p *SocialProv
 	var sessionID int64
 	if link {
 		_, s, ok := a.sessionOf(r)
-		if !ok {
-			return a.linkSignIn(w, r)
-		}
-		var created time.Time
-		if err := a.DB.Read.QueryRowContext(r.Context(), `SELECT created_at FROM sessions WHERE id=$1`, s.ID).Scan(&created); err != nil {
-			return err
-		}
-		if a.now().Sub(created) > socialValidity {
+		if !ok || !a.recent(s.CreatedAt) {
 			return a.linkSignIn(w, r)
 		}
 		sessionID = s.ID
@@ -248,7 +241,7 @@ func (a *Auth) socialUser(r *http.Request, i SocialIdentity, linkSession int64) 
 			if err != nil {
 				return err
 			}
-			if a.ended(created, seen, a.now()) || a.now().Sub(created) > socialValidity || (a.Bind != nil && a.Bind(r) != boundTo) {
+			if a.ended(created, seen, a.now()) || !a.recent(created) || (a.Bind != nil && a.Bind(r) != boundTo) {
 				return ErrSocialLinkRequired
 			}
 		}

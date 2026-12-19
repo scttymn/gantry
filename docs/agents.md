@@ -66,7 +66,11 @@ an older CLI may not have `check`.
 For email-code login, use the [shared Auth implementation](auth.md), configure a
 shared [app mail service](mail.md) and an external code secret, and make
 self-registration an explicit app choice. Do not copy an OTP implementation
-from another app or add a shared development bypass.
+from another app or add a shared development bypass. To let a user change their
+email, set `EmailCodes.ChangeEmail` and link the pages Auth mounts at
+`/login/email`, or call `RequestEmailChange` and `ConfirmEmailChange`. Never
+write `users.email_address` from a form. Limit the app's own sends with
+`Auth.Throttle`.
 
 For Apple and Google, use `gantry g auth --social` with existing shared Auth,
 then follow [social login](social-login.md). Keep one user/session system. Enable

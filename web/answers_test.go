@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 type public map[string]string
@@ -163,6 +164,31 @@ func (conflict) HTTPStatus() int { return http.StatusConflict }
 func TestStatusOfItsOwn(t *testing.T) {
 	if got := StatusOf(fmt.Errorf("saving: %w", conflict{})); got != http.StatusConflict {
 		t.Errorf("= %d", got)
+	}
+}
+
+type busy struct{ wait time.Duration }
+
+func (busy) Error() string               { return "too many invites" }
+func (busy) HTTPStatus() int             { return http.StatusTooManyRequests }
+func (b busy) RetryAfter() time.Duration { return b.wait }
+
+func TestRetryAfter(t *testing.T) {
+	rt := NewRouter(slog.New(slog.DiscardHandler), nil)
+	waits := map[string]time.Duration{"/minute": time.Minute, "/part": 1500 * time.Millisecond, "/none": 0}
+	for path, wait := range waits {
+		rt.Handle("POST "+path, func(w http.ResponseWriter, r *http.Request) error {
+			return fmt.Errorf("inviting: %w", busy{wait})
+		})
+	}
+	h := rt.Handler()
+	for path, want := range map[string]string{"/minute": "60", "/part": "2", "/none": ""} {
+		for _, accept := range []string{"text/html", "application/json"} {
+			w := ask(h, "POST", path, accept, "")
+			if w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") != want {
+				t.Errorf("%s (%s) = %d, Retry-After %q, want 429 and %q", path, accept, w.Code, w.Header().Get("Retry-After"), want)
+			}
+		}
 	}
 }
 

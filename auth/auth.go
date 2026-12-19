@@ -65,6 +65,7 @@ type User struct {
 type Session struct {
 	ID         int64
 	UserID     int64
+	CreatedAt  time.Time
 	LastSeenAt time.Time
 }
 
@@ -74,7 +75,7 @@ type Page struct {
 	Notice, Alert string
 	// response status for custom views; zero means 200
 	Status int
-	// the address receiving a login code
+	// the address a code went to; on the change-email form, the current one
 	EmailAddress string
 	Paths        Paths
 	Social       []SocialButton
@@ -84,13 +85,17 @@ type Page struct {
 // draws them in its own layout (and may read its database to do so).
 // gantry's defaults (DefaultViews) are plain forms.
 type Views struct {
-	Identities     func(http.ResponseWriter, *http.Request, Page) error
-	Setup          func(w http.ResponseWriter, r *http.Request, p Page) error
-	Login          func(w http.ResponseWriter, r *http.Request, p Page) error
-	RequestCode    func(w http.ResponseWriter, r *http.Request, p Page) error
-	VerifyCode     func(w http.ResponseWriter, r *http.Request, p Page) error
-	ForgotPassword func(w http.ResponseWriter, r *http.Request, p Page) error
-	EditPassword   func(w http.ResponseWriter, r *http.Request, p Page, token string) error
+	Identities  func(http.ResponseWriter, *http.Request, Page) error
+	Setup       func(w http.ResponseWriter, r *http.Request, p Page) error
+	Login       func(w http.ResponseWriter, r *http.Request, p Page) error
+	RequestCode func(w http.ResponseWriter, r *http.Request, p Page) error
+	VerifyCode  func(w http.ResponseWriter, r *http.Request, p Page) error
+	// the signed-in user's form for a new address (EmailAddress is the
+	// current one), and the form for the code sent there
+	ChangeEmail       func(w http.ResponseWriter, r *http.Request, p Page) error
+	VerifyEmailChange func(w http.ResponseWriter, r *http.Request, p Page) error
+	ForgotPassword    func(w http.ResponseWriter, r *http.Request, p Page) error
+	EditPassword      func(w http.ResponseWriter, r *http.Request, p Page, token string) error
 }
 
 // Paths are where the sign-in pages are. Zero values take the defaults.
@@ -149,14 +154,15 @@ type Auth struct {
 	// kept in the sessions table's bound_to column, which the app adds to
 	// use it.
 	Bind func(r *http.Request) string
-	// Attempt, when set, is asked before each sign-in, after the
-	// per-address limit: false turns it away ("Try again later."). Failed
-	// is told of each failed one. Together they're an app's own policy: a
-	// cap on failures from every address, a lockout, an audit log.
+	// Attempt, when set, is asked before each sign-in and each step of an
+	// email change, after the per-address limit: false turns it away ("Try
+	// again later."). Failed is told of each wrong password or code, with
+	// the address it was for. Together they're an app's own policy: a cap
+	// on failures from every address, a lockout, an audit log.
 	Attempt func(r *http.Request) bool
 	Failed  func(r *http.Request, email string)
 
-	resets *sends
+	inFlight *sends
 }
 
 const (
@@ -238,6 +244,12 @@ func (a *Auth) views() Views {
 	}
 	if v.VerifyCode == nil {
 		v.VerifyCode = d.VerifyCode
+	}
+	if v.ChangeEmail == nil {
+		v.ChangeEmail = d.ChangeEmail
+	}
+	if v.VerifyEmailChange == nil {
+		v.VerifyEmailChange = d.VerifyEmailChange
 	}
 	if v.ForgotPassword == nil {
 		v.ForgotPassword = d.ForgotPassword
@@ -377,11 +389,12 @@ func (a *Auth) SetPassword(ctx context.Context, userID int64, password string) e
 
 // StartSession records a new session for the user and sets its cookie,
 // lasting for Lifetime, or until sign-out (Rails 8's permanent cookie) when
-// Lifetime is NoLimit.
+// Lifetime is NoLimit. It drops an email change that an earlier sign-in in
+// this browser left pending.
 func (a *Auth) StartSession(w http.ResponseWriter, r *http.Request, u User) (Session, error) {
 	key, digest := token.New("")
 	now := a.now()
-	s := Session{UserID: u.ID, LastSeenAt: now}
+	s := Session{UserID: u.ID, CreatedAt: now, LastSeenAt: now}
 	query, args := `INSERT INTO sessions (user_id, token_digest, ip_address, user_agent, created_at, last_seen_at) VALUES ($1, $2, $3, $4, $5, $5) RETURNING id`,
 		[]any{u.ID, digest, web.ClientIP(r), r.UserAgent(), now}
 	if a.Bind != nil {
@@ -396,6 +409,7 @@ func (a *Auth) StartSession(w http.ResponseWriter, r *http.Request, u User) (Ses
 		lasts = 20 * 365 * 24 * time.Hour
 	}
 	web.SetCookie(w, r, a.cookie(), key, lasts)
+	web.ClearCookie(w, changeCookie)
 	return s, nil
 }
 
@@ -413,7 +427,6 @@ func (a *Auth) sessionOf(r *http.Request) (User, Session, bool) {
 	}
 	var u User
 	var s Session
-	var created time.Time
 	bound := "''"
 	if a.Bind != nil {
 		bound = "s.bound_to"
@@ -421,7 +434,7 @@ func (a *Auth) sessionOf(r *http.Request) (User, Session, bool) {
 	var boundTo string
 	err = a.DB.Read.QueryRowContext(r.Context(), `SELECT s.id, s.user_id, s.created_at, s.last_seen_at, `+bound+`, u.email_address, u.password_digest
 		FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_digest = $1`, token.Digest(c.Value)).
-		Scan(&s.ID, &s.UserID, &created, &s.LastSeenAt, &boundTo, &u.EmailAddress, &u.PasswordDigest)
+		Scan(&s.ID, &s.UserID, &s.CreatedAt, &s.LastSeenAt, &boundTo, &u.EmailAddress, &u.PasswordDigest)
 	if err != nil {
 		if !errors.Is(err, sql.ErrNoRows) && a.Log != nil {
 			a.Log.Error("auth: session lookup", "err", err)
@@ -433,7 +446,7 @@ func (a *Auth) sessionOf(r *http.Request) (User, Session, bool) {
 		return User{}, Session{}, false
 	}
 	now := a.now()
-	if a.ended(created, s.LastSeenAt, now) {
+	if a.ended(s.CreatedAt, s.LastSeenAt, now) {
 		if _, err := a.DB.Write.ExecContext(r.Context(), `DELETE FROM sessions WHERE id = $1`, s.ID); err != nil && a.Log != nil {
 			a.Log.Error("auth: an ended session", "err", err)
 		}
@@ -451,8 +464,8 @@ type userKey struct{}
 
 var currentUser = web.NewKey[User]("auth.user")
 
-// Current is the signed-in user of a request that went through Require or
-// Required.
+// Current is the signed-in user of a request that went through Require,
+// Required or RequiredRecently.
 func Current(r *http.Request) (User, bool) {
 	if u, ok := r.Context().Value(userKey{}).(User); ok {
 		return u, true
@@ -511,6 +524,28 @@ func (a *Auth) Required(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
+// RequiredRecently is Required for a page that changes how its user signs
+// in, as the change-email pages do: the session must also have started in
+// the last ten minutes, so a stolen session cookie alone can't use the
+// page. Anyone else signs in (again), and comes back after.
+func (a *Auth) RequiredRecently(w http.ResponseWriter, r *http.Request) error {
+	u, s, ok := a.sessionOf(r)
+	if !ok || !a.recent(s.CreatedAt) {
+		a.signInAgain(w, r, r.URL.RequestURI(), "Sign in again to continue.", ok)
+		return nil
+	}
+	web.Set(r, currentUser, u)
+	return nil
+}
+
+func (a *Auth) signInAgain(w http.ResponseWriter, r *http.Request, back, alert string, signedIn bool) {
+	web.SetCookie(w, r, returnToCookie, a.Signer.Sign(returnToCookie, back), time.Hour)
+	if signedIn {
+		a.flash().Set(w, r, "alert", alert)
+	}
+	http.Redirect(w, r, a.paths().Login, http.StatusSeeOther)
+}
+
 // Routes mounts the sign-in pages on rt: the router, or a scope whose
 // filters run first.
 func (a *Auth) Routes(rt web.Routes) {
@@ -525,10 +560,21 @@ func (a *Auth) Routes(rt web.Routes) {
 		if err := a.ValidateEmailCodes(); err != nil {
 			panic(err)
 		}
+		for _, query := range []string{`SELECT bucket, hits, last_at, expires_at FROM auth_rate_limits LIMIT 0`, `SELECT user_id, challenge_digest, email_address, code_digest, expires_at, attempts FROM auth_email_changes LIMIT 0`} {
+			if _, err := a.DB.Read.ExecContext(ctx, query); err != nil {
+				panic(fmt.Sprintf("auth: email codes need the auth_rate_limits and auth_email_changes tables (docs/auth.md, Upgrading email codes): %v", err))
+			}
+		}
 		rt.Handle("GET "+p.Login, a.requestCodePage)
 		rt.Handle("POST "+p.Login, a.sendCode)
 		rt.Handle("GET "+p.Login+"/verify", a.verifyCodePage)
 		rt.Handle("POST "+p.Login+"/verify", a.confirmCode)
+		if a.EmailCodes.ChangeEmail {
+			rt.Handle("GET "+p.Login+"/email", a.changeEmailPage)
+			rt.Handle("POST "+p.Login+"/email", a.requestChange)
+			rt.Handle("GET "+p.Login+"/email/verify", a.verifyChangePage)
+			rt.Handle("POST "+p.Login+"/email/verify", a.confirmChange)
+		}
 	} else {
 		rt.Handle("GET "+p.Login, a.loginPage)
 		rt.Handle("POST "+p.Login, a.login)
@@ -538,11 +584,11 @@ func (a *Auth) Routes(rt web.Routes) {
 	}
 	rt.Handle("POST "+p.Logout, a.logout)
 	rt.Handle("DELETE "+p.Logout, a.logout)
+	if a.inFlight == nil {
+		a.inFlight = newSends()
+	}
 	if a.Mail == nil || a.EmailCodes != nil {
 		return
-	}
-	if a.resets == nil {
-		a.resets = newSends()
 	}
 	rt.Handle("GET "+p.Passwords+"/new", a.forgotPassword)
 	rt.Handle("POST "+p.Passwords, a.sendReset)
@@ -623,6 +669,7 @@ func (a *Auth) logout(w http.ResponseWriter, r *http.Request) error {
 	}
 	web.ClearCookie(w, a.cookie())
 	web.ClearCookie(w, codeCookie)
+	web.ClearCookie(w, changeCookie)
 	http.Redirect(w, r, a.paths().Login, http.StatusSeeOther)
 	return nil
 }
@@ -708,12 +755,13 @@ func (s *sends) wait() {
 	}
 }
 
-// Wait waits for the password reset emails being sent: for a test that
-// reads them, or a server shutting down (after http.Server.Shutdown, before
-// the database closes). Each takes a minute at most.
+// Wait waits for the emails Auth sends after answering (password resets and
+// email-change notices): for a test that reads them, or a server shutting
+// down (after http.Server.Shutdown, before the database closes). Each takes
+// a minute at most.
 func (a *Auth) Wait() {
-	if a.resets != nil {
-		a.resets.wait()
+	if a.inFlight != nil {
+		a.inFlight.wait()
 	}
 }
 
@@ -724,11 +772,11 @@ func (a *Auth) sendReset(w http.ResponseWriter, r *http.Request) error {
 		a.flash().Redirect(w, r, p.Passwords+"/new", "alert", msgTooMany)
 		return nil
 	}
-	if a.resets.start() {
+	if a.inFlight.start() {
 		email := r.PostFormValue("email_address")
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), time.Minute)
 		go func() {
-			defer a.resets.done()
+			defer a.inFlight.done()
 			defer cancel()
 			a.mailReset(ctx, email)
 		}()

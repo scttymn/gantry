@@ -146,6 +146,8 @@ func (rt *Router) Wrap(h Handler) http.Handler {
 // Fail answers err: its error page, unless the client has gone (then
 // nothing) or the response has started (then it's logged and the
 // connection is cut, so the client sees an error, not a whole-looking one).
+// An error that says when to come back (a RetryAfter method, as a refusal
+// by auth.Throttle has) sends it as Retry-After, in whole seconds.
 func (rt *Router) Fail(w http.ResponseWriter, r *http.Request, err error) {
 	if errors.Is(err, context.Canceled) && r.Context().Err() != nil {
 		return
@@ -159,6 +161,10 @@ func (rt *Router) Fail(w http.ResponseWriter, r *http.Request, err error) {
 			rt.Log.Warn("error after the response started", "path", r.URL.Path, "err", err)
 		}
 		panic(http.ErrAbortHandler)
+	}
+	var later interface{ RetryAfter() time.Duration }
+	if errors.As(err, &later) && later.RetryAfter() > 0 {
+		w.Header().Set("Retry-After", strconv.FormatInt(int64((later.RetryAfter()+time.Second-1)/time.Second), 10))
 	}
 	rt.answer(w, r, status, err)
 }
