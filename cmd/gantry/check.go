@@ -93,8 +93,16 @@ func developmentCheck(root string, args []string, out io.Writer) error {
 		}
 		fmt.Fprintf(out, "gantry check: %d violation(s), %d advisory finding(s)\n", report.Violations, report.Advisories)
 	}
+	var generatedErr error
+	if !*asJSON && hasSQLC(root) {
+		if err := generatedToolsReady(root); err != nil {
+			fmt.Fprintf(out, "gantry check: %v; generated files were not checked\n", err)
+		} else {
+			generatedErr = generatedCheck(root, out)
+		}
+	}
 	if *strict && report.Violations > 0 {
 		return errExit(1)
 	}
-	return nil
+	return generatedErr
 }

@@ -13,15 +13,27 @@ import (
 	"strings"
 )
 
-func generatedCheck(root string, out io.Writer) error {
+func generatedTools(root string) [][]string {
 	tools := [][]string{{"templ", "generate"}}
 	if hasQueries(root) {
 		tools = append(tools, []string{"sqlc", "generate"})
 	}
-	for _, tool := range tools {
+	return tools
+}
+
+func generatedToolsReady(root string) error {
+	for _, tool := range generatedTools(root) {
 		if _, err := lookPath(tool[0]); err != nil {
-			return fmt.Errorf("%s isn't installed (or isn't on PATH): check --generated runs the app's generators here, the versions its Dockerfile's toolchain installs", tool[0])
+			return fmt.Errorf("%s isn't installed (or isn't on PATH): gantry check runs the app's generators here, the versions its Dockerfile's toolchain installs", tool[0])
 		}
+	}
+	return nil
+}
+
+func generatedCheck(root string, out io.Writer) error {
+	tools := generatedTools(root)
+	if err := generatedToolsReady(root); err != nil {
+		return err
 	}
 	scratch, err := os.MkdirTemp("", "gantry-generated-")
 	if err != nil {
@@ -80,7 +92,7 @@ func generatedCheck(root string, out io.Writer) error {
 	for _, s := range stale {
 		fmt.Fprintln(out, s)
 	}
-	fmt.Fprintf(out, "gantry check --generated: %d stale generated file(s)\n", len(stale))
+	fmt.Fprintf(out, "gantry check: %d stale generated file(s)\n", len(stale))
 	if len(stale) > 0 {
 		return errExit(1)
 	}
@@ -126,25 +138,67 @@ func parseGenerated(rel string, body []byte) (g generatedFile, ok bool) {
 	return g, true
 }
 
+func hasSQLC(root string) bool {
+	_, err := os.Stat(filepath.Join(root, "sqlc.yaml"))
+	return err == nil
+}
+
 func hasQueries(root string) bool {
 	data, err := os.ReadFile(filepath.Join(root, "sqlc.yaml"))
 	if err != nil {
 		return false
 	}
-	for _, line := range strings.Split(string(data), "\n") {
+	lines := strings.Split(string(data), "\n")
+	for i, line := range lines {
 		v, ok := strings.CutPrefix(strings.TrimLeft(strings.TrimSpace(line), "- "), "queries:")
 		if !ok {
 			continue
 		}
-		pattern := filepath.Join(root, filepath.FromSlash(strings.Trim(strings.TrimSpace(v), `"'`)))
-		if info, err := os.Stat(pattern); err == nil && info.IsDir() {
-			pattern = filepath.Join(pattern, "*.sql")
-		}
-		if found, _ := filepath.Glob(pattern); len(found) > 0 {
-			return true
+		for _, pattern := range queryPatterns(v, lines[i+1:]) {
+			if queryPatternExists(root, pattern) {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+func queryPatterns(value string, rest []string) []string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		var patterns []string
+		for _, line := range rest {
+			item := strings.TrimSpace(line)
+			if item == "" || strings.HasPrefix(item, "#") {
+				continue
+			}
+			pattern, ok := strings.CutPrefix(item, "- ")
+			if !ok {
+				break
+			}
+			patterns = append(patterns, strings.Trim(strings.TrimSpace(pattern), `"'`))
+		}
+		return patterns
+	}
+	if strings.HasPrefix(value, "[") && strings.HasSuffix(value, "]") {
+		var patterns []string
+		for _, item := range strings.Split(value[1:len(value)-1], ",") {
+			if pattern := strings.Trim(strings.TrimSpace(item), `"'`); pattern != "" {
+				patterns = append(patterns, pattern)
+			}
+		}
+		return patterns
+	}
+	return []string{strings.Trim(value, `"'`)}
+}
+
+func queryPatternExists(root, pattern string) bool {
+	path := filepath.Join(root, filepath.FromSlash(pattern))
+	if info, err := os.Stat(path); err == nil && info.IsDir() {
+		path = filepath.Join(path, "*.sql")
+	}
+	found, _ := filepath.Glob(path)
+	return len(found) > 0
 }
 
 func copyApp(root, dir string) (generated map[string][]byte, err error) {
