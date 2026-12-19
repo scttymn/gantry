@@ -38,6 +38,9 @@ rt.Handle("GET /ws/rooms/{code}", func(w http.ResponseWriter, r *http.Request) e
 })
 ```
 
+`MaxClientsPerIP` is the per-address socket limit. Zero, the default, is no
+limit. 64 is a typical value behind a proxy.
+
 A mux that skips `rt.Handler()` never runs `rt.Proxies`. `web.ClientIP` is
 then the proxy's address, and `MaxClientsPerIP` counts every visitor as one.
 

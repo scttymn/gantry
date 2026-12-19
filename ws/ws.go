@@ -75,7 +75,8 @@ type Options struct {
 	SendBuffer int
 	// sockets the hub holds: 100,000; negative for no limit
 	MaxClients int
-	// sockets one address may hold: no limit
+	// sockets one address may hold: no limit when 0. 64 is typical behind
+	// a proxy. ClientIP names the address.
 	MaxClientsPerIP int
 	// ClientIP is the address MaxClientsPerIP counts a request under: the
 	// peer's when nil. Behind a proxy, as a deployed app is, every peer is
