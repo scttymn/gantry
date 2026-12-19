@@ -30,7 +30,7 @@ func LoadConfig(getenv func(string) string) Config {
 var smtpTLS = map[string]TLS{"": TLSMandatory, "mandatory": TLSMandatory, "opportunistic": TLSOpportunistic, "none": TLSNone}
 
 // Mailer is the app's one mail service. Send supplies the default From when a
-// message omits it. Inbox is present only for the development capture driver.
+// message omits it. Inbox is present only while Capturing.
 type Mailer struct {
 	From   string
 	Inbox  *Inbox
@@ -119,6 +119,13 @@ func (m *Mailer) Ready() bool {
 	return !logging
 }
 
+// Capturing reports whether this mailer captures messages in the development
+// Inbox instead of sending them, for development-only hints such as where to
+// read a sign-in code. A nil Mailer isn't capturing.
+func (m *Mailer) Capturing() bool {
+	return m != nil && m.Inbox != nil
+}
+
 func (m *Mailer) Send(ctx context.Context, msg Message) error {
 	if m == nil || m.sender == nil {
 		return ErrDisabled
@@ -131,7 +138,7 @@ func (m *Mailer) Send(ctx context.Context, msg Message) error {
 
 // Close closes the inbox when present; SMTP has no persistent connection.
 func (m *Mailer) Close() error {
-	if m != nil && m.Inbox != nil {
+	if m.Capturing() {
 		return m.Inbox.Close()
 	}
 	return nil
