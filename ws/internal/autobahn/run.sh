@@ -4,6 +4,8 @@ set -eu
 here=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 root=$(CDPATH='' cd -- "$here/../../.." && pwd)
 reports=${AUTOBAHN_REPORTS:-$root/.cache/autobahn/reports}
+mkdir -p "$reports"
+reports=$(CDPATH='' cd -- "$reports" && pwd)
 wstest=crossbario/autobahn-testsuite@sha256:519915fb568b04c9383f70a1c405ae3ff44ab9e35835b085239c258b6fac3074
 run=gantry-autobahn-$$
 server=$run-echo

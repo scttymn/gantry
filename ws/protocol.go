@@ -471,13 +471,8 @@ func checkOrigin(r *http.Request, patterns []string) bool {
 		return false
 	}
 	originHost := normalizeOriginHost(u.Scheme, u.Host)
-	if len(patterns) == 0 {
-		reqScheme := "http"
-		if r.TLS != nil {
-			reqScheme = "https"
-		}
-		reqHost := normalizeOriginHost(reqScheme, r.Host)
-		return strings.EqualFold(originHost, reqHost)
+	if originHost == requestHost(r.Host) {
+		return true
 	}
 	for _, pat := range patterns {
 		p := strings.TrimSpace(pat)
@@ -504,6 +499,14 @@ func normalizeOriginHost(scheme, host string) string {
 		h = strings.TrimSuffix(h, ":80")
 	}
 	return h
+}
+
+func requestHost(host string) string {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if strings.HasSuffix(h, ":443") {
+		return strings.TrimSuffix(h, ":443")
+	}
+	return strings.TrimSuffix(h, ":80")
 }
 
 func matchHostPattern(host, pattern string) bool {
@@ -546,6 +549,7 @@ func upgradeHTTP(w http.ResponseWriter, r *http.Request, originPatterns []string
 	rc := http.NewResponseController(w)
 	conn, rw, err := rc.Hijack()
 	if err != nil {
+		http.Error(w, "this connection can't be upgraded", http.StatusInternalServerError)
 		return nil, nil, false, err
 	}
 

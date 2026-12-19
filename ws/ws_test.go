@@ -1,6 +1,7 @@
 package ws
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/x509"
@@ -8,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -824,6 +826,7 @@ func TestOriginIsTheHostOrAnAllowedPattern(t *testing.T) {
 		{[]string{"*.example.com"}, "https://app.example.com", true},
 		{[]string{"*.example.com"}, "https://example.com.evil.test", false},
 		{[]string{"https://example.com"}, "https://example.com", true},
+		{[]string{"*.example.com"}, "http://HOST", true},
 	} {
 		srv := echoServer(t, New(Options{Ping: -1, OriginPatterns: c.patterns}), false)
 		h := http.Header{}
@@ -837,5 +840,115 @@ func TestOriginIsTheHostOrAnAllowedPattern(t *testing.T) {
 		if conn != nil {
 			conn.CloseNow()
 		}
+	}
+}
+
+func upgradeRequest(host, origin string) *http.Request {
+	r := httptest.NewRequest(http.MethodGet, "/", nil)
+	r.Host = host
+	r.Header.Set("Connection", "Upgrade")
+	r.Header.Set("Upgrade", "websocket")
+	r.Header.Set("Sec-WebSocket-Version", "13")
+	r.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+	if origin != "" {
+		r.Header.Set("Origin", origin)
+	}
+	return r
+}
+
+func TestOriginBehindAProxyThatEndsTLS(t *testing.T) {
+	hub := New(Options{Ping: -1})
+	defer hub.Close()
+	for _, c := range []struct {
+		host, origin string
+		allowed      bool
+	}{
+		{"example.com:443", "https://example.com", true},
+		{"example.com", "https://example.com:443", true},
+		{"example.com:443", "https://elsewhere.example", false},
+	} {
+		rec := httptest.NewRecorder()
+		_ = hub.Accept(rec, upgradeRequest(c.host, c.origin), "", "", Handler{})
+		if refused := rec.Code == http.StatusForbidden; refused == c.allowed {
+			t.Errorf("host %q, origin %q: answered %d, allowed %v", c.host, c.origin, rec.Code, c.allowed)
+		}
+	}
+}
+
+func TestAcceptAnswersAConnectionItCannotTake(t *testing.T) {
+	hub := New(Options{Ping: -1, MaxClientsPerIP: 1})
+	defer hub.Close()
+	for range 2 {
+		rec := httptest.NewRecorder()
+		err := hub.Accept(rec, upgradeRequest("example.com", ""), "", "", Handler{})
+		if err == nil || rec.Code != http.StatusInternalServerError {
+			t.Fatalf("a writer that can't hijack: err %v, answered %d; want an error and 500", err, rec.Code)
+		}
+	}
+}
+
+func TestDialReadTakesAPingInsideAMessageAtItsLimit(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	frame := func(b0 byte, payload []byte) []byte {
+		if len(payload) < 126 {
+			return append([]byte{b0, byte(len(payload))}, payload...)
+		}
+		return append([]byte{b0, 126, byte(len(payload) >> 8), byte(len(payload))}, payload...)
+	}
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		req, err := http.ReadRequest(bufio.NewReader(conn))
+		if err != nil {
+			return
+		}
+		var out []byte
+		out = append(out, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "+computeAcceptKey(req.Header.Get("Sec-WebSocket-Key"))+"\r\n\r\n"...)
+		out = append(out, frame(0x01, bytes.Repeat([]byte("a"), 2000))...)
+		out = append(out, frame(0x89, bytes.Repeat([]byte("p"), 100))...)
+		out = append(out, frame(0x80, bytes.Repeat([]byte("a"), 48))...)
+		if _, err := conn.Write(out); err != nil {
+			return
+		}
+		_, _ = io.Copy(io.Discard, conn)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	c, err := Dial(ctx, "ws://"+ln.Addr().String()+"/", &DialOptions{MaxMessageBytes: 2048})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.CloseNow()
+	if op, msg, err := c.Read(ctx); err != nil || op != OpText || len(msg) != 2048 {
+		t.Fatalf("a 2048-byte message with a ping inside: op %v, %d bytes, %v", op, len(msg), err)
+	}
+}
+
+func TestConnClosesWhileAnotherGoroutineReads(t *testing.T) {
+	srv := echoServer(t, New(Options{Ping: -1}), false)
+	c := dialTestWS(t, srv.URL, "/", nil)
+	read := make(chan error, 1)
+	go func() {
+		_, _, err := c.Read(context.Background())
+		read <- err
+	}()
+	if err := c.Close(StatusNormalClosure, ""); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-read:
+		if err == nil {
+			t.Fatal("Read returned a message after Close")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Read still waits after Close")
 	}
 }

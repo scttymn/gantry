@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -41,7 +42,7 @@ type Conn struct {
 	fragOp  Opcode
 	fragCmp bool
 	fragBuf []byte
-	closed  bool
+	closed  atomic.Bool
 }
 
 // DialError is a handshake the server refused, with its status.
@@ -165,7 +166,7 @@ func Dial(ctx context.Context, rawURL string, opts *DialOptions) (*Conn, error) 
 func (c *Conn) Write(ctx context.Context, op Opcode, data []byte) error {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
-	if c.closed {
+	if c.closed.Load() {
 		return net.ErrClosed
 	}
 	var mask [4]byte
@@ -190,7 +191,7 @@ func (c *Conn) Write(ctx context.Context, op Opcode, data []byte) error {
 func (c *Conn) writeRawFrame(wire []byte) error {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
-	if c.closed {
+	if c.closed.Load() {
 		return net.ErrClosed
 	}
 	_, err := c.conn.Write(wire)
@@ -202,7 +203,7 @@ func (c *Conn) writeRawFrame(wire []byte) error {
 func (c *Conn) Read(ctx context.Context) (Opcode, []byte, error) {
 	c.rmu.Lock()
 	defer c.rmu.Unlock()
-	if c.closed {
+	if c.closed.Load() {
 		return 0, nil, net.ErrClosed
 	}
 	if deadline, ok := ctx.Deadline(); ok {
@@ -234,7 +235,7 @@ func (c *Conn) Read(ctx context.Context) (Opcode, []byte, error) {
 			}
 			plen = int64(binary.BigEndian.Uint64(ext))
 		}
-		if plen < 0 || plen > c.maxMsg || int64(len(c.fragBuf))+plen > c.maxMsg {
+		if plen < 0 || plen > c.maxMsg || op == OpContinuation && int64(len(c.fragBuf))+plen > c.maxMsg {
 			return 0, nil, errMessageTooBig
 		}
 		var mask [4]byte
@@ -301,11 +302,10 @@ func (c *Conn) Read(ctx context.Context) (Opcode, []byte, error) {
 // connection.
 func (c *Conn) Close(code StatusCode, reason string) error {
 	c.wmu.Lock()
-	if c.closed {
+	if c.closed.Swap(true) {
 		c.wmu.Unlock()
 		return nil
 	}
-	c.closed = true
 	var mask [4]byte
 	_, _ = rand.Read(mask[:])
 	rb := []byte(reason)
@@ -326,11 +326,10 @@ func (c *Conn) Close(code StatusCode, reason string) error {
 // CloseNow closes the connection without a close frame.
 func (c *Conn) CloseNow() error {
 	c.wmu.Lock()
-	if c.closed {
+	if c.closed.Swap(true) {
 		c.wmu.Unlock()
 		return nil
 	}
-	c.closed = true
 	err := c.conn.Close()
 	c.wmu.Unlock()
 	return err

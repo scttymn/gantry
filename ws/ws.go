@@ -15,9 +15,10 @@
 // The last line sends the room the latest board at most once a second,
 // however often it changes.
 //
-// On Linux, macOS and FreeBSD one poller (epoll, kqueue) watches every
-// socket and a few workers read and write them, so a socket costs no
-// goroutine; elsewhere each has a reader of its own. A client that falls
+// On Linux, macOS and FreeBSD one poller (epoll, kqueue) watches every plain
+// TCP socket and a few workers read and write them, so a socket costs no
+// goroutine; a socket elsewhere, or over TLS the server ends itself, has a
+// reader of its own. A client that falls
 // SendBuffer frames behind is closed, or with DropOldest loses its oldest
 // frame. Rooms and coalescing are in this process's memory; a gantry app is
 // one process.
@@ -96,9 +97,9 @@ type Options struct {
 	// client: for clients that only need the latest state.
 	DropOldest bool
 	// OriginPatterns are the browser origins allowed besides the request's
-	// own host: "app.example.com", "*.example.com", "https://example.com",
-	// or "*" for any. A request without an Origin (not a browser's) is
-	// allowed.
+	// own host, by host: "app.example.com", "*.example.com", or "*" for
+	// any; a URL's scheme is ignored. A request without an Origin (not a
+	// browser's) is allowed.
 	OriginPatterns []string
 }
 
@@ -357,9 +358,9 @@ func (h *Hub) Accept(w http.ResponseWriter, r *http.Request, room, clientID stri
 // room and runs OnJoin. It answers the request itself however it ends: an
 // HTTP error before the upgrade (403 for an origin not allowed, 429 for a
 // full room or address, 503 for a full or closed hub), a close frame
-// after. The error says why, for a log: the handler returns nil. On Linux,
-// macOS and FreeBSD it returns once the client has joined; elsewhere, once
-// it has gone.
+// after. The error says why, for a log: the handler returns nil. It
+// returns once the client has joined when the poller watches its socket
+// (see the package doc), and otherwise once the client has gone.
 func (h *Hub) AcceptWith(w http.ResponseWriter, r *http.Request, opts AcceptOptions) error {
 	if h.closed.Load() {
 		http.Error(w, "server shutting down", http.StatusServiceUnavailable)
@@ -438,7 +439,7 @@ func (h *Hub) AcceptWith(w http.ResponseWriter, r *http.Request, opts AcceptOpti
 	c.lastRecvNs.Store(nowNs)
 
 	if h.closed.Load() {
-		_ = conn.Close()
+		refuseUpgraded(conn, StatusGoingAway, ErrClosed)
 		h.releaseReservedQuota(ip)
 		return ErrClosed
 	}
@@ -449,9 +450,7 @@ func (h *Hub) AcceptWith(w http.ResponseWriter, r *http.Request, opts AcceptOpti
 			if errors.Is(err, ErrClosed) {
 				code = StatusGoingAway
 			}
-			_ = conn.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
-			_, _ = conn.Write(compileCloseFrame(code, err.Error()))
-			_ = conn.Close()
+			refuseUpgraded(conn, code, err)
 			h.releaseReservedQuota(ip)
 			return err
 		}
@@ -475,7 +474,7 @@ func (h *Hub) AcceptWith(w http.ResponseWriter, r *http.Request, opts AcceptOpti
 		c.cbMu.Lock()
 		if err := h.poller.AddRead(c.fd); err != nil {
 			c.cbMu.Unlock()
-			c.finalizeClose(StatusGoingAway, "poller error", false)
+			c.finalizeClose(StatusInternalError, "poller error", true)
 			return err
 		}
 		if c.handler.OnJoin != nil {
@@ -492,6 +491,12 @@ func (h *Hub) AcceptWith(w http.ResponseWriter, r *http.Request, opts AcceptOpti
 	}
 	c.runFallbackReader(nil)
 	return nil
+}
+
+func refuseUpgraded(conn net.Conn, code StatusCode, err error) {
+	_ = conn.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+	_, _ = conn.Write(compileCloseFrame(code, err.Error()))
+	_ = conn.Close()
 }
 
 func (h *Hub) resolveRoomLimit(override int) int {
