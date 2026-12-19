@@ -15,6 +15,12 @@
 // The last line sends the room the latest board at most once a second,
 // however often it changes.
 //
+// Mount the socket on the Router. Handler's middleware leaves the upgrade
+// alone, and Proxies records the visitor's address, so ClientIP: web.ClientIP
+// is the address a trusted proxy named (CF-Connecting-IP behind Cloudflare).
+// A mux that skips Router.Handler never runs Proxies, and web.ClientIP is
+// then the proxy's own address.
+//
 // On Linux, macOS and FreeBSD one poller (epoll, kqueue) watches every plain
 // TCP socket and a few workers read and write them, so a socket costs no
 // goroutine; a socket elsewhere, or over TLS the server ends itself, has a
@@ -69,11 +75,13 @@ type Options struct {
 	SendBuffer int
 	// sockets the hub holds: 100,000; negative for no limit
 	MaxClients int
-	// sockets one address may hold: no limit
+	// sockets one address may hold: no limit when 0. 64 is typical behind
+	// a proxy. ClientIP names the address.
 	MaxClientsPerIP int
 	// ClientIP is the address MaxClientsPerIP counts a request under: the
 	// peer's when nil. Behind a proxy, as a deployed app is, every peer is
-	// the proxy: pass web.ClientIP.
+	// the proxy: pass web.ClientIP, and mount the socket on the Router so
+	// Proxies has recorded the visitor's address.
 	ClientIP func(*http.Request) string
 	// clients a room holds: no limit
 	MaxRoomClients int
