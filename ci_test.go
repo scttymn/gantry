@@ -62,6 +62,9 @@ func TestBinCIRunsTheCIWorkflow(t *testing.T) {
 		"shellcheck's script":    `bin/shellcheck`,
 		"TLA+ script":            `bin/tlc`,
 		"ciplan command":         `./internal/ciplan/cmd/ciplan`,
+		"ws's other systems":     `for goos in ([\w ]+); do`,
+		"ws's macOS tests":       `go test -race (\./ws/\S+)`,
+		"Autobahn's script":      `ws/internal/autobahn/run\.sh`,
 	} {
 		found := regexp.MustCompile(re).FindAllStringSubmatch(workflow, -1)
 		if len(found) == 0 {

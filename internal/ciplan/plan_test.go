@@ -51,6 +51,8 @@ func sampleInputs() Inputs {
 			pkg("auth", "db", "sign", "token", "web", "test:internal/testenv"),
 			pkg("testkit", "db", "web", "internal/featuremap", "test:internal/testenv"),
 			pkg("cmd/gantry", "devcheck", "internal/pins", "testkit", "test:internal/testenv"),
+			pkg("ws"),
+			pkg("ws/internal/autobahn", "ws"),
 		},
 		Specs:            []string{"spec/Auth.tla", "spec/Jobs.tla", "spec/PageCache.tla", "spec/Ticks.tla"},
 		Scripts:          []string{"bin/ci", "bin/go", "bin/shellcheck", "bin/tlc", ".githooks/pre-push"},
@@ -249,6 +251,19 @@ func TestPlanDropsARunOfAPackageTestedWhole(t *testing.T) {
 	got := Plan([]string{"README.md", "devcheck/rules.go", "cmd/gantry/new.go"}, sampleInputs())
 	if len(got.Runs) != 0 {
 		t.Errorf("Runs = %v, of packages already tested whole", got.Runs)
+	}
+}
+
+func TestPlanWS(t *testing.T) {
+	for _, f := range []string{"ws/ws.go", "ws/poller_kqueue.go", "ws/internal/autobahn/main.go", "ws/internal/autobahn/run.sh", "ws/internal/autobahn/pypy/sitecustomize.py"} {
+		if got := Plan([]string{f}, sampleInputs()); !got.NeedWS || !slices.Contains(got.Packages, "./ws/internal/autobahn") {
+			t.Errorf("%s: want ws's checks and the Autobahn server's build: %+v", f, got)
+		}
+	}
+	for _, f := range []string{"web/web.go", "db/db.go", "README.md"} {
+		if got := Plan([]string{f}, sampleInputs()); got.NeedWS {
+			t.Errorf("%s doesn't reach ws, but plans its checks: %+v", f, got)
+		}
 	}
 }
 

@@ -32,7 +32,7 @@ func DevelopmentWithRules(next http.Handler, root string, log *slog.Logger, rule
 			_, _ = io.WriteString(w, developmentCSS)
 			return
 		}
-		if r.Method == http.MethodGet && WantsHTML(r) {
+		if r.Method == http.MethodGet && r.Header.Get("Upgrade") == "" && WantsHTML(r) {
 			warnings, err := devcheck.ScanWithRules(root, rules)
 			if err != nil {
 				if log != nil {

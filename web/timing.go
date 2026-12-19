@@ -1,8 +1,10 @@
 package web
 
 import (
+	"bufio"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"time"
 )
@@ -40,6 +42,13 @@ func (w *timingWriter) WriteHeader(status int) {
 		w.Header().Add("Server-Timing", fmt.Sprintf("gantry;dur=%.3f;desc=\"Time to response headers\"", float64(time.Since(w.started))/float64(time.Millisecond)))
 	}
 	w.ResponseWriter.WriteHeader(status)
+}
+func (w *timingWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := http.NewResponseController(w.ResponseWriter).Hijack()
+	if err == nil {
+		w.wrote = true
+	}
+	return conn, rw, err
 }
 func (w *timingWriter) Write(p []byte) (int, error) {
 	if !w.wrote {

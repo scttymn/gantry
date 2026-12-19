@@ -70,7 +70,10 @@ name, an app's `bin/gantry` template and goldens among them), TLA+ model checkin
 on every spec in `spec/` (`bin/tlc`), a short fuzz smoke pass over the framework's
 `testing.F` targets, the bench
 modules' tests (below), and the release's build and its probe on a made-up
-tag. Run
+tag. A change reaching `ws` also runs its tests on macOS (its kqueue poller),
+`go vet` of it for macOS, FreeBSD and Windows, and the Autobahn conformance
+suite against its echo server (`ws/internal/autobahn/run.sh`, in Docker; a
+failed run uploads the suite's reports). Run
 golangci-lint and govulncheck with
 `bin/go go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@<version> run ./...`
 (`GANTRY_DIR=bench` or `bench/feed` before it for a bench module) and
@@ -114,8 +117,10 @@ another's plan: a skipped job would pass.
 `bin/ci` runs those checks here, step by step under the workflow's names, as
 `ciplan` plans them, and stops at the first that fails: every check, or with
 `--changed [BASE]` those the changes since `BASE` (`origin/main`) and in the
-tree need. `bin/ci --fast` leaves out the race detector and the release's build
-(and combines with `--changed`). In a git worktree, `bin/ci` and `bin/go` mount
+tree need. `bin/ci --fast` leaves out the race detector, Autobahn and the
+release's build (and combines with `--changed`). `ws`'s macOS tests run only
+on a Mac with Go installed; elsewhere `bin/ci` says the workflow's `ws-macos`
+job runs them. In a git worktree, `bin/ci` and `bin/go` mount
 the repository's `.git` read-only into the container, so git works there as
 outside it; `internal/hygiene`'s tests fail, not skip, in a checkout git can't
 read. Its Postgres is

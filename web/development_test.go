@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/scttymn/gantry/devcheck"
@@ -88,5 +89,28 @@ func TestDevelopmentExtendedRules(t *testing.T) {
 	DevelopmentWithRules(page, root, nil, rules).ServeHTTP(rec, httptest.NewRequest("GET", "/", nil))
 	if !strings.Contains(rec.Body.String(), "extra-feature") || !strings.Contains(rec.Body.String(), "Use the helper") {
 		t.Fatal(rec.Body.String())
+	}
+}
+
+func TestDevelopmentLeavesAnUpgradeUnscanned(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "page.extra"), []byte("custom"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	var scans atomic.Int32
+	rules := []devcheck.Rule{{ID: "count", Severity: devcheck.Advice, Purpose: "Count scans", Guidance: "Nothing", Extensions: []string{".extra"}, Check: func(*devcheck.Source, func(int, string)) error {
+		scans.Add(1)
+		return nil
+	}}}
+	h := DevelopmentWithRules(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}), root, nil, rules)
+	upgrade := httptest.NewRequest(http.MethodGet, "/socket", nil)
+	upgrade.Header.Set("Upgrade", "websocket")
+	h.ServeHTTP(httptest.NewRecorder(), upgrade)
+	if n := scans.Load(); n != 0 {
+		t.Fatalf("an upgrade scanned the source %d times", n)
+	}
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
+	if scans.Load() == 0 {
+		t.Fatal("a page didn't scan the source")
 	}
 }

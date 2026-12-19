@@ -1,0 +1,12 @@
+{
+  "outdir": "/reports/servers",
+  "servers": [
+    {
+      "agent": "gantry-ws",
+      "url": "ws://echo:9001"
+    }
+  ],
+  "cases": ["*"],
+  "exclude-cases": [],
+  "exclude-agent-cases": {}
+}

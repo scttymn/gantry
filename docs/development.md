@@ -71,7 +71,8 @@ as proof. Checks run at startup, not continuously during Houston's rebuilds.
 | `view-db` | Violation | Keep pages cacheable and testable without a database: controllers load, views draw | a view uses models.New, models.Queries, db.DB or a DB's Read/Write pool; load the data in the controller's action and pass plain values to the component |
 | `raw-html` | Violation | Keep templ's escaping, which stops a visitor's text running as the page's HTML or script | templ.Raw and templ.JSUnsafeFuncCall skip escaping; write { value } (templ.URL for links), or document the escaping with an exception |
 | `env-outside-config` | Violation | Read the environment once, in config, so it's checked at start and tests set it as a value | os.Getenv in app/; add a field to config.Config and give it to what needs it |
-| `background-work` | Violation | Use jobs for work after the response, so a deploy or a crash doesn't lose it and failures are retried | a go statement, time.Sleep or time.AfterFunc in app/; enqueue a job (EnqueueIn, EnqueueAt), broadcast with live, or use sync.WaitGroup.Go for work the request waits for |
+| `background-work` | Violation | Use jobs for work after the response, so a deploy or a crash doesn't lose it and failures are retried | a go statement, time.Sleep or time.AfterFunc in app/; enqueue a job (EnqueueIn, EnqueueAt) for work that must happen, broadcast with live or a ws.Hub (BroadcastLatest coalesces pushes a client re-syncs), or use sync.WaitGroup.Go for work the request waits for |
+| `websocket-library` | Advice | Serve WebSockets with gantry's ws.Hub rather than rebuild its rooms, limits and coalesced pushes on another package | a third-party WebSocket package (gorilla/websocket, coder/websocket, nhooyr.io/websocket, golang.org/x/net/websocket, gobwas/ws, lxzan/gws) in app/; use ws.Hub (Accept, Broadcast, BroadcastLatest) and ws.Dial, or document why with an exception |
 | `http-client` | Violation | Bound every outbound request, so a slow server can't hold requests and jobs forever | http.DefaultClient, http.Get, Head, Post and PostForm have no timeout; send with an &http.Client{Timeout: ...} of your own |
 | `sql-outside-models` | Violation | Keep SQL in app/models, where sqlc checks it against the schema | raw SQL or a *sql.DB in app/ outside app/models; write the query in app/models/<table>.sql and call models.New(c.DB.Read).Name(ctx), or models.New(tx) in c.DB.Tx |
 | `cross-origin-bypass` | Violation | Keep cross-site request protection on every state-changing route but the callbacks that prove themselves | web.CrossOrigin's bypass patterns exempt every method and request they match; route the one callback with rt.CrossOriginCallback("POST /path", h), and have it check its own proof (OAuth state, a signature) |
@@ -100,8 +101,8 @@ review/performance-measurement questions.
 
 The layout rules hold an app to [its layout](plans/gantry.md#an-apps-layout)
 and read only `app/`: `import-boundary`, `view-db`, `env-outside-config`,
-`background-work`, `sql-outside-models`, `read-then-write`, `get-mutates`,
-`inline-download`, `cached-scope` and `cache-set-cookie`. `import-boundary` tells the app's own packages by the app's
+`background-work`, `websocket-library`, `sql-outside-models`, `read-then-write`,
+`get-mutates`, `inline-download`, `cached-scope` and `cache-set-cookie`. `import-boundary` tells the app's own packages by the app's
 import path, from the nearest `go.mod` at or above it (an `--in-module` app's
 is under its module's path), and sorts them by folder: `app/models`,
 `app/services/*`, `app/shared/*`, `app/mailers` and `app/jobs`, and every other
@@ -113,7 +114,8 @@ through a helper. `sql-outside-models` allows `database/sql`'s types sqlc's
 code uses (`sql.NullTime`, `sql.ErrNoRows`); it flags `*sql.DB`, `sql.Open`,
 and SQL run on a DB's `Read` or `Write` pool or a `*db.Tx` outside
 `app/models`. `background-work` allows `sync.WaitGroup.Go`, whose goroutines
-the request waits for. `http-client`, `raw-html`, `cross-origin-bypass` and
+the request waits for, and points a push to sockets that a client re-syncs
+anyway at `ws.Hub`'s `BroadcastLatest`, not a job. `http-client`, `raw-html`, `cross-origin-bypass` and
 `tx-defer` read every Go file, gantry's own included.
 
 `comments` holds an app to no comments at all: Go, tests included, `.templ`,

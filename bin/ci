@@ -7,7 +7,7 @@
 #   bin/ci                    every step, as main's CI runs them
 #   bin/ci --changed [BASE]   the steps the changes since BASE (origin/main) and in
 #                             the tree need; every step when git can't say what changed
-#   bin/ci --fast             without the race detector and the release's build
+#   bin/ci --fast             without the race detector, Autobahn and the release's build
 #
 # Tests on Postgres get GANTRY_TEST_POSTGRES_URL's server, or a throwaway
 # postgres:17 of their own; with neither they skip, and say so. Go's caches are
@@ -130,10 +130,10 @@ eval "$plan_sh"
 if [ -n "$PLAN_FULL" ]; then
 	echo "every check"
 else
-	printf 'changed since %s: packages=[%s] runs=[%s] cgo=%s postgres=%s race=%s lint=%s tla=[%s] fuzz=%d scripts=%d bench=[%s] release=%s\n' \
+	printf 'changed since %s: packages=[%s] runs=[%s] cgo=%s postgres=%s race=%s lint=%s tla=[%s] fuzz=%d scripts=%d bench=[%s] release=%s ws=%s\n' \
 		"$base" "${PLAN_PACKAGES[*]-}" "${PLAN_RUNS[*]-}" "${PLAN_NEED_CGO:-0}" "${PLAN_NEED_POSTGRES:-0}" \
 		"${PLAN_NEED_RACE:-0}" "${PLAN_NEED_LINT:-0}" "${PLAN_TLA_SPECS[*]-}" "${#PLAN_FUZZ_TARGETS[@]}" \
-		"${#PLAN_SHELL_SCRIPTS[@]}" "${PLAN_BENCH_MODULES[*]-}" "${PLAN_NEED_RELEASE:-0}"
+		"${#PLAN_SHELL_SCRIPTS[@]}" "${PLAN_BENCH_MODULES[*]-}" "${PLAN_NEED_RELEASE:-0}" "${PLAN_NEED_WS:-0}"
 fi
 if [ -z "$PLAN_ANY" ]; then
 	printf '\nbin/ci --changed: nothing changed since %s\n' "$base"
@@ -206,6 +206,22 @@ fi
 if [ -n "$PLAN_NEED_VET" ] && [ "${#PLAN_LINT_PACKAGES[@]}" -gt 0 ]; then
 	step "go vet"
 	toolchain -- go vet "${PLAN_LINT_PACKAGES[@]}"
+fi
+
+if [ -n "$PLAN_NEED_WS" ]; then
+	step "ws for other systems"
+	for goos in darwin freebsd windows; do
+		toolchain -- env GOOS="$goos" go vet ./ws/...
+	done
+
+	step "ws on macOS (kqueue)"
+	if [ "$(uname -s)" = Darwin ] && command -v go >/dev/null && [ -n "$fast" ]; then
+		go test ./ws/...
+	elif [ "$(uname -s)" = Darwin ] && command -v go >/dev/null; then
+		go test -race ./ws/...
+	else
+		echo "kqueue is macOS's: the workflow's ws-macos job runs ws's tests there"
+	fi
 fi
 
 if [ -n "$PLAN_NEED_FMT" ]; then
@@ -286,8 +302,13 @@ if [ "${#PLAN_BENCH_MODULES[@]}" -gt 0 ]; then
 fi
 
 if [ -n "$fast" ]; then
-	printf '\nbin/ci --fast: passed, without the race detector and the release build\n'
+	printf '\nbin/ci --fast: passed, without the race detector, Autobahn and the release build\n'
 	exit
+fi
+
+if [ -n "$PLAN_NEED_WS" ]; then
+	step "Autobahn test suite"
+	timeout 1800 ws/internal/autobahn/run.sh
 fi
 
 if [ -n "$PLAN_NEED_RELEASE" ]; then

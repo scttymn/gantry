@@ -130,6 +130,16 @@ func notify() {
 			"cmd/shop/main.go":        "package main\n\nfunc main() {\n\tgo func() { serve() }()\n}\n",
 		}, nil},
 
+		{"a WebSocket package of its own", "websocket-library", map[string]string{
+			"app/games/socket.go":  "package games\n\nimport (\n\t\"github.com/gorilla/websocket\"\n\tws \"github.com/coder/websocket/wsjson\"\n\t\"golang.org/x/net/websocket\"\n)\n",
+			"app/games/client.go":  "package games\n\nimport \"nhooyr.io/websocket\"\n",
+			"cmd/probe/main.go":    "package main\n\nimport \"github.com/gorilla/websocket\"\n",
+			"app/games/similar.go": "package games\n\nimport \"github.com/gorilla/websocketx\"\n",
+		}, []string{"app/games/client.go:3", "app/games/socket.go:4", "app/games/socket.go:5", "app/games/socket.go:6"}},
+		{"gantry's own ws", "websocket-library", map[string]string{
+			"app/games/socket.go": "package games\n\nimport \"github.com/scttymn/gantry/ws\"\n\nfunc push(h *ws.Hub, f *ws.Frame) { h.BroadcastLatest(\"lobby\", \"games\", time.Second, f) }\n",
+		}, nil},
+
 		{"requests with no timeout", "http-client", map[string]string{"app/services/feed/feed.go": `package feed
 
 import h "net/http"
@@ -958,6 +968,39 @@ func (a *App) pages(rt *web.Router) {
 	}
 	if len(want) > 0 {
 		t.Fatalf("no finding for %v in %+v", want, got)
+	}
+}
+
+func TestBackgroundWorkNamesWhatToUse(t *testing.T) {
+	root := t.TempDir()
+	put(t, root, "go.mod", "module example.com/shop\n")
+	put(t, root, "app/games/controller.go", "package games\n\nimport \"time\"\n\nfunc push() {\n\tgo send()\n\ttime.Sleep(time.Second)\n\ttime.AfterFunc(3*time.Second, send)\n}\n")
+	got, err := Scan(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[int][]string{
+		6: {"a.Jobs", "live", "ws.Hub", "BroadcastLatest", "sync.WaitGroup.Go"},
+		7: {"EnqueueIn", "EnqueueAt", "BroadcastLatest"},
+		8: {"a deploy or a crash loses it", "must happen", "EnqueueIn", "EnqueueAt", "re-syncs", "BroadcastLatest", "BroadcastLatestFunc"},
+	}
+	for _, w := range got {
+		if w.Rule != "background-work" {
+			continue
+		}
+		parts, ok := want[w.Line]
+		if !ok {
+			t.Errorf("an unexpected finding at line %d: %s", w.Line, w.Message)
+		}
+		for _, part := range parts {
+			if !strings.Contains(w.Message, part) {
+				t.Errorf("line %d: %q doesn't say %q", w.Line, w.Message, part)
+			}
+		}
+		delete(want, w.Line)
+	}
+	if len(want) > 0 {
+		t.Fatalf("no background-work finding at lines %v in %+v", slices.Sorted(maps.Keys(want)), got)
 	}
 }
 

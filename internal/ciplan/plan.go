@@ -14,7 +14,9 @@
 // them, and one with no spec runs every spec, so bin/tlc fails on it. A file
 // another package's test reads runs that package's tests
 // (TestCrossPackageReadsArePlanned), and a change reaching a package an app's
-// cgo build builds differently runs the cgo passes.
+// cgo build builds differently runs the cgo passes. A change reaching ws, or
+// its Autobahn server, runs ws's checks no Linux container can: its tests on
+// macOS (kqueue), its builds for other systems, and the Autobahn suite.
 package ciplan
 
 import (
@@ -109,6 +111,7 @@ type Result struct {
 	NeedLintCGO  bool         `json:"need_lint_cgo"`
 	NeedVuln     bool         `json:"need_vuln"`
 	NeedRelease  bool         `json:"need_release"`
+	NeedWS       bool         `json:"need_ws"`
 	Packages     []string     `json:"packages"`
 	Runs         []Run        `json:"runs"`
 	LintPackages []string     `json:"lint_packages"`
@@ -121,7 +124,7 @@ type Result struct {
 // Any reports whether the plan includes any work to run.
 func (r Result) Any() bool {
 	return r.Full || r.NeedTidy || r.NeedCGO || r.NeedRace || r.NeedVet ||
-		r.NeedFmt || r.NeedLint || r.NeedLintCGO || r.NeedVuln || r.NeedRelease ||
+		r.NeedFmt || r.NeedLint || r.NeedLintCGO || r.NeedVuln || r.NeedRelease || r.NeedWS ||
 		len(r.Packages) > 0 || len(r.Runs) > 0 || len(r.BenchModules) > 0 ||
 		len(r.ShellScripts) > 0 || len(r.TLASpecs) > 0 || len(r.FuzzTargets) > 0
 }
@@ -140,6 +143,7 @@ func FullPlan(allSpecs, allScripts []string) Result {
 		NeedLintCGO:  true,
 		NeedVuln:     true,
 		NeedRelease:  true,
+		NeedWS:       true,
 		Packages:     []string{"./..."},
 		LintPackages: []string{"./..."},
 		BenchModules: []string{"bench", "bench/feed"},
@@ -288,6 +292,7 @@ func Plan(changed []string, in Inputs) Result {
 	if closure[in.Module+"/cmd/gantry"] {
 		res.NeedRelease = true
 	}
+	res.NeedWS = closure[in.Module+"/ws"] || closure[in.Module+"/ws/internal/autobahn"]
 	for imp := range tested {
 		if g.usesPostgres[imp] {
 			res.NeedPostgres = true
