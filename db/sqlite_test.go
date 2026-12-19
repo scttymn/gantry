@@ -65,6 +65,38 @@ func TestSQLiteReadOnlyTxWhileWriting(t *testing.T) {
 	}
 }
 
+func TestSQLiteWaitForTheWriteLockEndsWithItsContext(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.sqlite3")
+	a, _ := sqlitePool(path, false)
+	b, _ := sqlitePool(path, false)
+	defer a.Close()
+	defer b.Close()
+	holding, err := a.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holding.Rollback()
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	tx, err := b.BeginTx(ctx, nil)
+	if err == nil {
+		tx.Rollback()
+	}
+	if took := time.Since(start); !errors.Is(err, context.DeadlineExceeded) || took > 2*time.Second {
+		t.Fatalf("after %v: %v; want the context's error when it ends, not at SQLite's 5 s busy timeout", took, err)
+	}
+	release := time.AfterFunc(300*time.Millisecond, func() { holding.Rollback() })
+	defer release.Stop()
+	ctx, cancel = context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	tx, err = b.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("waiting for the lock, with time left: %v", err)
+	}
+	tx.Rollback()
+}
+
 func TestSQLiteCancelAfterAnswer(t *testing.T) {
 	d := sqliteOne(t)
 	mustExec(t, d, `CREATE TABLE n (i integer)`)

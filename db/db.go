@@ -21,12 +21,12 @@
 // SQLite translated from C to Go, which has them all.
 //
 // On SQLite, every connection has WAL (readers never wait for the writer),
-// a busy timeout (a connection waits for a lock instead of failing),
-// foreign keys enforced, synchronous NORMAL and temp_store MEMORY (a
-// production image has no /tmp for SQLite's temporary files), and the read
-// pool's are query_only: a write there is an error. Each connection's
-// transactions are BEGIN IMMEDIATE: one takes
-// the write lock when it starts, not part-way through when it first writes.
+// a busy timeout (a connection waits for a lock instead of failing, until
+// the call's context ends), foreign keys enforced, synchronous NORMAL and
+// temp_store MEMORY (a production image has no /tmp for SQLite's temporary
+// files), and the read pool's are query_only: a write there is an error.
+// Each connection's transactions are BEGIN IMMEDIATE: one takes the write
+// lock when it starts, not part-way through when it first writes.
 // Times are written in UTC, as "2006-01-02 15:04:05.999999999+00:00": text
 // that sorts in time order, and that SQLite's date functions read. Text
 // without a zone (Rails' "2006-01-02 15:04:05.000000") reads as UTC, and

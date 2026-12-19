@@ -41,6 +41,9 @@ extern sqlite3_int64 sqlite3_last_insert_rowid(sqlite3*);
 extern const char *sqlite3_errmsg(sqlite3*);
 extern const char *sqlite3_errstr(int);
 extern void sqlite3_interrupt(sqlite3*);
+extern int sqlite3_is_interrupted(sqlite3*);
+extern int sqlite3_busy_handler(sqlite3*, int(*)(void*, int), void*);
+extern int sqlite3_sleep(int);
 extern int sqlite3_get_autocommit(sqlite3*);
 extern int sqlite3_compileoption_used(const char*);
 extern int sqlite3_stmt_status(sqlite3_stmt*, int, int);
@@ -86,6 +89,34 @@ static void gantry_row(sqlite3_stmt *s, int ncol, gantry_col *cols) {
 		case 4: c->p = sqlite3_column_blob(s, i); c->n = sqlite3_column_bytes(s, i); break;
 		}
 	}
+}
+
+// SQLite's own busy handler (PRAGMA busy_timeout's), on its schedule and
+// timeout, except that it gives up once the connection is interrupted: the
+// call waiting for the lock ends with its context, as with the other build's
+// driver. PRAGMA busy_timeout reads 0 once it's installed.
+typedef struct { sqlite3 *db; int timeout; } gantry_busy;
+
+static int gantry_busy_wait(void *p, int count) {
+	static const int delays[] = {1, 2, 5, 10, 15, 20, 25, 25, 25, 50, 50, 100};
+	static const int totals[] = {0, 1, 3, 8, 18, 33, 53, 78, 103, 128, 178, 228};
+	gantry_busy *b = p;
+	int delay = count < 12 ? delays[count] : 100;
+	int prior = count < 12 ? totals[count] : 228 + 100 * (count - 11);
+	if (prior + delay > b->timeout) delay = b->timeout - prior;
+	if (delay <= 0 || sqlite3_is_interrupted(b->db)) return 0;
+	sqlite3_sleep(delay);
+	return 1;
+}
+
+static int gantry_busy_install(gantry_busy *b) {
+	sqlite3_stmt *s;
+	int rc = sqlite3_prepare_v2(b->db, "PRAGMA busy_timeout", -1, &s, 0);
+	if (rc != 0) return rc;
+	if (sqlite3_step(s) == 100) b->timeout = (int)sqlite3_column_int64(s, 0); // SQLITE_ROW
+	rc = sqlite3_finalize(s);
+	if (rc != 0 || b->timeout <= 0) return rc;
+	return sqlite3_busy_handler(b->db, gantry_busy_wait, b);
 }
 
 // A step, and the row it comes to read into cols, as many columns of it as
@@ -186,12 +217,18 @@ func (c cConnector) Connect(ctx context.Context) (driver.Conn, error) {
 		return nil, err
 	}
 	C.sqlite3_extended_result_codes(db, 1)
-	conn := &cConn{db: db, begin: c.begin}
+	conn := &cConn{db: db, begin: c.begin, busy: (*C.gantry_busy)(C.malloc(C.sizeof_gantry_busy))}
+	*conn.busy = C.gantry_busy{db: db}
 	for _, p := range c.pragmas {
 		if _, err := conn.ExecContext(ctx, "PRAGMA "+p, nil); err != nil {
 			conn.Close()
 			return nil, err
 		}
+	}
+	if rc := C.gantry_busy_install(conn.busy); rc != sqliteOK {
+		err := conn.err(rc)
+		conn.Close()
+		return nil, err
 	}
 	return conn, nil
 }
@@ -274,6 +311,7 @@ func sqliteErr(db *C.sqlite3, rc C.int) error {
 type cConn struct {
 	db    *C.sqlite3
 	begin string
+	busy  *C.gantry_busy
 }
 
 func (c *cConn) err(rc C.int) error { return sqliteErr(c.db, rc) }
@@ -387,8 +425,11 @@ func (c *cConn) Close() error {
 	if c.db == nil {
 		return nil
 	}
+	C.sqlite3_busy_handler(c.db, nil, nil)
 	rc := C.sqlite3_close_v2(c.db)
 	c.db = nil
+	C.free(unsafe.Pointer(c.busy))
+	c.busy = nil
 	if rc != sqliteOK {
 		return sqliteErr(nil, rc)
 	}
