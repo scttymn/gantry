@@ -437,7 +437,7 @@ func TestBenchReportsModerncsPrepare(t *testing.T) {
 	cmd.Dir = checkout
 	out, err := cmd.Output()
 	if err != nil {
-		t.Fatalf("go mod download modernc.org/sqlite: %v", err)
+		t.Fatalf("go mod download modernc.org/sqlite: %v: %s", err, out)
 	}
 	var module struct{ Dir string }
 	if err := json.Unmarshal(out, &module); err != nil || module.Dir == "" {
