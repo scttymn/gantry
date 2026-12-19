@@ -13,7 +13,8 @@ import (
 // (Rails' structure.sql), which needs pg_dump installed. An app writes it to
 // db/schema.sql after migrating (as Rails keeps schema.rb), and sqlc reads
 // that, rather than replaying every migration. Tables named in skip (the
-// migrations' version tables) are left out, and so are gantry's own
+// migrations' version tables) are left out, with the table+"_goose" that
+// Migrate keeps of each from goose, and so are gantry's own
 // (gantry_settings, where sign keeps its key), which aren't the app's.
 func (d *DB) Schema(ctx context.Context, skip ...string) (string, error) {
 	if d.Engine == Postgres {
@@ -27,7 +28,7 @@ func (d *DB) Schema(ctx context.Context, skip ...string) (string, error) {
 	}
 	defer rows.Close()
 	skipped := map[string]bool{}
-	for _, s := range skip {
+	for _, s := range withGoose(skip) {
 		skipped[s] = true
 	}
 	var b strings.Builder
@@ -44,9 +45,17 @@ func (d *DB) Schema(ctx context.Context, skip ...string) (string, error) {
 	return b.String(), rows.Err()
 }
 
+func withGoose(tables []string) []string {
+	out := make([]string, 0, 2*len(tables))
+	for _, t := range tables {
+		out = append(out, t, t+"_goose")
+	}
+	return out
+}
+
 func (d *DB) pgSchema(ctx context.Context, skip []string) (string, error) {
 	args := []string{"--schema-only", "--no-owner", "--no-privileges", "--no-comments", "--exclude-table=gantry_*"}
-	for _, s := range skip {
+	for _, s := range withGoose(skip) {
 		args = append(args, "--exclude-table="+s)
 	}
 	cmd := exec.CommandContext(ctx, "pg_dump", append(args, "--dbname="+d.url)...)

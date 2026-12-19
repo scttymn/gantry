@@ -147,8 +147,8 @@ func TestEveryScriptIsShellchecked(t *testing.T) {
 }
 
 var (
-	gooseUp   = regexp.MustCompile(`(?m)^-- \+goose Up[ \t\r]*$`)
-	gooseDown = regexp.MustCompile(`(?m)^-- \+goose Down[ \t\r]*$`)
+	upMarker   = regexp.MustCompile(`(?m)^-- migrate:up[ \t\r]*$`)
+	downMarker = regexp.MustCompile(`(?m)^-- migrate:down[ \t\r]*$`)
 )
 
 func migrationProblem(name, text string) (bool, string) {
@@ -157,30 +157,30 @@ func migrationProblem(name, text string) (bool, string) {
 	}
 	placed := slices.Contains(strings.Split(path.Dir(name), "/"), "migrations") || path.Base(name) == "migration.sql.tmpl"
 	switch {
-	case !placed && !gooseUp.MatchString(text):
+	case !placed && !upMarker.MatchString(text):
 		return false, ""
-	case !gooseUp.MatchString(text):
-		return true, "no -- +goose Up line"
-	case !gooseDown.MatchString(text):
-		return true, "no -- +goose Down section"
+	case !upMarker.MatchString(text):
+		return true, "no -- migrate:up line"
+	case !downMarker.MatchString(text):
+		return true, "no -- migrate:down section"
 	}
 	return true, ""
 }
 
 func TestMigrationProblem(t *testing.T) {
-	const up, down = "-- +goose Up\nCREATE TABLE x (id integer);\n", "\n-- +goose Down\nDROP TABLE x;\n"
+	const up, down = "-- migrate:up\nCREATE TABLE x (id integer);\n", "\n-- migrate:down\nDROP TABLE x;\n"
 	for _, c := range []struct {
 		name, text string
 		migration  bool
 		problem    string
 	}{
 		{"jobs/migrations/sqlite/00002_x.sql", up + down, true, ""},
-		{"db/migrations/00002_x.sql", "-- +goose Up\nUPDATE x SET id = id;\n\n-- +goose Down\n", true, ""},
-		{"jobs/migrations/sqlite/00002_x.sql", up, true, "no -- +goose Down section"},
-		{"cmd/gantry/templates/emailcodes/codes.sql.tmpl", up, true, "no -- +goose Down section"},
-		{"jobs/migrations/sqlite/00002_x.sql", "-- goose Up\nCREATE TABLE x (id integer);\n" + down, true, "no -- +goose Up line"},
-		{"cmd/gantry/templates/storage/migration.sql.tmpl", "CREATE TABLE x (id integer);\n" + down, true, "no -- +goose Up line"},
-		{"cmd/gantry/testdata/golden/new-sqlite/db/migrations/00001_start.sql.golden", down, true, "no -- +goose Up line"},
+		{"db/migrations/00002_x.sql", "-- migrate:up\nUPDATE x SET id = id;\n\n-- migrate:down\n", true, ""},
+		{"jobs/migrations/sqlite/00002_x.sql", up, true, "no -- migrate:down section"},
+		{"cmd/gantry/templates/emailcodes/codes.sql.tmpl", up, true, "no -- migrate:down section"},
+		{"jobs/migrations/sqlite/00002_x.sql", "-- migrate up\nCREATE TABLE x (id integer);\n" + down, true, "no -- migrate:up line"},
+		{"cmd/gantry/templates/storage/migration.sql.tmpl", "CREATE TABLE x (id integer);\n" + down, true, "no -- migrate:up line"},
+		{"cmd/gantry/testdata/golden/new-sqlite/db/migrations/00001_start.sql.golden", down, true, "no -- migrate:up line"},
 		{"cmd/gantry/templates/resource/model.sql.tmpl", "-- name: Posts :many\nSELECT * FROM posts;\n", false, ""},
 		{"db/schema.sql", "CREATE TABLE x (id integer);\n", false, ""},
 	} {

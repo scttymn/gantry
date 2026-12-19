@@ -1,4 +1,4 @@
--- +goose Up
+-- migrate:up
 CREATE TABLE "users" (
   "id" integer PRIMARY KEY AUTOINCREMENT NOT NULL,
   "email_address" text NOT NULL,
@@ -26,7 +26,7 @@ CREATE TABLE auth_setup (
 );
 INSERT INTO auth_setup(id,completed) VALUES(1,false);
 
--- +goose Down
+-- migrate:down
 DROP TABLE auth_setup;
 DROP TABLE "sessions";
 DROP TABLE "users";

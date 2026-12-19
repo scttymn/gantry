@@ -81,8 +81,9 @@ as proof. Checks run at startup, not continuously during Houston's rebuilds.
 | `inline-download` | Advice | Send uploads as downloads, so an uploaded HTML or SVG file can't run as the app's own page | http.ServeContent or ServeFile with no Content-Disposition serves a file inline; send uploads with web.Download or storage's routes, and serve inline only types checked to be images |
 | `cached-scope` | Violation | Cache only pages that are the same for every visitor, so no one is shown a page drawn for someone else | a route the page cache serves (Cached, PageCache.Handler, or Resources wrapped in the cache's Handler) has a handler that reads auth.Current, SignedIn, a cookie or the flash; draw that part where it isn't cached, or add the route with Handle |
 | `cache-set-cookie` | Violation | Set cookies and sessions on routes whose handler runs for every visitor | a route the page cache serves has a handler that sets a cookie, the flash or a session, which a cached copy never sends; set it on a route added with Handle |
-| `comments` | Violation | Keep intent in names, types and tests, which the compiler and CI check, not in comments, which go stale and give a workaround a place to explain itself instead of being fixed | a comment outside a Go doc comment on an exported framework name or package clause, or any comment in an app or a generator's template; put the intent in a name, type or test, and fix a workaround's root cause instead of explaining it. Directives stay: //go:, //nolint:<linter> // <reason>, sqlc's -- name: and goose's -- +goose lines |
-| `migration-down` | Violation | Keep rollback and testkit.Migrations checking every migration's undo | migration has no -- +goose Down section, so rolling back stops at it; add one that undoes the up, or leave it empty to mark the migration irreversible |
+| `comments` | Violation | Keep intent in names, types and tests, which the compiler and CI check, not in comments, which go stale and give a workaround a place to explain itself instead of being fixed | a comment outside a Go doc comment on an exported framework name or package clause, or any comment in an app or a generator's template; put the intent in a name, type or test, and fix a workaround's root cause instead of explaining it. Directives stay: //go:, //nolint:<linter> // <reason>, sqlc's -- name: and a migration's -- migrate:up and -- migrate:down lines |
+| `migration-down` | Violation | Keep rollback and testkit.Migrations checking every migration's undo | migration has no -- migrate:down section, so rolling back stops at it; add one that undoes the up, or leave it empty to mark the migration irreversible |
+| `migration-markers` | Advice | Keep migrations running when gantry stops reading goose's markers | migration marks its sections with goose's -- +goose Up and -- +goose Down, which a later release stops reading; rewrite every migration's with sed -i.bak -e 's/^-- +goose Up/-- migrate:up/' -e 's/^-- +goose Down/-- migrate:down/' db/migrations/*.sql && rm db/migrations/*.sql.bak |
 
 <!-- /rules -->
 
@@ -121,8 +122,8 @@ Intent goes in a name, a type or a test, which the compiler and the tests
 check; a comment that explains a workaround is a sign to fix its cause. What
 stays are directives a tool reads: `//go:` lines,
 `//nolint:<linter> // <reason>`, sqlc's `-- name: Name :one` (`:many`, `:exec`
-and the rest), goose's `-- +goose Up`, `Down`, `StatementBegin` and
-`StatementEnd`, a script's `#!` line and `go.mod`'s `// indirect`. Go that says
+and the rest), a migration's `-- migrate:up` and `-- migrate:down`, a
+script's `#!` line and `go.mod`'s `// indirect`. Go that says
 it's generated (`// Code generated ... DO NOT EDIT.`, as sqlc's is) and the
 packages `importmap pin`
 vendors into `assets/js/vendor/`, which keep their license notices, aren't
@@ -517,6 +518,54 @@ optional `testkit.Links` resolution (`CheckLinks: true`), no public leakage of
 signed-in role markers, and 409 conflicts on stale `lock_version` edits. Any
 failure prints the seed and step trace so the exact sequence can be replayed.
 
+## Migrations
+
+An app's migrations are the `.sql` files in `db/migrations`, named
+`<version>_<name>.sql` (`g migration` writes the version as the time,
+`20260929120000_create_posts.sql`). Each has a `-- migrate:up` line and the
+SQL that makes the change, then a `-- migrate:down` line and the SQL that
+undoes it. A down section left empty marks the migration irreversible, and
+`bin/gantry db rollback` stops there.
+
+A section runs as one script, in a transaction with the migration's record,
+so a migration is applied whole or not at all, and a Postgres function's
+`$$` body or a SQLite trigger needs nothing around it. A failing migration's
+error names its file, and on Postgres its line. Every pending migration runs,
+older than the newest applied or not, and a rollback undoes the most recently
+applied first. Instances that start at once take turns, and each migration
+runs once.
+
+The record is the `app_migrations` table (`gantry_jobs_migrations` for
+`jobs`): each version, its file's name, when it ran, and the order it ran in.
+
+Upgrading from goose: an app's first `db migrate` or `db rollback` on this
+release, on boot or by hand, renames goose's table to `app_migrations_goose`,
+keeps it, and copies the migrations it has as applied into a new
+`app_migrations`, in the order they ran. `jobs` does the same with
+`gantry_jobs_migrations`. Nothing else changes, and `db/schema.sql` leaves
+the old table out. Files marked `-- +goose Up` and `-- +goose Down` still
+run; `check` advises rewriting them (`migration-markers`), with this:
+
+```sh
+sed -i.bak -e 's/^-- +goose Up/-- migrate:up/' -e 's/^-- +goose Down/-- migrate:down/' db/migrations/*.sql && rm db/migrations/*.sql.bak
+```
+
+To roll back to a release from before this one, put goose's tables back
+first, or its migrate fails at boot. This brings goose's table up to date
+with what's applied now, in the order it ran (goose records each as applied
+at the time you run it), then puts it back, all or nothing, on SQLite and
+Postgres alike; run it for each converted table (`app_migrations`,
+`gantry_jobs_migrations`):
+
+```sql
+BEGIN;
+DELETE FROM app_migrations_goose WHERE version_id <> 0;
+INSERT INTO app_migrations_goose (version_id, is_applied) SELECT version, true FROM app_migrations ORDER BY position;
+DROP TABLE app_migrations;
+ALTER TABLE app_migrations_goose RENAME TO app_migrations;
+COMMIT;
+```
+
 ## Edit forms and lock_version
 
 A table that `g resource` or `g migration create_<table>` makes has a
@@ -544,10 +593,10 @@ resource in:
    in it, for either engine:
 
    ```sql
-   -- +goose Up
+   -- migrate:up
    ALTER TABLE "posts" ADD COLUMN "lock_version" integer NOT NULL DEFAULT 0;
 
-   -- +goose Down
+   -- migrate:down
    ALTER TABLE "posts" DROP COLUMN "lock_version";
    ```
 

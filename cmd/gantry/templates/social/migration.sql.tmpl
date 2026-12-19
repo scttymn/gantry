@@ -1,4 +1,4 @@
--- +goose Up
+-- migrate:up
 CREATE TABLE auth_identities (
  provider text NOT NULL,
  subject text NOT NULL,
@@ -19,6 +19,6 @@ CREATE TABLE auth_oauth_states (
 );
 CREATE INDEX auth_oauth_states_expiry ON auth_oauth_states(expires_at);
 
--- +goose Down
+-- migrate:down
 DROP TABLE auth_oauth_states;
 DROP TABLE auth_identities;

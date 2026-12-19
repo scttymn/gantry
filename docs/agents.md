@@ -166,8 +166,9 @@ the scanner's reach.
 
 Write no comments: an app has none, tests included, and `comments` fails
 `check --strict` on any but a tool's directives (`//go:`, sqlc's `-- name:`,
-goose's `-- +goose`). Put the intent in a name, a type or a test. If a
-comment would explain a workaround, fix what made it necessary instead.
+a migration's `-- migrate:up` and `-- migrate:down`). Put the intent in a
+name, a type or a test. If a comment would explain a workaround, fix what
+made it necessary instead.
 
 With Gantry's router, `GANTRY_ENV=development` automatically enables the browser
 panel and request timing. Do not add a panel component to the app's views or

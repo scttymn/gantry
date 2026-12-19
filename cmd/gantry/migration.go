@@ -87,16 +87,16 @@ func generateMigration(root string, args []string, out io.Writer) error {
 		return err
 	}
 	file := now().UTC().Format("20060102150405") + "_" + name + ".sql"
-	body := "-- +goose Up\n\n-- +goose Down\n"
+	body := "-- migrate:up\n\n-- migrate:down\n"
 	if up != "" {
-		body = "-- +goose Up\n" + up + "\n\n-- +goose Down\n" + down + "\n"
+		body = "-- migrate:up\n" + up + "\n\n-- migrate:down\n" + down + "\n"
 	}
 	if err := os.WriteFile(filepath.Join(dir, file), []byte(body), 0o644); err != nil {
 		return err
 	}
 	fmt.Fprintln(out, "  wrote", filepath.Join("db", "migrations", file))
 	if up == "" {
-		fmt.Fprintf(out, "  write the change in it under -- +goose Up, in SQL for this app's engine (%s), and what undoes it under -- +goose Down: left empty, the migration can't be rolled back\n", engine)
+		fmt.Fprintf(out, "  write the change in it under -- migrate:up, in SQL for this app's engine (%s), and what undoes it under -- migrate:down: left empty, the migration can't be rolled back\n", engine)
 	}
 	return nil
 }

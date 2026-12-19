@@ -68,7 +68,7 @@ CREATE INDEX auth_login_codes_expiry ON auth_login_codes(expires_at);
 CREATE TABLE auth_code_limits (bucket text PRIMARY KEY, count integer NOT NULL, expires_at bigint NOT NULL);
 CREATE INDEX auth_code_limits_expiry ON auth_code_limits(expires_at);`
 	migrate := func(ctx context.Context, d *db.DB) error {
-		return d.Migrate(ctx, fstest.MapFS{"00001_auth.sql": {Data: []byte("-- +goose Up\n" + ddl)}}, "app_migrations")
+		return d.Migrate(ctx, fstest.MapFS{"00001_auth.sql": {Data: []byte("-- migrate:up\n" + ddl)}}, "app_migrations")
 	}
 	var d *db.DB
 	if engine == "postgres" {

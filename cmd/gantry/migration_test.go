@@ -41,7 +41,7 @@ func TestMigration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := `-- +goose Up
+	want := `-- migrate:up
 CREATE TABLE "posts" (
   "id" integer PRIMARY KEY AUTOINCREMENT NOT NULL,
   "title" text NOT NULL DEFAULT '',
@@ -55,7 +55,7 @@ CREATE TABLE "posts" (
   "lock_version" integer NOT NULL DEFAULT 0
 );
 
--- +goose Down
+-- migrate:down
 DROP TABLE "posts";
 `
 	if string(got) != want {
@@ -83,7 +83,7 @@ DROP TABLE "posts";
 		t.Errorf("a new row's lock_version: %d", version)
 	}
 	other, _ := os.ReadFile(filepath.Join(root, "db", "migrations", "20260929121000_backfill_titles.sql"))
-	if string(other) != "-- +goose Up\n\n-- +goose Down\n" || !strings.Contains(printed, "can't be rolled back") {
+	if string(other) != "-- migrate:up\n\n-- migrate:down\n" || !strings.Contains(printed, "can't be rolled back") {
 		t.Errorf("a migration of no known shape:\n%s\nprinted:\n%s", other, printed)
 	}
 }

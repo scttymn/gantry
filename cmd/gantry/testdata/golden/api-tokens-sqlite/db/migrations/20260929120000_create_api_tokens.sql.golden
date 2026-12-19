@@ -1,4 +1,4 @@
--- +goose Up
+-- migrate:up
 CREATE TABLE "api_tokens" (
   "id" integer PRIMARY KEY AUTOINCREMENT NOT NULL,
   "name" text NOT NULL,
@@ -10,5 +10,5 @@ CREATE TABLE "api_tokens" (
 CREATE UNIQUE INDEX "index_api_tokens_on_name" ON "api_tokens" ("name");
 CREATE UNIQUE INDEX "index_api_tokens_on_token_digest" ON "api_tokens" ("token_digest");
 
--- +goose Down
+-- migrate:down
 DROP TABLE "api_tokens";
