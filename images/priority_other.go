@@ -2,4 +2,6 @@
 
 package images
 
-func lowerPriority() {}
+import "os/exec"
+
+func startLowered(cmd *exec.Cmd) error { return cmd.Start() }
