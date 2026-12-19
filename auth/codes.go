@@ -22,9 +22,9 @@ import (
 )
 
 // EmailCodes selects passwordless login when set on Auth. Codes live in the
-// app-owned auth_login_codes and auth_code_limits tables (g auth --email-code).
-// A code is six digits, good for ten minutes and five attempts. All instances
-// must use the same database and key.
+// app-owned auth_login_codes, auth_email_changes and auth_rate_limits tables
+// (g auth --email-code). A code is six digits, good for ten minutes and five
+// attempts. All instances must use the same database and key.
 type EmailCodes struct {
 	// Key is a random secret of at least 32 bytes, supplied from outside the
 	// database (AUTH_CODE_KEY). Hashing a six-digit code without this secret
@@ -39,8 +39,15 @@ type EmailCodes struct {
 	// address when Signup is true. It must use tx, not another connection,
 	// and return the inserted user. Returning an error rolls everything back.
 	CreateUser func(ctx context.Context, tx *db.Tx, email string) (User, error)
-	// DailyLimit caps accepted send requests in a 24-hour window across all
-	// instances. Zero means no app-wide cap; email/IP limits still apply.
+	// ChangeEmail mounts the pages where a signed-in user moves their account
+	// to another address, under Paths.Login + "/email", once that address
+	// proves itself with a code. Leave it off when the app assigns addresses
+	// (an allowed domain, an address billing relies on).
+	// RequestEmailChange and ConfirmEmailChange work either way.
+	ChangeEmail bool
+	// DailyLimit caps the codes sent, for sign-in and email changes, in any
+	// 24 hours across all instances. Zero means no app-wide cap; the
+	// per-address, per-IP and per-user limits still apply.
 	DailyLimit int
 }
 
@@ -52,10 +59,10 @@ const (
 )
 
 var (
-	ErrBadCode      = errors.New("auth: login code is incorrect, expired or already used")
+	ErrBadCode      = errors.New("auth: code is incorrect, expired or already used")
 	ErrCodeEmail    = errors.New("auth: enter a valid email address")
-	ErrCodeLimited  = errors.New("auth: too many login code attempts; try again later")
-	ErrCodeDelivery = errors.New("auth: couldn't send a login code; try again later")
+	ErrCodeLimited  = errors.New("auth: too many requests; try again later")
+	ErrCodeDelivery = errors.New("auth: couldn't send a code; try again later")
 )
 
 // ValidateEmailCodes checks the configuration, without querying the database.
@@ -94,20 +101,6 @@ func (a *Auth) codeDigest(purpose, value string) string {
 	return hex.EncodeToString(m.Sum(nil))
 }
 
-func (a *Auth) codeLimit(ctx context.Context, tx *db.Tx, key string, limit int, window time.Duration, now time.Time) error {
-	var n int
-	err := tx.QueryRowContext(ctx, `INSERT INTO auth_code_limits (bucket, count, expires_at) VALUES ($1, 1, $2)
-ON CONFLICT (bucket) DO UPDATE SET
-count = CASE WHEN auth_code_limits.expires_at <= $3 THEN 1 ELSE auth_code_limits.count + 1 END,
-expires_at = CASE WHEN auth_code_limits.expires_at <= $3 THEN $2 ELSE auth_code_limits.expires_at END
-WHERE auth_code_limits.expires_at <= $3 OR auth_code_limits.count < $4
-RETURNING count`, a.codeDigest("limit", key), now.Add(window).Unix(), now.Unix(), limit).Scan(&n)
-	if errors.Is(err, sql.ErrNoRows) {
-		return ErrCodeLimited
-	}
-	return err
-}
-
 // RequestLoginCode emails a code and returns a random challenge to keep in the
 // requesting browser (or mobile client). Keep this value out of URLs and logs.
 // Each successful request replaces that email's previous challenge. A user is
@@ -117,39 +110,21 @@ func (a *Auth) RequestLoginCode(ctx context.Context, email, ip string) (string, 
 	if err := a.ValidateEmailCodes(); err != nil {
 		return "", err
 	}
-	email = Normalize(email)
-	address, err := netmail.ParseAddress(email)
-	if err != nil || address.Address != email || len(email) > 254 || strings.ContainsAny(email, "\r\n") {
-		return "", ErrCodeEmail
+	email, err := codeAddress(email)
+	if err != nil {
+		return "", err
 	}
 	if strings.TrimSpace(ip) == "" {
 		return "", errors.New("auth: login code requests need a client IP")
 	}
-	n, err := rand.Int(rand.Reader, big.NewInt(1_000_000))
+	code, challenge, digest, err := newCode()
 	if err != nil {
 		return "", err
 	}
-	code := fmt.Sprintf("%06d", n.Int64())
-	challenge, digest := token.New("")
 	now := a.now()
 	err = a.DB.Tx(ctx, func(tx *db.Tx) error {
-		for _, rule := range []struct {
-			key    string
-			limit  int
-			window time.Duration
-		}{
-			{"send-ip:" + ip, 20, codeWindow},
-			{"send-email:" + email, 3, codeWindow},
-			{"resend:" + email, 1, time.Minute},
-		} {
-			if err := a.codeLimit(ctx, tx, rule.key, rule.limit, rule.window, now); err != nil {
-				return err
-			}
-		}
-		if a.EmailCodes.DailyLimit > 0 {
-			if err := a.codeLimit(ctx, tx, "daily", a.EmailCodes.DailyLimit, 24*time.Hour, now); err != nil {
-				return err
-			}
+		if err := a.throttle(ctx, tx, a.sendLimits(email, ip)...); err != nil {
+			return err
 		}
 		_, err := tx.ExecContext(ctx, `INSERT INTO auth_login_codes (challenge_digest, email_address, code_digest, expires_at, attempts)
 VALUES ($1, $2, $3, $4, 0) ON CONFLICT (email_address) DO UPDATE SET
@@ -162,16 +137,42 @@ challenge_digest = excluded.challenge_digest, code_digest = excluded.code_digest
 	}
 	msg := mail.Message{From: a.From, To: email, Subject: "Your sign-in code",
 		Text: "Your sign-in code is: " + code + "\n\nIt expires in 10 minutes and can be used only once.\nIf you didn't request this code, you can ignore this email.\n"}
-	if err := a.Mail.Send(ctx, msg); err != nil {
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		_, cleanupErr := a.DB.Write.ExecContext(cleanup, `DELETE FROM auth_login_codes WHERE challenge_digest = $1`, digest)
-		if a.Log != nil {
-			a.Log.Error("auth: login code delivery failed", "err", err, "cleanup_err", cleanupErr)
-		}
-		return "", ErrCodeDelivery
+	if err := a.deliverCode(ctx, msg, "auth_login_codes", digest); err != nil {
+		return "", err
 	}
 	return challenge, nil
+}
+
+func codeAddress(email string) (string, error) {
+	email = Normalize(email)
+	address, err := netmail.ParseAddress(email)
+	if err != nil || address.Address != email || len(email) > 254 || strings.ContainsAny(email, "\r\n") {
+		return "", ErrCodeEmail
+	}
+	return email, nil
+}
+
+func newCode() (code, challenge, digest string, err error) {
+	n, err := rand.Int(rand.Reader, big.NewInt(1_000_000))
+	if err != nil {
+		return "", "", "", err
+	}
+	challenge, digest = token.New("")
+	return fmt.Sprintf("%06d", n.Int64()), challenge, digest, nil
+}
+
+func (a *Auth) deliverCode(ctx context.Context, msg mail.Message, table, digest string) error {
+	err := a.Mail.Send(ctx, msg)
+	if err == nil {
+		return nil
+	}
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	_, cleanupErr := a.DB.Write.ExecContext(cleanup, `DELETE FROM `+table+` WHERE challenge_digest = $1`, digest)
+	if a.Log != nil {
+		a.Log.Error("auth: code delivery failed", "table", table, "err", err, "cleanup_err", cleanupErr)
+	}
+	return ErrCodeDelivery
 }
 
 // VerifyLoginCode consumes a correct challenge/code exactly once and returns
@@ -189,7 +190,7 @@ func (a *Auth) VerifyLoginCode(ctx context.Context, challenge, code, ip string) 
 	result := ErrBadCode
 	now := a.now()
 	err := a.DB.Tx(ctx, func(tx *db.Tx) error {
-		if err := a.codeLimit(ctx, tx, "verify-ip:"+ip, 50, codeWindow, now); err != nil {
+		if err := a.throttle(ctx, tx, quota{"verify-ip:" + ip, verifyPerIP}); err != nil {
 			return err
 		}
 		digest := token.Digest(challenge)
@@ -245,12 +246,17 @@ VALUES ($1, '', $2, $2) ON CONFLICT (email_address) DO NOTHING`, email, now)
 	return user, nil
 }
 
-// PruneLoginCodes removes expired challenges and rate-limit buckets. Schedule
-// it as a maintenance job, e.g. hourly. It never removes unexpired attempts.
+// PruneLoginCodes removes expired login and email-change challenges and
+// rate limits. Schedule it as a maintenance job, e.g. hourly. It never
+// removes unexpired attempts.
 func (a *Auth) PruneLoginCodes(ctx context.Context) error {
 	return a.DB.Tx(ctx, func(tx *db.Tx) error {
-		for _, table := range []string{"auth_code_limits", "auth_login_codes"} {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE expires_at <= $1`, a.now().Unix()); err != nil {
+		for _, table := range []struct{ name, key string }{{"auth_rate_limits", "bucket"}, {"auth_login_codes", "challenge_digest"}, {"auth_email_changes", "user_id"}} {
+			query := `DELETE FROM ` + table.name + ` WHERE expires_at <= $1`
+			if a.DB.Engine == db.Postgres {
+				query = `DELETE FROM ` + table.name + ` WHERE ` + table.key + ` IN (SELECT ` + table.key + ` FROM ` + table.name + ` WHERE expires_at <= $1 FOR UPDATE SKIP LOCKED)`
+			}
+			if _, err := tx.ExecContext(ctx, query, a.now().Unix()); err != nil {
 				return err
 			}
 		}
@@ -277,15 +283,18 @@ func (a *Auth) sendCode(w http.ResponseWriter, r *http.Request) error {
 		case errors.Is(err, ErrCodeEmail):
 			msg = "Enter a valid email address."
 		case errors.Is(err, ErrCodeLimited):
-			msg = "Too many code requests. Please try again later."
+			msg = "Too many code requests. Please try again " + later(err) + "."
 		default:
 			if a.Log != nil {
 				a.Log.Error("auth: requesting login code", "err", err)
 			}
 		}
 		to := a.paths().Login
-		if _, pending, ok := a.codeRequest(r); ok && pending == email {
+		if _, pending, ok := a.pendingCode(r, codeCookie); ok && pending == email && !errors.Is(err, ErrCodeDelivery) {
 			to += "/verify"
+		}
+		if errors.Is(err, ErrCodeDelivery) {
+			web.ClearCookie(w, codeCookie)
 		}
 		a.flash().Redirect(w, r, to, "alert", msg)
 		return nil
@@ -295,8 +304,8 @@ func (a *Auth) sendCode(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-func (a *Auth) codeRequest(r *http.Request) (challenge, email string, ok bool) {
-	value, valid := web.SignedCookie(r, a.Signer, codeCookie)
+func (a *Auth) pendingCode(r *http.Request, cookie string) (challenge, email string, ok bool) {
+	value, valid := web.SignedCookie(r, a.Signer, cookie)
 	if !valid {
 		return "", "", false
 	}
@@ -306,7 +315,7 @@ func (a *Auth) codeRequest(r *http.Request) (challenge, email string, ok bool) {
 
 func (a *Auth) verifyCodePage(w http.ResponseWriter, r *http.Request) error {
 	w.Header().Set("Cache-Control", "no-store")
-	_, email, ok := a.codeRequest(r)
+	_, email, ok := a.pendingCode(r, codeCookie)
 	if !ok {
 		http.Redirect(w, r, a.paths().Login, http.StatusSeeOther)
 		return nil
@@ -318,7 +327,7 @@ func (a *Auth) verifyCodePage(w http.ResponseWriter, r *http.Request) error {
 
 func (a *Auth) confirmCode(w http.ResponseWriter, r *http.Request) error {
 	w.Header().Set("Cache-Control", "no-store")
-	challenge, email, ok := a.codeRequest(r)
+	challenge, email, ok := a.pendingCode(r, codeCookie)
 	if !ok {
 		http.Redirect(w, r, a.paths().Login, http.StatusSeeOther)
 		return nil
@@ -334,7 +343,7 @@ func (a *Auth) confirmCode(w http.ResponseWriter, r *http.Request) error {
 			a.Failed(r, email)
 		}
 		if errors.Is(err, ErrCodeLimited) {
-			msg = "Too many attempts. Please try again later."
+			msg = "Too many attempts. Please try again " + later(err) + "."
 		}
 		if !errors.Is(err, ErrBadCode) && !errors.Is(err, ErrCodeLimited) {
 			return err

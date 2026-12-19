@@ -7,13 +7,24 @@ CREATE TABLE auth_login_codes (
   attempts integer NOT NULL DEFAULT 0
 );
 CREATE INDEX auth_login_codes_expiry ON auth_login_codes (expires_at);
-CREATE TABLE auth_code_limits (
+CREATE TABLE auth_email_changes (
+  user_id bigint PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,
+  challenge_digest text NOT NULL UNIQUE,
+  email_address text NOT NULL,
+  code_digest text NOT NULL,
+  expires_at bigint NOT NULL,
+  attempts integer NOT NULL DEFAULT 0
+);
+CREATE INDEX auth_email_changes_expiry ON auth_email_changes (expires_at);
+CREATE TABLE auth_rate_limits (
   bucket text PRIMARY KEY,
-  count integer NOT NULL,
+  hits text NOT NULL,
+  last_at bigint NOT NULL,
   expires_at bigint NOT NULL
 );
-CREATE INDEX auth_code_limits_expiry ON auth_code_limits (expires_at);
+CREATE INDEX auth_rate_limits_expiry ON auth_rate_limits (expires_at);
 
 -- migrate:down
-DROP TABLE auth_code_limits;
+DROP TABLE auth_rate_limits;
+DROP TABLE auth_email_changes;
 DROP TABLE auth_login_codes;

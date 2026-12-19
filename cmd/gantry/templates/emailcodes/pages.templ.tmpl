@@ -48,6 +48,39 @@ templ verifyCode(p gantryauth.Page) {
 	}
 }
 
+templ changeEmail(p gantryauth.Page) {
+	@layout.Layout(layout.Page{Title: "Change your email"}) {
+		<main class="auth">
+			<h1>Change your email</h1>
+			<p>You sign in with { p.EmailAddress }. We'll email a code to the new address.</p>
+			@messages(p)
+			<form id="change-email" method="post" action={ templ.URL(p.Paths.Login + "/email") }>
+				<label>New email <input type="email" name="email_address" required autofocus autocomplete="email" maxlength="254"/></label>
+				<button type="submit">Email me a code</button>
+			</form>
+		</main>
+	}
+}
+
+templ verifyEmailChange(p gantryauth.Page) {
+	@layout.Layout(layout.Page{Title: "Check your email"}) {
+		<main class="auth">
+			<h1>Check your email</h1>
+			<p>Enter the code sent to { p.EmailAddress }.</p>
+			@messages(p)
+			<form id="verify-email-change" method="post" action={ templ.URL(p.Paths.Login + "/email/verify") }>
+				<label>Code <input type="text" name="code" required autofocus inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" minlength="6" maxlength="6"/></label>
+				<button type="submit">Change email</button>
+			</form>
+			<form id="resend-email-change" method="post" action={ templ.URL(p.Paths.Login + "/email") }>
+				<input type="hidden" name="email_address" value={ p.EmailAddress }/>
+				<button type="submit">Send a new code</button>
+			</form>
+			<p><a href={ templ.URL(p.Paths.Login + "/email") }>Use a different email</a></p>
+		</main>
+	}
+}
+
 templ SignOut() {
 	<form id="sign-out" method="post" action="/logout">
 		<button type="submit">Sign out</button>

@@ -514,7 +514,7 @@ func TestSocialExplicitLinkAndFirstSetup(t *testing.T) {
 			if id != u.ID {
 				t.Fatal("explicit link made wrong user")
 			}
-			*f.now = f.now.Add(socialValidity + time.Second)
+			*f.now = f.now.Add(recentSignIn + time.Second)
 			w = f.request("POST", "/login/"+provider+"/link", nil, session)
 			if w.Header().Get("Location") != "/login" {
 				t.Fatal("old session can link", w.Header())

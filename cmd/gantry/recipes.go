@@ -260,12 +260,14 @@ Next:
        a.Auth.Routes(rt)
        rt.Scope("/account", web.Pipeline{a.Auth.Required}, func(s *web.Scope) { ... })
      Routes validates the mail and key configuration at startup.
+     In serve (cmd/.../main.go), call a.Auth.Wait() after server.Shutdown, so email-change notices in flight are sent.
      In test/features.yaml, add sign-in's feature:
 `+signInFeature+`  4. Adjust session Idle/Lifetime (30/90 days) and set optional EmailCodes.DailyLimit for your app.
      Schedule a.Auth.PruneLoginCodes(ctx), e.g. hourly, using Gantry jobs.
   5. gantry check --strict, then gantry test.
 
-Email-code login: /login, /login/verify and /logout.
+Email-code login: /login, /login/verify and /logout. A signed-in user changes
+their email at /login/email: link it from the app's account settings.
 Documentation: https://github.com/scttymn/gantry/blob/main/docs/auth.md
 `)
 	return nil
