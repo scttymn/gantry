@@ -552,14 +552,18 @@ sed -i.bak -e 's/^-- +goose Up/-- migrate:up/' -e 's/^-- +goose Down/-- migrate:
 
 To roll back to a release from before this one, put goose's tables back
 first, or its migrate fails at boot. This brings goose's table up to date
-with what's applied now, in the order it ran, then puts it back; run it for
-each converted table (`app_migrations`, `gantry_jobs_migrations`):
+with what's applied now, in the order it ran (goose records each as applied
+at the time you run it), then puts it back, all or nothing, on SQLite and
+Postgres alike; run it for each converted table (`app_migrations`,
+`gantry_jobs_migrations`):
 
 ```sql
+BEGIN;
 DELETE FROM app_migrations_goose WHERE version_id <> 0;
-INSERT INTO app_migrations_goose (version_id, is_applied, tstamp) SELECT version, true, applied_at FROM app_migrations ORDER BY position;
+INSERT INTO app_migrations_goose (version_id, is_applied) SELECT version, true FROM app_migrations ORDER BY position;
 DROP TABLE app_migrations;
 ALTER TABLE app_migrations_goose RENAME TO app_migrations;
+COMMIT;
 ```
 
 ## Edit forms and lock_version

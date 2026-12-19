@@ -404,6 +404,35 @@ func rollAll(t *testing.T, d *DB) []string {
 	return done
 }
 
+const documentedGooseRollback = `BEGIN;
+DELETE FROM app_migrations_goose WHERE version_id <> 0;
+INSERT INTO app_migrations_goose (version_id, is_applied) SELECT version, true FROM app_migrations ORDER BY position;
+DROP TABLE app_migrations;
+ALTER TABLE app_migrations_goose RENAME TO app_migrations;
+COMMIT;
+`
+
+func gooseVersions(t *testing.T, d *DB) []int64 {
+	t.Helper()
+	rows, err := d.Read.Query(`SELECT version_id FROM app_migrations ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var versions []int64
+	for rows.Next() {
+		var v int64
+		if err := rows.Scan(&v); err != nil {
+			t.Fatal(err)
+		}
+		versions = append(versions, v)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return versions
+}
+
 func TestUpgradeFromGoose(t *testing.T) {
 	ctx := context.Background()
 	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
@@ -461,14 +490,14 @@ func TestUpgradeFromGoose(t *testing.T) {
 			if done, err := d.Rollback(ctx, abcd(), "app_migrations", 1); err != nil || !slices.Equal(done, []string{"00004_d.sql"}) {
 				t.Fatalf("%q, %v", done, err)
 			}
-			if _, err := d.Write.Exec(`DELETE FROM app_migrations_goose WHERE version_id <> 0;
-INSERT INTO app_migrations_goose (version_id, is_applied, tstamp) SELECT version, true, applied_at FROM app_migrations ORDER BY position;
-DROP TABLE app_migrations;
-ALTER TABLE app_migrations_goose RENAME TO app_migrations;`); err != nil {
+			if _, err := d.Write.Exec(documentedGooseRollback); err != nil {
 				t.Fatal(err)
 			}
 			if exists(d, "app_migrations_goose") {
 				t.Fatal("goose's table wasn't renamed back")
+			}
+			if versions := gooseVersions(t, d); !slices.Equal(versions, []int64{0, 2, 1, 3}) {
+				t.Fatalf("goose's table, in the order it has them: %v; want its version 0, then the applied ones in the order they ran", versions)
 			}
 			if back := statusOf(t, d); !slices.Equal(back.applied, []bool{true, true, true, false}) {
 				t.Fatalf("goose's table after the SQL: %+v", back)
