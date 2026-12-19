@@ -1,5 +1,17 @@
 package images
 
-import "syscall"
+import (
+	"os/exec"
+	"runtime"
+	"syscall"
+)
 
-func lowerPriority() { _ = syscall.Setpriority(syscall.PRIO_PROCESS, 0, 19) }
+func startLowered(cmd *exec.Cmd) error {
+	started := make(chan error, 1)
+	go func() {
+		runtime.LockOSThread()
+		_ = syscall.Setpriority(syscall.PRIO_PROCESS, 0, 19)
+		started <- cmd.Start()
+	}()
+	return <-started
+}

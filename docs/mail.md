@@ -94,6 +94,11 @@ The constructor, capture sender and HTTP handler require
 `GANTRY_ENV=development`; HTTP access also requires a localhost or loopback host.
 Nothing mounts in production when using the generated app setup.
 
+`a.Mail.Capturing()` reports whether the app's mail goes to the development
+inbox instead of being sent. Use it for a development-only hint, such as a link
+to `/dev/inbox` beside a sign-in code form. It is false outside development,
+when `MAIL_DRIVER` is `smtp`, `log` or `disabled`, and for a nil mailer.
+
 ## Existing apps
 
 Add `Mail mail.Config` to the app's configuration and load it with
@@ -101,7 +106,7 @@ Add `Mail mail.Config` to the app's configuration and load it with
 it with controllers, Auth and jobs, and close it on shutdown. Mount its inbox:
 
 ```go
-if a.Mail != nil && a.Mail.Inbox != nil {
+if a.Mail.Capturing() {
     a.Mail.Inbox.Routes(rt.Mount, "/dev/inbox")
 }
 ```

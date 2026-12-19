@@ -478,15 +478,20 @@ func (c Child) Make(ctx context.Context, src, dst string, width, quality int) er
 	defer cancel()
 	cmd := exec.CommandContext(run, c.Exe, ChildCommand, src, dst, strconv.Itoa(width), strconv.Itoa(quality))
 	cmd.Env = append(os.Environ(), "GOMEMLIMIT="+limit, "GOMAXPROCS=1")
+	var out bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &out
 	start := time.Now()
-	out, err := cmd.CombinedOutput()
+	err := startLowered(cmd)
+	if err == nil {
+		err = cmd.Wait()
+	}
 	rest := c.Rest
 	if rest == nil {
 		rest = restFor
 	}
 	rest(ctx, time.Since(start))
 	if err != nil {
-		return fmt.Errorf("resize: %w: %s", err, out)
+		return fmt.Errorf("resize: %w: %s", err, out.Bytes())
 	}
 	return nil
 }
@@ -543,10 +548,10 @@ func memoryRoom() (free int64, known bool) {
 // IsChild reports whether the process was started as a resizing child.
 func IsChild(args []string) bool { return len(args) > 1 && args[1] == ChildCommand }
 
-// RunChild is the child's whole life: the lowest CPU priority first, then
-// resize, report, exit code.
+// RunChild is the child's whole life: resize, report, exit code. On Linux,
+// Child.Make starts it at the lowest CPU priority, which every thread of it
+// inherits.
 func (p *Pipeline) RunChild(args []string) int {
-	lowerPriority()
 	childStarted()
 	if len(args) != 6 {
 		fmt.Fprintln(os.Stderr, "usage: resize SRC DST WIDTH QUALITY")

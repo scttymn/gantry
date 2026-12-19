@@ -57,7 +57,7 @@ func (a *App) Router() *web.Router {
 
 	rt.Handle("GET /live", a.Live.Serve)
 
-	if a.Mail != nil && a.Mail.Inbox != nil {
+	if a.Mail.Capturing() {
 		a.Mail.Inbox.Routes(rt.Mount, "/dev/inbox")
 	}
 	assets.Routes(rt.Mount)

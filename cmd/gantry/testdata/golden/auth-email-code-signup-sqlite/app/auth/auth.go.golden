@@ -18,13 +18,19 @@ func New(d *db.DB, signer sign.Signer, sender mail.Sender, from string, key []by
 	return &Auth{
 		DB: d, Signer: signer, Mail: sender, From: from,
 		Idle: 30 * 24 * time.Hour, Lifetime: 90 * 24 * time.Hour,
-		EmailCodes: &gantryauth.EmailCodes{Key: key, Signup: true},
+		EmailCodes: &gantryauth.EmailCodes{Key: key, Signup: true, ChangeEmail: true},
 		Views: gantryauth.Views{
 			RequestCode: func(w http.ResponseWriter, r *http.Request, p gantryauth.Page) error {
 				return web.Render(w, r, pageStatus(p), requestCode(p))
 			},
 			VerifyCode: func(w http.ResponseWriter, r *http.Request, p gantryauth.Page) error {
 				return web.Render(w, r, pageStatus(p), verifyCode(p))
+			},
+			ChangeEmail: func(w http.ResponseWriter, r *http.Request, p gantryauth.Page) error {
+				return web.Render(w, r, pageStatus(p), changeEmail(p))
+			},
+			VerifyEmailChange: func(w http.ResponseWriter, r *http.Request, p gantryauth.Page) error {
+				return web.Render(w, r, pageStatus(p), verifyEmailChange(p))
 			},
 		},
 	}

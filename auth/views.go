@@ -41,6 +41,25 @@ func DefaultViews() Views {
 </form>
 <p><a href="`+html.EscapeString(p.Paths.Login)+`">Use a different email</a></p>`)
 		},
+		ChangeEmail: func(w http.ResponseWriter, r *http.Request, p Page) error {
+			return plain(w, "Change your email", p, `<p>You sign in with `+html.EscapeString(p.EmailAddress)+`. We'll email a code to the new address.</p>
+<form method="post" action="`+html.EscapeString(p.Paths.Login+"/email")+`">
+<label>New email <input type="email" name="email_address" required autofocus autocomplete="email" maxlength="254"></label>
+<button type="submit">Email me a code</button>
+</form>`)
+		},
+		VerifyEmailChange: func(w http.ResponseWriter, r *http.Request, p Page) error {
+			return plain(w, "Check your email", p, `<p>Enter the code sent to `+html.EscapeString(p.EmailAddress)+`.</p>
+<form method="post" action="`+html.EscapeString(p.Paths.Login+"/email/verify")+`">
+<label>Code <input type="text" name="code" required autofocus inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" minlength="6" maxlength="6"></label>
+<button type="submit">Change email</button>
+</form>
+<form method="post" action="`+html.EscapeString(p.Paths.Login+"/email")+`">
+<input type="hidden" name="email_address" value="`+html.EscapeString(p.EmailAddress)+`">
+<button type="submit">Send a new code</button>
+</form>
+<p><a href="`+html.EscapeString(p.Paths.Login+"/email")+`">Use a different email</a></p>`)
+		},
 		Login: func(w http.ResponseWriter, r *http.Request, p Page) error {
 			return plain(w, "Sign in", p, socialForms(p, false)+`<form method="post" action="`+html.EscapeString(p.Paths.Login)+`">
 <label>Email <input type="email" name="email_address" required autofocus autocomplete="username"></label>

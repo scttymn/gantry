@@ -136,13 +136,17 @@ until [ -n "$up" ]; do
 	for side in base head; do
 		[ "$(docker inspect -f '{{.State.Running}}' "gantry-bench-$side")" = true ] || { echo "bin/bench: the $side app stopped on its way up" >&2; up=no; }
 	done
-	if [ -z "$up" ] && [ "$(docker inspect -f '{{.State.Running}}' gantry-bench-load-0)" = false ]; then
-		[ "$(docker inspect -f '{{.State.ExitCode}}' gantry-bench-load-0)" = 0 ] && up=yes || up=no
+	if [ -z "$up" ]; then
+		case $(docker inspect -f '{{.State.Status}} {{.State.ExitCode}}' gantry-bench-load-0) in
+		running*) ;;
+		"exited 0") up=yes ;;
+		*) up=no ;;
+		esac
 	fi
 	[ -n "$up" ] || sleep 1
 done
 [ "$up" = yes ] ||
-	{ echo "bin/bench: the apps didn't come up" >&2; docker logs --tail 20 gantry-bench-base >&2; docker logs --tail 20 gantry-bench-head >&2; exit 1; }
+	{ echo "bin/bench: the apps didn't come up" >&2; docker logs --tail 20 gantry-bench-base >&2 || true; docker logs --tail 20 gantry-bench-head >&2 || true; exit 1; }
 measure() { # measure SIDE ARGS...: the bench of that app, with the other stopped where it stands
 	local side=$1 other=base status=0; shift
 	[ "$side" = base ] && other="head"

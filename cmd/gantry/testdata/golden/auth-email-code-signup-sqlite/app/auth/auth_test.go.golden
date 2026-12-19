@@ -105,11 +105,73 @@ func TestEmailCodeSignIn(t *testing.T) {
 	}
 }
 
+type browser struct {
+	h   http.Handler
+	jar map[string]*http.Cookie
+}
+
+func (b *browser) post(path string, values url.Values) *httptest.ResponseRecorder {
+	r := httptest.NewRequest("POST", "https://example.com"+path, strings.NewReader(values.Encode()))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r.Header.Set("Sec-Fetch-Site", "same-origin")
+	return b.send(r)
+}
+
+func (b *browser) get(path string) *httptest.ResponseRecorder {
+	return b.send(httptest.NewRequest("GET", "https://example.com"+path, nil))
+}
+
+func (b *browser) send(r *http.Request) *httptest.ResponseRecorder {
+	for _, c := range b.jar {
+		r.AddCookie(c)
+	}
+	w := httptest.NewRecorder()
+	b.h.ServeHTTP(w, r)
+	for _, c := range w.Result().Cookies() {
+		if c.MaxAge < 0 {
+			delete(b.jar, c.Name)
+		} else {
+			b.jar[c.Name] = c
+		}
+	}
+	return w
+}
+
+func TestEmailChange(t *testing.T) {
+	m := &capture{}
+	a := New(test.DB(t), sign.Signer{Key: []byte(strings.Repeat("c", 32))}, m, "login@example.com", []byte(strings.Repeat("k", 32)))
+	rt := web.NewRouter(slog.New(slog.DiscardHandler), nil)
+	a.Routes(rt)
+	b := &browser{h: rt.Handler(), jar: map[string]*http.Cookie{}}
+	code := func() string { return regexp.MustCompile(`\b[0-9]{6}\b`).FindString(m.sent[len(m.sent)-1].Text) }
+	b.post("/login", url.Values{"email_address": {"rider@example.com"}})
+	b.post("/login/verify", url.Values{"code": {code()}})
+	if page := b.get("/login/email"); page.Code != http.StatusOK || !strings.Contains(page.Body.String(), `id="change-email"`) {
+		t.Fatalf("change form: %d %s", page.Code, page.Body)
+	}
+	requested := b.post("/login/email", url.Values{"email_address": {"new@example.com"}})
+	if requested.Header().Get("Location") != "/login/email/verify" || m.sent[len(m.sent)-1].To != "new@example.com" {
+		t.Fatalf("request: %d %v", requested.Code, requested.Header())
+	}
+	if page := b.get("/login/email/verify"); !strings.Contains(page.Body.String(), `id="verify-email-change"`) {
+		t.Fatalf("code form: %d %s", page.Code, page.Body)
+	}
+	if confirmed := b.post("/login/email/verify", url.Values{"code": {code()}}); confirmed.Header().Get("Location") != "/login/email" {
+		t.Fatalf("confirm: %d %v", confirmed.Code, confirmed.Header())
+	}
+	a.Wait()
+	if u, err := a.FindByEmail(t.Context(), "new@example.com"); err != nil || m.sent[len(m.sent)-1].To != "rider@example.com" {
+		t.Fatalf("changed: %+v %v; last email to %s", u, err, m.sent[len(m.sent)-1].To)
+	}
+}
+
 func TestViewsKeepPageStatus(t *testing.T) {
 	a := New(nil, sign.Signer{}, nil, "", nil)
 	views := map[string]func(http.ResponseWriter, *http.Request, gantryauth.Page) error{
-		"RequestCode": a.Views.RequestCode,
-		"VerifyCode":  a.Views.VerifyCode,
+		"RequestCode":       a.Views.RequestCode,
+		"VerifyCode":        a.Views.VerifyCode,
+		"ChangeEmail":       a.Views.ChangeEmail,
+		"VerifyEmailChange": a.Views.VerifyEmailChange,
 	}
 	for name, view := range views {
 		for status, want := range map[int]int{0: http.StatusOK, http.StatusUnprocessableEntity: http.StatusUnprocessableEntity} {
