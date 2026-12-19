@@ -423,6 +423,38 @@ func TestModulesHaveGantrysSQLite(t *testing.T) {
 	}
 }
 
+func TestBenchReportsModerncsPrepare(t *testing.T) {
+	report, err := os.ReadFile(filepath.Join(checkout, "bench", "report", "report.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`moderncPrepare = "modernc\.org/sqlite\.\(\*conn\)\.(\w+)"`).FindSubmatch(report)
+	if m == nil {
+		t.Fatal("bench/report/report.go has no moderncPrepare naming a modernc.org/sqlite (*conn) method")
+	}
+	cmd := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", "modernc.org/sqlite")
+	cmd.Dir = checkout
+	dir, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("go list -m modernc.org/sqlite: %v", err)
+	}
+	sources, err := filepath.Glob(filepath.Join(strings.TrimSpace(string(dir)), "*.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	decl := regexp.MustCompile(`func \(\w+ \*conn\) ` + string(m[1]) + `\(`)
+	for _, f := range sources {
+		src, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if decl.Match(src) {
+			return
+		}
+	}
+	t.Errorf("modernc.org/sqlite has no (*conn).%s, which bench/report counts as compiling SQL: name the method it compiles SQL in now", m[1])
+}
+
 func TestModulesAreAllChecked(t *testing.T) {
 	workflow, err := os.ReadFile(filepath.Join(checkout, ".github/workflows/ci.yml"))
 	if err != nil {

@@ -118,7 +118,7 @@ func TestLayers(t *testing.T) {
 	got := Layers(stacks(map[*[]string]int64{
 		on("modernc.org/sqlite/lib._sqlite3VdbeExec", "modernc.org/sqlite/lib.Xsqlite3_step", "modernc.org/sqlite.(*stmt).query", "database/sql.(*DB).queryDC", "feed/app/models.(*Queries).Feed"):                                   30,
 		on("internal/runtime/syscall/linux.Syscall6", "modernc.org/libc.Xpread", "modernc.org/sqlite/lib._unixRead", "modernc.org/sqlite.(*rows).Next", "database/sql.(*Rows).Next"):                                                 5,
-		on("modernc.org/sqlite/lib._yy_reduce", "modernc.org/sqlite/lib.Xsqlite3_prepare_v2", "modernc.org/sqlite.(*conn).prepareV2", "modernc.org/sqlite.newStmt", "database/sql.(*DB).queryDC", "feed/app/models.(*Queries).Feed"): 20,
+		on("modernc.org/sqlite/lib._yy_reduce", "modernc.org/sqlite/lib.Xsqlite3_prepare_v3", "modernc.org/sqlite.(*conn).prepareV3", "modernc.org/sqlite.newStmt", "database/sql.(*DB).queryDC", "feed/app/models.(*Queries).Feed"): 20,
 		on("runtime.mapaccess1_faststr", "database/sql.(*DB).conn", "feed/app/models.(*Queries).Feed"):                                                                                                                               4,
 		on("sync.(*Mutex).Lock", "github.com/scttymn/gantry/db.(*cachingConn).stmt", "database/sql.(*DB).queryDC"):                                                                                                                   1,
 		{"internal/runtime/syscall/linux.Syscall6", "syscall.write", "internal/poll.(*FD).Write", "net.(*conn).Write", "bufio.(*Writer).Flush", "net/http.(*response).finishRequest", "net/http.(*conn).serve"}:                      12,
