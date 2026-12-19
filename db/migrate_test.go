@@ -109,6 +109,23 @@ func TestRollback(t *testing.T) {
 				t.Fatalf("%q, %v", done, err)
 			}
 		})
+		t.Run("no steps does nothing, and touches no table", func(t *testing.T) {
+			d := fresh(t, engine)
+			makeGooseTable(t, d, gooseRow{0, true, ""}, gooseRow{1, true, ""})
+			d.Write.Exec(`CREATE TABLE posts (id integer PRIMARY KEY)`)
+			for _, steps := range []int{0, -1} {
+				if done, err := d.Rollback(ctx, twoMigrations(), "app_migrations", steps); err != nil || len(done) != 0 {
+					t.Fatalf("%d steps: %q, %v", steps, done, err)
+				}
+			}
+			if exists(d, "app_migrations_goose") || !exists(d, "posts") {
+				t.Fatal("it changed goose's table")
+			}
+			other := fresh(t, engine)
+			if done, err := other.Rollback(ctx, twoMigrations(), "app_migrations", 0); err != nil || len(done) != 0 || exists(other, "app_migrations") {
+				t.Fatalf("on a new database: %q, %v", done, err)
+			}
+		})
 		t.Run("a migration that does nothing either way rolls back", func(t *testing.T) {
 			d := fresh(t, engine)
 			empty := fstest.MapFS{"00001_start.sql": {Data: []byte("-- The first.\n-- migrate:up\n\n-- migrate:down\n")}}

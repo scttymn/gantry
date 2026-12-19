@@ -89,7 +89,7 @@ func (d *DB) Rollback(ctx context.Context, fsys fs.FS, table string, steps int) 
 	if err != nil {
 		return nil, fmt.Errorf("migrations (%s): %w", table, err)
 	}
-	if len(files) == 0 {
+	if len(files) == 0 || steps <= 0 {
 		return nil, nil
 	}
 	if err := d.prepareMigrations(ctx, table, files); err != nil {
