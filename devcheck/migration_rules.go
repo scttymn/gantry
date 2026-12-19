@@ -7,12 +7,12 @@ import (
 
 var (
 	downMarker  = regexp.MustCompile(`(?m)^-- (migrate:down|\+goose Down)[ \t\r]*$`)
-	gooseMarker = regexp.MustCompile(`(?m)^-- \+goose (Up|Down)[ \t\r]*$`)
+	gooseMarker = regexp.MustCompile(`(?m)^-- \+goose (Up|Down|StatementBegin|StatementEnd)[ \t\r]*$`)
 )
 
 const (
-	markersRewrite  = `sed -i.bak -e 's/^-- +goose Up/-- migrate:up/' -e 's/^-- +goose Down/-- migrate:down/' db/migrations/*.sql && rm db/migrations/*.sql.bak`
-	markersGuidance = "migration marks its sections with goose's -- +goose Up and -- +goose Down, which a later release stops reading; rewrite every migration's with " + markersRewrite
+	markersRewrite  = `sed -i.bak -e 's/^-- +goose Up/-- migrate:up/' -e 's/^-- +goose Down/-- migrate:down/' -e '/^-- +goose StatementBegin/d' -e '/^-- +goose StatementEnd/d' db/migrations/*.sql && rm db/migrations/*.sql.bak`
+	markersGuidance = "migration has goose's -- +goose Up, Down, StatementBegin or StatementEnd lines, which a later release stops reading (gantry runs each section as one script, so StatementBegin and StatementEnd do nothing); rewrite every migration's with " + markersRewrite
 )
 
 func checkMigrationDown(s *Source, report func(int, string)) error {

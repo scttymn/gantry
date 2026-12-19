@@ -255,7 +255,7 @@ func TestMigrationFiles(t *testing.T) {
 	})
 	t.Run("goose's markers still work", func(t *testing.T) {
 		d := openTemp(t)
-		files := fstest.MapFS{"00001_create_tags.sql": {Data: []byte("-- +goose Up\r\nCREATE TABLE tags (id integer PRIMARY KEY);\r\n-- +goose Down\r\nDROP TABLE tags;\r\n")}}
+		files := fstest.MapFS{"00001_create_tags.sql": {Data: []byte("-- +goose Up\r\n-- +goose StatementBegin\r\nCREATE TABLE tags (id integer PRIMARY KEY);\r\nCREATE INDEX tags_id ON tags (id);\r\n-- +goose StatementEnd\r\n-- +goose Down\r\nDROP TABLE tags;\r\n")}}
 		if err := d.Migrate(ctx, files, "app_migrations"); err != nil || !exists(d, "tags") {
 			t.Fatal(err)
 		}
