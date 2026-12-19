@@ -196,6 +196,9 @@ func WantsHTML(r *http.Request) bool {
 //   - Headers, with Security's, and cross-origin protection: a form posted
 //     from another site is refused with 422, except at a CrossOriginCallback
 //   - MethodOverride: HTML forms can PUT, PATCH and DELETE, with bodies capped
+//
+// A WebSocket route belongs on the Router too. The wrappers pass Hijack
+// through, and Proxies still records ClientIP for the upgrade request.
 func (rt *Router) Handler() http.Handler {
 	memory.say(rt.Log)
 	rt.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) { rt.Error(w, r, http.StatusNotFound) })
