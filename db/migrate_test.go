@@ -683,6 +683,25 @@ func TestMigrateWaitsForAnotherWriter(t *testing.T) {
 	}
 }
 
+func TestMigrationStepRetriesOnlyABusyBegin(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	url := freshURL(t, SQLite)
+	d, other := openURL(t, url), openURL(t, url)
+	if _, err := other.Write.Exec(`PRAGMA busy_timeout = 0`); err != nil {
+		t.Fatal(err)
+	}
+	tries := 0
+	err := d.migrationStep(ctx, "app_migrations", func(*Tx) error {
+		tries++
+		_, err := other.Write.ExecContext(ctx, `CREATE TABLE posts (id integer PRIMARY KEY)`)
+		return err
+	})
+	if !isBusy(err) || tries != 1 || ctx.Err() != nil {
+		t.Fatalf("%d tries: %v; want the one, and its own busy error", tries, err)
+	}
+}
+
 func TestSchemaPostgres(t *testing.T) {
 	url := testenv.Postgres(t)
 	if _, err := exec.LookPath("pg_dump"); err != nil {

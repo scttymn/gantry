@@ -252,7 +252,9 @@ func parseMigration(name, text string) (migrationFile, error) {
 
 func (d *DB) migrationStep(ctx context.Context, table string, step func(*Tx) error) error {
 	for {
+		began := false
 		err := d.Tx(ctx, func(tx *Tx) error {
+			began = true
 			if d.Engine == Postgres {
 				if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, "gantry:migrations:"+table); err != nil {
 					return err
@@ -260,8 +262,13 @@ func (d *DB) migrationStep(ctx context.Context, table string, step func(*Tx) err
 			}
 			return step(tx)
 		})
-		if !isBusy(err) || ctx.Err() != nil {
+		if began || !isBusy(err) {
 			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(10 * time.Millisecond):
 		}
 	}
 }
