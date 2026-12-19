@@ -679,6 +679,9 @@ func TestMigrateWaitsForAnotherWriter(t *testing.T) {
 			if c.ok && !exists(d, "tags") {
 				t.Fatal("it didn't migrate")
 			}
+			if !c.ok && (!errors.Is(err, context.DeadlineExceeded) || took < c.timeout || took > 4*time.Second || exists(d, "app_migrations")) {
+				t.Fatalf("after %v: %v; want its context's error once the context ends, well before SQLite's 5 s busy timeout", took, err)
+			}
 		})
 	}
 }
