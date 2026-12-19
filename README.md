@@ -59,6 +59,7 @@ catalog. See [the purpose and extension contract](docs/strict.md) and
 | `storage` | Active Storage: files attached to records (`Attach`, `Find`, `Detach`, `Purge`) in Rails' tables and disk layout, so a Rails app's files carry over (`gantry g storage` writes the tables). Pictures come as `images`' standard way: AVIF and WebP at every width, made ahead by the polite child, drawn as a `<picture>`. |
 | `meta` | A page's description, canonical link, and Open Graph and Twitter card tags, so a shared link shows a proper preview. New apps' layouts draw it; the site's address is `SITE_URL`, and a 1200×630 picture in `assets/images` is its default image. |
 | `testkit` | A database with fixtures for each test (SQLite, or one of its own on Postgres), `Migrations` (each one up and down), and `Links`/`Crawl`: every image, font, script and link a page (or a whole section) refers to must load. |
+| `ws` | WebSockets in rooms. `Accept` upgrades a request, `Broadcast` sends a room one message compiled once for every client, and `BroadcastLatest` sends a room the latest state at most once an interval. One poller (epoll, kqueue) and a few workers serve every socket, so a socket costs no goroutine; a slow client is closed, or loses its oldest frame. Held to the Autobahn test suite. |
 | `sign`, `mail`, `compress` | Signed tokens, email, and gzip. |
 
 ## Working on gantry
