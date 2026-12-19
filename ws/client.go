@@ -234,15 +234,15 @@ func (c *Client) finalizeClose(code StatusCode, reason string, sendCloseFrame bo
 
 		c.hub.removeClientFromAllRooms(c)
 		c.hub.wheelRemove(c)
+
+		c.rdMu.Lock()
+		c.wrMu.Lock()
 		if c.fd >= 0 {
 			c.hub.removeFD(c.fd)
 			if c.hub.poller != nil {
 				c.hub.poller.Remove(c.fd)
 			}
 		}
-
-		c.rdMu.Lock()
-		c.wrMu.Lock()
 		if sendCloseFrame && code != 0 {
 			cf := compileCloseFrame(code, reason)
 			if c.fd >= 0 && len(c.pending) == 0 {
@@ -264,7 +264,7 @@ func (c *Client) finalizeClose(code StatusCode, reason string, sendCloseFrame bo
 			c.cbMu.Unlock()
 		}
 		c.wgOnce.Do(func() {
-			c.hub.wg.Done()
+			c.hub.clientDone()
 		})
 	})
 }
@@ -388,7 +388,10 @@ func (c *Client) flushWrites() {
 			}
 			c.hub.stats.messagesOut.Add(1)
 			if f.op == OpClose {
-				go c.finalizeClose(c.closeCode, c.closeReason, false)
+				c.mu.Lock()
+				code, reason := c.closeCode, c.closeReason
+				c.mu.Unlock()
+				go c.finalizeClose(code, reason, false)
 				return
 			}
 		}
@@ -430,7 +433,10 @@ func (c *Client) flushConnWrites() {
 		}
 		c.hub.stats.messagesOut.Add(1)
 		if f.op == OpClose {
-			go c.finalizeClose(c.closeCode, c.closeReason, false)
+			c.mu.Lock()
+			code, reason := c.closeCode, c.closeReason
+			c.mu.Unlock()
+			go c.finalizeClose(code, reason, false)
 			return
 		}
 	}
@@ -622,25 +628,30 @@ type readAction struct {
 	reason    string
 }
 
-func (c *Client) consumeInitialBuffer(buf []byte) readAction {
+func (c *Client) parseInitialBuffer(buf []byte) ([]inboundMsg, readAction) {
 	if len(buf) == 0 {
-		return readAction{}
+		return nil, readAction{}
 	}
 	c.rdMu.Lock()
+	if c.isClosed() {
+		c.rdMu.Unlock()
+		return nil, readAction{}
+	}
 	var msgs []inboundMsg
 	rem, action := c.consumeBuffer(buf, &msgs)
 	if !action.close && len(rem) > 0 {
 		c.readStash = rem
 	}
 	c.rdMu.Unlock()
+	return msgs, action
+}
+
+func (c *Client) dispatchInitialMessages(msgs []inboundMsg) {
 	if len(msgs) > 0 && (c.handler.OnMessage != nil || c.handler.OnBinary != nil) {
-		c.cbMu.Lock()
 		for _, m := range msgs {
 			c.dispatchInbound(m)
 		}
-		c.cbMu.Unlock()
 	}
-	return action
 }
 
 func (c *Client) consumeBuffer(buf []byte, msgs *[]inboundMsg) ([]byte, readAction) {

@@ -10,10 +10,11 @@ import (
 )
 
 type epollPoller struct {
-	epfd  int
-	mu    sync.Mutex
-	armed map[int]uint32
-	raw   []unix.EpollEvent
+	epfd   int
+	mu     sync.Mutex
+	closed bool
+	armed  map[int]uint32
+	raw    []unix.EpollEvent
 }
 
 func newPoller() (poller, error) {
@@ -31,6 +32,9 @@ func newPoller() (poller, error) {
 func (p *epollPoller) AddRead(fd int) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.closed {
+		return unix.EBADF
+	}
 	mask := uint32(unix.EPOLLIN | unix.EPOLLRDHUP | unix.EPOLLONESHOT)
 	p.armed[fd] = mask
 	ev := unix.EpollEvent{Events: mask, Fd: int32(fd)}
@@ -52,6 +56,9 @@ func (p *epollPoller) ArmWrite(fd int) error {
 func (p *epollPoller) arm(fd int, bits uint32) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.closed {
+		return unix.EBADF
+	}
 	cur, ok := p.armed[fd]
 	if !ok {
 		return unix.ENOENT
@@ -65,6 +72,9 @@ func (p *epollPoller) arm(fd int, bits uint32) error {
 func (p *epollPoller) Remove(fd int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.closed {
+		return
+	}
 	delete(p.armed, fd)
 	_ = unix.EpollCtl(p.epfd, unix.EPOLL_CTL_DEL, fd, nil)
 }
@@ -123,5 +133,12 @@ func (p *epollPoller) Wait(events []pollEvent, timeoutMs int) (int, error) {
 }
 
 func (p *epollPoller) Close() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return nil
+	}
+	p.closed = true
+	clear(p.armed)
 	return unix.Close(p.epfd)
 }

@@ -231,7 +231,10 @@ type Hub struct {
 	stats       hubStatsAtomic
 	nextCID     atomic.Uint64
 	closed      atomic.Bool
-	wg          sync.WaitGroup
+	stateMu     sync.Mutex
+	inFlight    int
+	active      int
+	drainedCh   chan struct{}
 	bgWg        sync.WaitGroup
 	stopCh      chan struct{}
 	stopOnce    sync.Once
@@ -243,9 +246,10 @@ type Hub struct {
 	fdMu sync.RWMutex
 	byFD map[int]*Client
 
-	poller poller
-	wakeR  int
-	wakeW  int
+	poller   poller
+	pollStop atomic.Bool
+	wakeR    int
+	wakeW    int
 
 	readQ  *workQueue
 	writeQ *workQueue
@@ -362,10 +366,16 @@ func (h *Hub) Accept(w http.ResponseWriter, r *http.Request, room, clientID stri
 // returns once the client has joined when the poller watches its socket
 // (see the package doc), and otherwise once the client has gone.
 func (h *Hub) AcceptWith(w http.ResponseWriter, r *http.Request, opts AcceptOptions) error {
-	if h.closed.Load() {
+	if !h.beginAccept() {
 		http.Error(w, "server shutting down", http.StatusServiceUnavailable)
 		return ErrClosed
 	}
+	inFlight := true
+	defer func() {
+		if inFlight {
+			h.abortAccept()
+		}
+	}()
 
 	room := opts.Room
 	if room != "" {
@@ -438,59 +448,142 @@ func (h *Hub) AcceptWith(w http.ResponseWriter, r *http.Request, opts AcceptOpti
 	}
 	c.lastRecvNs.Store(nowNs)
 
-	if h.closed.Load() {
-		refuseUpgraded(conn, StatusGoingAway, ErrClosed)
+	c.cbMu.Lock()
+	cbLocked := true
+	unlockCB := func() {
+		if cbLocked {
+			cbLocked = false
+			c.cbMu.Unlock()
+		}
+	}
+	defer unlockCB()
+
+	if err := h.commitAccept(c, room, opts.MaxRoomClients); err != nil {
+		unlockCB()
+		code := StatusTryAgainLater
+		if errors.Is(err, ErrClosed) {
+			code = StatusGoingAway
+		}
+		refuseUpgraded(conn, code, err)
 		h.releaseReservedQuota(ip)
-		return ErrClosed
+		return err
 	}
+	inFlight = false
 
-	if room != "" {
-		if err := h.joinRoom(c, room, opts.MaxRoomClients); err != nil {
-			code := StatusTryAgainLater
-			if errors.Is(err, ErrClosed) {
-				code = StatusGoingAway
-			}
-			refuseUpgraded(conn, code, err)
-			h.releaseReservedQuota(ip)
-			return err
-		}
-	}
-
-	h.wg.Add(1)
-	h.wheelAdd(c)
-
+	var initMsgs []inboundMsg
+	var initAction readAction
 	if len(buffered) > 0 {
-		action := c.consumeInitialBuffer(buffered)
-		if action.close {
-			c.finalizeClose(action.code, action.reason, action.sendClose)
-			return nil
+		initMsgs, initAction = c.parseInitialBuffer(buffered)
+	}
+	if initAction.close {
+		if c.handler.OnJoin != nil {
+			c.handler.OnJoin(c)
 		}
+		c.dispatchInitialMessages(initMsgs)
+		unlockCB()
+		c.finalizeClose(initAction.code, initAction.reason, initAction.sendClose)
+		return nil
 	}
 
 	if c.fd >= 0 {
-		h.fdMu.Lock()
-		h.byFD[c.fd] = c
-		h.fdMu.Unlock()
-		c.cbMu.Lock()
-		if err := h.poller.AddRead(c.fd); err != nil {
-			c.cbMu.Unlock()
-			c.finalizeClose(StatusInternalError, "poller error", true)
-			return err
+		var addErr error
+		alreadyClosed := false
+		c.rdMu.Lock()
+		if c.isClosed() || h.closed.Load() {
+			alreadyClosed = true
+		} else {
+			h.fdMu.Lock()
+			h.byFD[c.fd] = c
+			h.fdMu.Unlock()
+			addErr = h.poller.AddRead(c.fd)
+			if addErr != nil {
+				h.removeFD(c.fd)
+			}
+		}
+		c.rdMu.Unlock()
+
+		if addErr != nil {
+			if c.handler.OnJoin != nil {
+				c.handler.OnJoin(c)
+			}
+			unlockCB()
+			if h.closed.Load() {
+				c.finalizeClose(StatusGoingAway, "server shutting down", true)
+			} else {
+				c.finalizeClose(StatusInternalError, "poller error", true)
+			}
+			return addErr
 		}
 		if c.handler.OnJoin != nil {
 			c.handler.OnJoin(c)
 		}
-		c.cbMu.Unlock()
+		c.dispatchInitialMessages(initMsgs)
+		unlockCB()
+		if alreadyClosed {
+			c.finalizeClose(StatusGoingAway, "server shutting down", true)
+		}
 		return nil
 	}
 
 	if c.handler.OnJoin != nil {
-		c.cbMu.Lock()
 		c.handler.OnJoin(c)
-		c.cbMu.Unlock()
 	}
-	c.runFallbackReader(nil)
+	c.dispatchInitialMessages(initMsgs)
+	unlockCB()
+	if !c.isClosed() {
+		c.runFallbackReader(nil)
+	}
 	return nil
+}
+
+func (h *Hub) beginAccept() bool {
+	h.stateMu.Lock()
+	if h.closed.Load() {
+		h.stateMu.Unlock()
+		return false
+	}
+	h.inFlight++
+	h.stateMu.Unlock()
+	return true
+}
+
+func (h *Hub) abortAccept() {
+	h.stateMu.Lock()
+	h.inFlight--
+	if h.drainedCh != nil && h.inFlight == 0 && h.active == 0 {
+		close(h.drainedCh)
+		h.drainedCh = nil
+	}
+	h.stateMu.Unlock()
+}
+
+func (h *Hub) commitAccept(c *Client, room string, maxRoomClients int) error {
+	h.stateMu.Lock()
+	if h.closed.Load() {
+		h.stateMu.Unlock()
+		return ErrClosed
+	}
+	if room != "" {
+		if err := h.joinRoom(c, room, maxRoomClients); err != nil {
+			h.stateMu.Unlock()
+			return err
+		}
+	}
+	h.wheelAdd(c)
+	h.active++
+	h.inFlight--
+	h.stateMu.Unlock()
+	return nil
+}
+
+func (h *Hub) clientDone() {
+	h.stateMu.Lock()
+	h.active--
+	if h.drainedCh != nil && h.inFlight == 0 && h.active == 0 {
+		close(h.drainedCh)
+		h.drainedCh = nil
+	}
+	h.stateMu.Unlock()
 }
 
 func refuseUpgraded(conn net.Conn, code StatusCode, err error) {
@@ -585,10 +678,17 @@ func (h *Hub) joinRoom(c *Client, room string, maxOverride int) error {
 		s.mu.Unlock()
 		return ErrClosed
 	}
+	c.mu.Lock()
+	if c.closed || c.closing {
+		c.mu.Unlock()
+		s.mu.Unlock()
+		return ErrClosed
+	}
 	rs := s.rooms[room]
 	limit := h.resolveRoomLimit(maxOverride)
 	if rs != nil && limit > 0 && len(rs.clients) >= limit {
 		if _, already := rs.index[c]; !already {
+			c.mu.Unlock()
 			s.mu.Unlock()
 			return ErrRoomFull
 		}
@@ -602,9 +702,6 @@ func (h *Hub) joinRoom(c *Client, room string, maxOverride int) error {
 		rs.index[c] = len(rs.clients)
 		rs.clients = append(rs.clients, c)
 	}
-	s.mu.Unlock()
-
-	c.mu.Lock()
 	found := false
 	for _, r := range c.rooms {
 		if r == room {
@@ -616,6 +713,7 @@ func (h *Hub) joinRoom(c *Client, room string, maxOverride int) error {
 		c.rooms = append(c.rooms, room)
 	}
 	c.mu.Unlock()
+	s.mu.Unlock()
 	return nil
 }
 
@@ -905,9 +1003,19 @@ func (h *Hub) Stats() Stats {
 // connection isn't the server's any more, so Shutdown doesn't close it:
 // register Close with server.RegisterOnShutdown.
 func (h *Hub) Close() {
-	if !h.closed.CompareAndSwap(false, true) {
+	h.stateMu.Lock()
+	if h.closed.Load() {
+		h.stateMu.Unlock()
 		return
 	}
+	h.closed.Store(true)
+	var drained chan struct{}
+	if h.inFlight > 0 || h.active > 0 {
+		drained = make(chan struct{})
+		h.drainedCh = drained
+	}
+	h.stateMu.Unlock()
+
 	h.stopOnce.Do(func() {
 		close(h.stopCh)
 	})
@@ -919,51 +1027,42 @@ func (h *Hub) Close() {
 	}
 	h.coalesceMu.Unlock()
 
-	var all []*Client
-	for i := range h.shards {
-		s := &h.shards[i]
-		s.mu.RLock()
-		for _, rs := range s.rooms {
-			all = append(all, rs.clients...)
-		}
-		s.mu.RUnlock()
-	}
-	seen := make(map[*Client]struct{}, len(all))
-	for _, c := range all {
-		if _, ok := seen[c]; ok {
-			continue
-		}
-		seen[c] = struct{}{}
-		c.Close(StatusGoingAway, "server shutting down")
-	}
-
 	h.wheelMu.Lock()
-	var unroomed []*Client
+	var clients []*Client
 	for i := range h.wheel {
 		for c := range h.wheel[i] {
-			if _, ok := seen[c]; !ok {
-				unroomed = append(unroomed, c)
-			}
+			clients = append(clients, c)
 		}
 	}
 	h.wheelMu.Unlock()
-	for _, c := range unroomed {
+	for _, c := range clients {
 		c.Close(StatusGoingAway, "server shutting down")
 	}
 
+	if drained != nil {
+		timer := time.NewTimer(h.o.ShutdownTimeout)
+		select {
+		case <-drained:
+			timer.Stop()
+		case <-timer.C:
+			h.wheelMu.Lock()
+			var remaining []*Client
+			for i := range h.wheel {
+				for c := range h.wheel[i] {
+					remaining = append(remaining, c)
+				}
+			}
+			h.wheelMu.Unlock()
+			for _, c := range remaining {
+				go c.finalizeClose(StatusGoingAway, "server shutting down", true)
+			}
+		}
+	}
+
+	h.pollStop.Store(true)
 	if h.wakeW >= 0 {
 		closeFD(h.wakeW)
 		h.wakeW = -1
-	}
-
-	done := make(chan struct{})
-	go func() {
-		h.wg.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(h.o.ShutdownTimeout):
 	}
 
 	h.readQ.close()
@@ -1002,7 +1101,7 @@ func (h *Hub) pollLoop() {
 	for {
 		n, err := h.poller.Wait(events, 250)
 		if err != nil {
-			if h.closed.Load() {
+			if h.pollStop.Load() {
 				return
 			}
 			continue
@@ -1026,7 +1125,7 @@ func (h *Hub) pollLoop() {
 				h.writeQ.push(c)
 			}
 		}
-		if h.closed.Load() {
+		if h.pollStop.Load() {
 			return
 		}
 	}
@@ -1096,7 +1195,7 @@ func (h *Hub) wheelLoop() {
 			for _, c := range list {
 				ws := c.writeSince.Load()
 				if ws > 0 && nowNs-ws > writeTimeoutNs {
-					c.Close(StatusGoingAway, "write timeout")
+					go c.finalizeClose(StatusGoingAway, "write timeout", true)
 					continue
 				}
 				if pingNs <= 0 {
@@ -1105,7 +1204,7 @@ func (h *Hub) wheelLoop() {
 				ps := c.pingSentNs.Load()
 				if ps > 0 {
 					if nowNs-ps > pongTimeoutNs {
-						c.Close(StatusGoingAway, "ping timeout")
+						go c.finalizeClose(StatusGoingAway, "ping timeout", true)
 					}
 					continue
 				}

@@ -952,3 +952,829 @@ func TestConnClosesWhileAnotherGoroutineReads(t *testing.T) {
 		t.Fatal("Read still waits after Close")
 	}
 }
+
+type hijackWrapWriter struct {
+	http.ResponseWriter
+	onHijack func(net.Conn) net.Conn
+}
+
+func (w *hijackWrapWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := http.NewResponseController(w.ResponseWriter).Hijack()
+	if err != nil {
+		return nil, nil, err
+	}
+	if w.onHijack != nil {
+		conn = w.onHijack(conn)
+	}
+	return conn, rw, nil
+}
+
+type hookConn struct {
+	net.Conn
+	afterFirstWrite func()
+	onClose         func()
+	firstWriteOnce  sync.Once
+	closeOnce       sync.Once
+}
+
+func (c *hookConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	c.firstWriteOnce.Do(func() {
+		if c.afterFirstWrite != nil {
+			c.afterFirstWrite()
+		}
+	})
+	return n, err
+}
+
+func (c *hookConn) Close() error {
+	err := c.Conn.Close()
+	c.closeOnce.Do(func() {
+		if c.onClose != nil {
+			c.onClose()
+		}
+	})
+	return err
+}
+
+func readCloseCode(t *testing.T, c *Conn, timeout time.Duration) (StatusCode, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	op, payload, err := c.Read(ctx)
+	if !errors.Is(err, io.EOF) || op != OpClose {
+		return 0, fmt.Errorf("Read = (op=%v, payload=%x, err=%v), want (OpClose, _, io.EOF)", op, payload, err)
+	}
+	if len(payload) < 2 {
+		return 0, fmt.Errorf("close frame payload len = %d, want >= 2", len(payload))
+	}
+	return StatusCode(binary.BigEndian.Uint16(payload[:2])), nil
+}
+
+func TestHubCloseWaitsForInFlightUpgradeCloseFrame(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		room string
+	}{
+		{"roomed", "room-a"},
+		{"unroomed", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hub := New(Options{Ping: -1, ShutdownTimeout: 2 * time.Second})
+			defer hub.Close()
+
+			wrote101 := make(chan struct{})
+			unblockWrite := make(chan struct{})
+			acceptDone := make(chan error, 1)
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hw := &hijackWrapWriter{
+					ResponseWriter: w,
+					onHijack: func(conn net.Conn) net.Conn {
+						return &hookConn{
+							Conn: conn,
+							afterFirstWrite: func() {
+								close(wrote101)
+								<-unblockWrite
+							},
+						}
+					},
+				}
+				acceptDone <- hub.Accept(hw, r, tc.room, "", Handler{})
+			}))
+			defer srv.Close()
+
+			wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/"
+			dialDone := make(chan struct {
+				conn *Conn
+				err  error
+			}, 1)
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer cancel()
+				c, err := Dial(ctx, wsURL, nil)
+				dialDone <- struct {
+					conn *Conn
+					err  error
+				}{c, err}
+			}()
+
+			select {
+			case <-wrote101:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for 101 write")
+			}
+
+			var clientConn *Conn
+			select {
+			case res := <-dialDone:
+				if res.err != nil {
+					t.Fatalf("dial failed after 101: %v", res.err)
+				}
+				clientConn = res.conn
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for client Dial to finish")
+			}
+			defer clientConn.CloseNow()
+
+			hubClosed := make(chan struct{})
+			go func() {
+				hub.Close()
+				close(hubClosed)
+			}()
+
+			select {
+			case <-hubClosed:
+				close(unblockWrite)
+				t.Fatal("Hub.Close() returned while an upgraded client was still in flight without a close frame")
+			case <-time.After(60 * time.Millisecond):
+			}
+
+			close(unblockWrite)
+
+			select {
+			case <-hubClosed:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for Hub.Close() after unblocking upgrade")
+			}
+
+			if got := hub.TotalClients(); got != 0 {
+				t.Fatalf("TotalClients after Hub.Close() = %d, want 0", got)
+			}
+			if got := hub.Stats().Rooms; got != 0 {
+				t.Fatalf("Rooms after Hub.Close() = %d, want 0", got)
+			}
+
+			code, err := readCloseCode(t, clientConn, time.Second)
+			if err != nil {
+				t.Fatalf("upgraded client missed close frame: %v", err)
+			}
+			if code != StatusGoingAway {
+				t.Fatalf("close code = %d, want StatusGoingAway (1001)", code)
+			}
+
+			select {
+			case err := <-acceptDone:
+				if !errors.Is(err, ErrClosed) {
+					t.Fatalf("AcceptWith err = %v, want ErrClosed", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for AcceptWith to return")
+			}
+		})
+	}
+}
+
+func TestHubCloseConcurrentAcceptStress(t *testing.T) {
+	runPass := func(t *testing.T, useTLS bool, iterations int) {
+		t.Helper()
+		const numClients = 64
+
+		for iter := 0; iter < iterations; iter++ {
+			hub := New(Options{
+				Ping:            -1,
+				ShutdownTimeout: 3 * time.Second,
+			})
+
+			var joins, leaves atomic.Int32
+			var entered atomic.Int32
+			var handlerWG sync.WaitGroup
+			var joinOrderErr atomic.Bool
+			var joinedMap sync.Map
+
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				handlerWG.Add(1)
+				defer handlerWG.Done()
+				entered.Add(1)
+				room := r.URL.Query().Get("room")
+				_ = hub.Accept(w, r, room, "", Handler{
+					OnJoin: func(c *Client) {
+						joins.Add(1)
+						joinedMap.Store(c, true)
+					},
+					OnLeave: func(c *Client) {
+						leaves.Add(1)
+						if _, ok := joinedMap.Load(c); !ok {
+							joinOrderErr.Store(true)
+						}
+					},
+				})
+			})
+
+			srv := httptest.NewUnstartedServer(handler)
+			if useTLS {
+				srv.StartTLS()
+			} else {
+				srv.Start()
+			}
+
+			var dialOpts *DialOptions
+			scheme := "ws"
+			base := strings.TrimPrefix(srv.URL, "http")
+			if useTLS {
+				scheme = "wss"
+				base = strings.TrimPrefix(srv.URL, "https")
+				dialOpts = &DialOptions{
+					TLSConfig: srv.Client().Transport.(*http.Transport).TLSClientConfig,
+				}
+			}
+
+			start := make(chan struct{})
+			type clientResult struct {
+				upgraded bool
+				conn     *Conn
+				dialErr  error
+			}
+			results := make([]clientResult, numClients)
+			var dialWG sync.WaitGroup
+
+			for i := 0; i < numClients; i++ {
+				dialWG.Add(1)
+				go func(idx int) {
+					defer dialWG.Done()
+					room := ""
+					if idx%2 == 0 {
+						room = fmt.Sprintf("room-%d", idx%4)
+					}
+					wsURL := fmt.Sprintf("%s%s/?room=%s", scheme, base, room)
+					<-start
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancel()
+					c, err := Dial(ctx, wsURL, dialOpts)
+					results[idx] = clientResult{
+						upgraded: err == nil,
+						conn:     c,
+						dialErr:  err,
+					}
+				}(i)
+			}
+
+			close(start)
+
+			target := int32((iter % 5) * 8)
+			waitUntil := time.Now().Add(500 * time.Millisecond)
+			for entered.Load() < target && time.Now().Before(waitUntil) {
+				time.Sleep(100 * time.Microsecond)
+			}
+			hub.Close()
+
+			if got := hub.TotalClients(); got != 0 {
+				t.Fatalf("iter %d: TotalClients after Hub.Close() = %d, want 0", iter, got)
+			}
+			if got := hub.Stats().Rooms; got != 0 {
+				t.Fatalf("iter %d: Rooms after Hub.Close() = %d, want 0", iter, got)
+			}
+
+			dialWG.Wait()
+
+			var upgradedCount, rejectedCount int
+			for i, res := range results {
+				if res.upgraded {
+					upgradedCount++
+					code, err := readCloseCode(t, res.conn, 2*time.Second)
+					_ = res.conn.CloseNow()
+					if err != nil {
+						t.Fatalf("iter %d client %d (roomed=%v): missed close frame: %v", iter, i, i%2 == 0, err)
+					}
+					if code != StatusGoingAway {
+						t.Fatalf("iter %d client %d (roomed=%v): close code = %d, want StatusGoingAway (1001)", iter, i, i%2 == 0, code)
+					}
+				} else {
+					rejectedCount++
+					if status := refusedWith(res.dialErr); status != http.StatusServiceUnavailable {
+						t.Fatalf("iter %d client %d: unexpected non-503 rejection: %v", iter, i, res.dialErr)
+					}
+				}
+			}
+
+			handlerWG.Wait()
+			srv.Close()
+
+			if joins.Load() != leaves.Load() {
+				t.Fatalf("iter %d: OnJoin (%d) != OnLeave (%d)", iter, joins.Load(), leaves.Load())
+			}
+			if joinOrderErr.Load() {
+				t.Fatalf("iter %d: OnLeave ran before OnJoin", iter)
+			}
+			if upgradedCount+rejectedCount != numClients {
+				t.Fatalf("iter %d: accounted %d/%d clients", iter, upgradedCount+rejectedCount, numClients)
+			}
+		}
+	}
+
+	t.Run("poller", func(t *testing.T) {
+		runPass(t, false, 10)
+	})
+	t.Run("tls-fallback", func(t *testing.T) {
+		runPass(t, true, 4)
+	})
+}
+
+func TestHubCloseShutdownTimeoutWithStalledUpgrade(t *testing.T) {
+	t.Run("stalled after 101 write", func(t *testing.T) {
+		const timeout = 80 * time.Millisecond
+		hub := New(Options{Ping: -1, ShutdownTimeout: timeout})
+
+		stalled := make(chan struct{})
+		release := make(chan struct{})
+		connClosed := make(chan struct{})
+		acceptDone := make(chan error, 1)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hw := &hijackWrapWriter{
+				ResponseWriter: w,
+				onHijack: func(conn net.Conn) net.Conn {
+					return &hookConn{
+						Conn: conn,
+						afterFirstWrite: func() {
+							close(stalled)
+							<-release
+						},
+						onClose: func() {
+							close(connClosed)
+						},
+					}
+				},
+			}
+			acceptDone <- hub.Accept(hw, r, "stalled", "", Handler{})
+		}))
+		defer srv.Close()
+
+		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/"
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		clientConn, err := Dial(ctx, wsURL, nil)
+		if err != nil {
+			t.Fatalf("dial failed: %v", err)
+		}
+		defer clientConn.CloseNow()
+
+		select {
+		case <-stalled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for stalled upgrade")
+		}
+
+		start := time.Now()
+		hub.Close()
+		elapsed := time.Since(start)
+		if elapsed < timeout/2 {
+			t.Fatalf("Hub.Close() returned too early (%v), expected it to wait up to ShutdownTimeout (%v)", elapsed, timeout)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("Hub.Close() hung past ShutdownTimeout (%v): took %v", timeout, elapsed)
+		}
+
+		close(release)
+
+		select {
+		case err := <-acceptDone:
+			if !errors.Is(err, ErrClosed) {
+				t.Fatalf("AcceptWith after timeout = %v, want ErrClosed", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for stalled AcceptWith to exit")
+		}
+
+		select {
+		case <-connClosed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("hijacked connection was leaked instead of closed")
+		}
+
+		code, err := readCloseCode(t, clientConn, 2*time.Second)
+		if err != nil {
+			t.Fatalf("stalled client did not receive close frame after unblock: %v", err)
+		}
+		if code != StatusGoingAway {
+			t.Fatalf("close code = %d, want StatusGoingAway (1001)", code)
+		}
+
+		if got := hub.TotalClients(); got != 0 {
+			t.Fatalf("TotalClients after stalled AcceptWith exited = %d, want 0", got)
+		}
+	})
+
+	t.Run("stalled inside hijack", func(t *testing.T) {
+		const timeout = 80 * time.Millisecond
+		hub := New(Options{Ping: -1, ShutdownTimeout: timeout})
+
+		stalled := make(chan struct{})
+		release := make(chan struct{})
+		connClosed := make(chan struct{})
+		acceptDone := make(chan error, 1)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hw := &hijackWrapWriter{
+				ResponseWriter: w,
+				onHijack: func(conn net.Conn) net.Conn {
+					close(stalled)
+					<-release
+					return &hookConn{
+						Conn: conn,
+						onClose: func() {
+							close(connClosed)
+						},
+					}
+				},
+			}
+			acceptDone <- hub.Accept(hw, r, "", "", Handler{})
+		}))
+		defer srv.Close()
+
+		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/"
+		dialDone := make(chan struct {
+			conn *Conn
+			err  error
+		}, 1)
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			c, err := Dial(ctx, wsURL, nil)
+			dialDone <- struct {
+				conn *Conn
+				err  error
+			}{c, err}
+		}()
+
+		select {
+		case <-stalled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for hijack stall")
+		}
+
+		start := time.Now()
+		hub.Close()
+		elapsed := time.Since(start)
+		if elapsed < timeout/2 {
+			t.Fatalf("Hub.Close() returned too early (%v), expected it to wait up to ShutdownTimeout (%v)", elapsed, timeout)
+		}
+		if elapsed > 2*time.Second {
+			t.Fatalf("Hub.Close() hung past ShutdownTimeout (%v): took %v", timeout, elapsed)
+		}
+
+		close(release)
+
+		select {
+		case err := <-acceptDone:
+			if !errors.Is(err, ErrClosed) {
+				t.Fatalf("AcceptWith after hijack stall = %v, want ErrClosed", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for stalled AcceptWith to exit")
+		}
+
+		select {
+		case <-connClosed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("hijacked connection was leaked instead of closed")
+		}
+
+		select {
+		case res := <-dialDone:
+			if res.err != nil {
+				t.Fatalf("dial failed: %v", res.err)
+			}
+			defer res.conn.CloseNow()
+			code, err := readCloseCode(t, res.conn, 2*time.Second)
+			if err != nil {
+				t.Fatalf("client did not receive close frame: %v", err)
+			}
+			if code != StatusGoingAway {
+				t.Fatalf("close code = %d, want StatusGoingAway (1001)", code)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for client dial")
+		}
+
+		if got := hub.TotalClients(); got != 0 {
+			t.Fatalf("TotalClients after stalled AcceptWith exited = %d, want 0", got)
+		}
+	})
+}
+
+func TestHubCloseInsideOnJoinWithoutOnLeaveReturnsPromptly(t *testing.T) {
+	const shutdownTimeout = 2 * time.Second
+	hub := New(Options{
+		Ping:            -1,
+		ShutdownTimeout: shutdownTimeout,
+	})
+	defer hub.Close()
+
+	elapsedCh := make(chan time.Duration, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = hub.Accept(w, r, "join-close", "", Handler{
+			OnJoin: func(_ *Client) {
+				start := time.Now()
+				hub.Close()
+				elapsedCh <- time.Since(start)
+			},
+		})
+	}))
+	defer srv.Close()
+
+	conn := dialTestWS(t, srv.URL, "/", nil)
+	defer conn.CloseNow()
+
+	select {
+	case elapsed := <-elapsedCh:
+		if elapsed >= shutdownTimeout/2 {
+			t.Fatalf("Hub.Close() inside OnJoin took %v (ShutdownTimeout=%v), want prompt return", elapsed, shutdownTimeout)
+		}
+	case <-time.After(shutdownTimeout + time.Second):
+		t.Fatal("timed out waiting for Hub.Close() inside OnJoin")
+	}
+
+	if got := hub.TotalClients(); got != 0 {
+		t.Fatalf("TotalClients after Hub.Close() = %d, want 0", got)
+	}
+	if got := hub.Stats().Rooms; got != 0 {
+		t.Fatalf("Rooms after Hub.Close() = %d, want 0", got)
+	}
+
+	code, err := readCloseCode(t, conn, 2*time.Second)
+	if err != nil {
+		t.Fatalf("client did not receive close frame: %v", err)
+	}
+	if code != StatusGoingAway {
+		t.Fatalf("close code = %d, want StatusGoingAway (1001)", code)
+	}
+}
+
+func TestHubCloseAfterOnJoinPanic(t *testing.T) {
+	const shutdownTimeout = 2 * time.Second
+	hub := New(Options{
+		Ping:            -1,
+		ShutdownTimeout: shutdownTimeout,
+	})
+	defer hub.Close()
+
+	panicked := make(chan any, 1)
+	var leaves atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if rec := recover(); rec != nil {
+				panicked <- rec
+			}
+		}()
+		_ = hub.Accept(w, r, "panic-room", "", Handler{
+			OnJoin: func(_ *Client) {
+				panic("boom in OnJoin")
+			},
+			OnLeave: func(_ *Client) {
+				leaves.Add(1)
+			},
+		})
+	}))
+	defer srv.Close()
+
+	conn := dialTestWS(t, srv.URL, "/", nil)
+	defer conn.CloseNow()
+
+	select {
+	case <-panicked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for OnJoin panic")
+	}
+
+	start := time.Now()
+	hub.Close()
+	elapsed := time.Since(start)
+	if elapsed >= shutdownTimeout/2 {
+		t.Fatalf("Hub.Close() after OnJoin panic took %v (ShutdownTimeout=%v), want prompt return", elapsed, shutdownTimeout)
+	}
+
+	if got := hub.TotalClients(); got != 0 {
+		t.Fatalf("TotalClients after Hub.Close() = %d, want 0", got)
+	}
+	if got := hub.Stats().Rooms; got != 0 {
+		t.Fatalf("Rooms after Hub.Close() = %d, want 0", got)
+	}
+	if got := leaves.Load(); got != 1 {
+		t.Fatalf("OnLeave count = %d, want 1", got)
+	}
+
+	code, err := readCloseCode(t, conn, 2*time.Second)
+	if err != nil {
+		t.Fatalf("client did not receive close frame: %v", err)
+	}
+	if code != StatusGoingAway {
+		t.Fatalf("close code = %d, want StatusGoingAway (1001)", code)
+	}
+}
+
+func TestHubCloseAfterCloseRoomWithStalledWrites(t *testing.T) {
+	const shutdownTimeout = 100 * time.Millisecond
+	hub := New(Options{
+		SendBuffer:         512,
+		WriteTimeout:       10 * time.Second,
+		DisableCompression: true,
+		Ping:               -1,
+		ShutdownTimeout:    shutdownTimeout,
+	})
+	defer hub.Close()
+
+	joined := make(chan *Client, 1)
+	var leaves atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = hub.Accept(w, r, "stalled-room", "", Handler{
+			OnJoin: func(c *Client) {
+				joined <- c
+			},
+			OnLeave: func(_ *Client) {
+				leaves.Add(1)
+			},
+		})
+	}))
+	defer srv.Close()
+
+	conn := dialTestWS(t, srv.URL, "/", nil)
+	defer conn.CloseNow()
+
+	var client *Client
+	select {
+	case client = <-joined:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for client join")
+	}
+
+	payload := bytes.Repeat([]byte("X"), 64*1024)
+	stallDeadline := time.Now().Add(5 * time.Second)
+	for client.writeSince.Load() == 0 && time.Now().Before(stallDeadline) {
+		if !client.SendBinary(payload) {
+			t.Fatal("SendBinary returned false before writes stalled")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if client.writeSince.Load() == 0 {
+		t.Fatal("timed out waiting for socket writes to stall")
+	}
+
+	if n := hub.CloseRoom("stalled-room", StatusNormalClosure, "closing"); n != 1 {
+		t.Fatalf("CloseRoom = %d, want 1", n)
+	}
+	client.mu.Lock()
+	closing, closed := client.closing, client.closed
+	client.mu.Unlock()
+	if !closing || closed {
+		t.Fatalf("expected client in closeAfterFlush state (closing=true, closed=false), got closing=%v closed=%v", closing, closed)
+	}
+
+	start := time.Now()
+	hub.Close()
+	elapsed := time.Since(start)
+	if elapsed < shutdownTimeout/2 {
+		t.Fatalf("Hub.Close() returned too early (%v), expected it to wait up to ShutdownTimeout (%v)", elapsed, shutdownTimeout)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("Hub.Close() hung past ShutdownTimeout (%v): took %v", shutdownTimeout, elapsed)
+	}
+
+	cleanupDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(cleanupDeadline) {
+		if hub.TotalClients() == 0 && hub.Stats().Rooms == 0 && leaves.Load() == 1 && client.isClosed() {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	if got := hub.TotalClients(); got != 0 {
+		t.Fatalf("TotalClients after Hub.Close() = %d, want 0", got)
+	}
+	if got := hub.Stats().Rooms; got != 0 {
+		t.Fatalf("Rooms after Hub.Close() = %d, want 0", got)
+	}
+	if got := leaves.Load(); got != 1 {
+		t.Fatalf("OnLeave count = %d, want 1", got)
+	}
+	if !client.isClosed() {
+		t.Fatal("stalled client was not closed after ShutdownTimeout")
+	}
+}
+
+func TestCloseRoomThenHubCloseDeliversQueuedMessages(t *testing.T) {
+	const (
+		numMsgs         = 200
+		shutdownTimeout = 2 * time.Second
+		wantCode        = StatusCode(4000)
+		wantReason      = "bye"
+	)
+	hub := New(Options{
+		SendBuffer:         512,
+		DisableCompression: true,
+		Ping:               -1,
+		ShutdownTimeout:    shutdownTimeout,
+	})
+	defer hub.Close()
+
+	joined := make(chan struct{}, 1)
+	var leaves atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = hub.Accept(w, r, "drain-room", "", Handler{
+			OnJoin: func(_ *Client) {
+				joined <- struct{}{}
+			},
+			OnLeave: func(_ *Client) {
+				leaves.Add(1)
+			},
+		})
+	}))
+	defer srv.Close()
+
+	conn := dialTestWS(t, srv.URL, "/", nil)
+	defer conn.CloseNow()
+
+	select {
+	case <-joined:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for client join")
+	}
+
+	type readResult struct {
+		msgs   []string
+		code   StatusCode
+		reason string
+		err    error
+	}
+	readDone := make(chan readResult, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		var res readResult
+		for {
+			op, payload, err := conn.Read(ctx)
+			if err != nil {
+				if errors.Is(err, io.EOF) && op == OpClose {
+					if len(payload) < 2 {
+						res.err = fmt.Errorf("close frame payload len = %d, want >= 2", len(payload))
+					} else {
+						res.code = StatusCode(binary.BigEndian.Uint16(payload[:2]))
+						res.reason = string(payload[2:])
+					}
+				} else {
+					res.err = fmt.Errorf("Read = (op=%v, err=%v), want OpClose+EOF", op, err)
+				}
+				readDone <- res
+				return
+			}
+			if op != OpText {
+				res.err = fmt.Errorf("unexpected opcode %v", op)
+				readDone <- res
+				return
+			}
+			res.msgs = append(res.msgs, string(payload))
+		}
+	}()
+
+	pad := strings.Repeat("a", 16*1024)
+	wantMsgs := make([]string, numMsgs)
+	for i := 0; i < numMsgs; i++ {
+		msg := fmt.Sprintf("msg-%03d-%s", i, pad)
+		wantMsgs[i] = msg
+		if n := hub.Broadcast("drain-room", []byte(msg), ""); n != 1 {
+			t.Fatalf("Broadcast %d = %d, want 1", i, n)
+		}
+	}
+
+	if n := hub.CloseRoom("drain-room", wantCode, wantReason); n != 1 {
+		t.Fatalf("CloseRoom = %d, want 1", n)
+	}
+	start := time.Now()
+	hub.Close()
+	if elapsed := time.Since(start); elapsed >= shutdownTimeout/2 {
+		t.Fatalf("Hub.Close() took %v (ShutdownTimeout=%v), expected prompt drain", elapsed, shutdownTimeout)
+	}
+
+	var res readResult
+	select {
+	case res = <-readDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for reader")
+	}
+	if res.err != nil {
+		t.Fatalf("reader error: %v (received %d/%d messages)", res.err, len(res.msgs), numMsgs)
+	}
+	if len(res.msgs) != numMsgs {
+		t.Fatalf("received %d messages, want %d (close code=%d reason=%q)", len(res.msgs), numMsgs, res.code, res.reason)
+	}
+	for i, want := range wantMsgs {
+		if res.msgs[i] != want {
+			t.Fatalf("message %d mismatch", i)
+		}
+	}
+	if res.code != wantCode {
+		t.Fatalf("close code = %d, want %d", res.code, wantCode)
+	}
+	if res.reason != wantReason {
+		t.Fatalf("close reason = %q, want %q", res.reason, wantReason)
+	}
+	if got := hub.TotalClients(); got != 0 {
+		t.Fatalf("TotalClients after Hub.Close() = %d, want 0", got)
+	}
+	if got := hub.Stats().Rooms; got != 0 {
+		t.Fatalf("Rooms after Hub.Close() = %d, want 0", got)
+	}
+	if got := leaves.Load(); got != 1 {
+		t.Fatalf("OnLeave count = %d, want 1", got)
+	}
+}

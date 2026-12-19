@@ -4,13 +4,16 @@ package ws
 
 import (
 	"errors"
+	"sync"
 
 	"golang.org/x/sys/unix"
 )
 
 type kqueuePoller struct {
-	kq  int
-	raw []unix.Kevent_t
+	kq     int
+	mu     sync.Mutex
+	closed bool
+	raw    []unix.Kevent_t
 }
 
 func newPoller() (poller, error) {
@@ -29,6 +32,11 @@ func (p *kqueuePoller) AddRead(fd int) error {
 }
 
 func (p *kqueuePoller) ArmRead(fd int) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return unix.EBADF
+	}
 	ev := []unix.Kevent_t{{
 		Ident:  uint64(fd),
 		Filter: unix.EVFILT_READ,
@@ -39,6 +47,11 @@ func (p *kqueuePoller) ArmRead(fd int) error {
 }
 
 func (p *kqueuePoller) ArmWrite(fd int) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return unix.EBADF
+	}
 	ev := []unix.Kevent_t{{
 		Ident:  uint64(fd),
 		Filter: unix.EVFILT_WRITE,
@@ -49,6 +62,11 @@ func (p *kqueuePoller) ArmWrite(fd int) error {
 }
 
 func (p *kqueuePoller) Remove(fd int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return
+	}
 	ev := []unix.Kevent_t{
 		{Ident: uint64(fd), Filter: unix.EVFILT_READ, Flags: unix.EV_DELETE},
 		{Ident: uint64(fd), Filter: unix.EVFILT_WRITE, Flags: unix.EV_DELETE},
@@ -92,5 +110,11 @@ func (p *kqueuePoller) Wait(events []pollEvent, timeoutMs int) (int, error) {
 }
 
 func (p *kqueuePoller) Close() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return nil
+	}
+	p.closed = true
 	return unix.Close(p.kq)
 }
