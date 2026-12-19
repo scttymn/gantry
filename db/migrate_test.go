@@ -434,6 +434,32 @@ func TestUpgradeFromGoose(t *testing.T) {
 				t.Fatalf("%q, %v", done, err)
 			}
 		})
+		t.Run("the documented SQL puts goose's table back as it stands", func(t *testing.T) {
+			d := fresh(t, engine)
+			makeGooseTable(t, d, gooseRow{0, true, ""}, gooseRow{2, true, ""}, gooseRow{1, true, ""})
+			d.Write.Exec(`CREATE TABLE a (id integer PRIMARY KEY); CREATE TABLE b (id integer PRIMARY KEY)`)
+			if err := d.Migrate(ctx, abcd(), "app_migrations"); err != nil {
+				t.Fatal(err)
+			}
+			if done, err := d.Rollback(ctx, abcd(), "app_migrations", 1); err != nil || !slices.Equal(done, []string{"00004_d.sql"}) {
+				t.Fatalf("%q, %v", done, err)
+			}
+			if _, err := d.Write.Exec(`DELETE FROM app_migrations_goose WHERE version_id <> 0;
+INSERT INTO app_migrations_goose (version_id, is_applied, tstamp) SELECT version, true, applied_at FROM app_migrations ORDER BY position;
+DROP TABLE app_migrations;
+ALTER TABLE app_migrations_goose RENAME TO app_migrations;`); err != nil {
+				t.Fatal(err)
+			}
+			if exists(d, "app_migrations_goose") {
+				t.Fatal("goose's table wasn't renamed back")
+			}
+			if back := statusOf(t, d); !slices.Equal(back.applied, []bool{true, true, true, false}) {
+				t.Fatalf("goose's table after the SQL: %+v", back)
+			}
+			if done := rollAll(t, d); !slices.Equal(done, []string{"00003_c.sql", "00001_a.sql", "00002_b.sql"}) {
+				t.Fatalf("upgraded again, rolled back %q", done)
+			}
+		})
 		t.Run("a messy history: repeats, a rolled-back version, version 0s, no times", func(t *testing.T) {
 			d := fresh(t, engine)
 			untimed := "NULL"
