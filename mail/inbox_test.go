@@ -242,6 +242,49 @@ func TestAppMailConfiguration(t *testing.T) {
 	}
 }
 
+func TestCapturing(t *testing.T) {
+	t.Setenv("GANTRY_ENV", "development")
+	smtp := Config{Host: "smtp.example.com", From: "app@example.com"}
+	for _, c := range []struct {
+		name, environment string
+		cfg               Config
+		want              bool
+	}{
+		{"development", "development", smtp, true},
+		{"MAIL_DRIVER=inbox", "development", Config{Driver: "inbox"}, true},
+		{"development MAIL_DRIVER=smtp", "development", Config{Driver: "smtp", Host: smtp.Host, From: smtp.From}, false},
+		{"development MAIL_DRIVER=log", "development", Config{Driver: "log"}, false},
+		{"development MAIL_DRIVER=disabled", "development", Config{Driver: "disabled"}, false},
+		{"production", "production", smtp, false},
+		{"test", "test", smtp, false},
+		{"unconfigured production", "production", Config{}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			m, err := Open(t.Context(), c.environment, t.TempDir(), c.cfg, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer m.Close()
+			if m.Capturing() != c.want {
+				t.Fatalf("Capturing() = %v, want %v", m.Capturing(), c.want)
+			}
+			if !c.want {
+				return
+			}
+			if err := m.Send(t.Context(), Message{To: "rider@example.com", Subject: "Your code", Text: "123456"}); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := m.Inbox.Messages(t.Context()); err != nil || len(got) != 1 {
+				t.Fatalf("a capturing mailer's message isn't in its inbox: %v %v", got, err)
+			}
+		})
+	}
+	var none *Mailer
+	if none.Capturing() {
+		t.Error("a nil mailer is capturing")
+	}
+}
+
 func TestInboxUpdates(t *testing.T) {
 	t.Setenv("GANTRY_ENV", "development")
 	filename := filepath.Join(t.TempDir(), "mail.sqlite3")
