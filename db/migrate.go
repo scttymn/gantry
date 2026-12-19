@@ -353,7 +353,11 @@ func (d *DB) convertGooseTable(ctx context.Context, tx *Tx, table string, files 
 	if err := d.createMigrationsTable(ctx, tx, table); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO `+table+` (version, name, applied_at, position) SELECT g.version_id, 'unknown', COALESCE(g.tstamp, CURRENT_TIMESTAMP), g.id`+gooseApplied(old)); err != nil {
+	tstamp := "g.tstamp"
+	if d.Engine == Postgres {
+		tstamp = "g.tstamp AT TIME ZONE 'UTC'"
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO `+table+` (version, name, applied_at, position) SELECT g.version_id, 'unknown', COALESCE(`+tstamp+`, CURRENT_TIMESTAMP), g.id`+gooseApplied(old)); err != nil {
 		return fmt.Errorf("copying %s: %w", old, err)
 	}
 	for _, f := range files {

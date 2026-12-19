@@ -506,6 +506,34 @@ ALTER TABLE app_migrations_goose RENAME TO app_migrations;`); err != nil {
 				t.Fatalf("rolled back %q", done)
 			}
 		})
+		t.Run("times carry over in any session time zone", func(t *testing.T) {
+			u, err := url.Parse(freshURL(t, engine))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if engine == Postgres {
+				q := u.Query()
+				q.Set("timezone", "America/New_York")
+				u.RawQuery = q.Encode()
+			}
+			d := openURL(t, u.String())
+			var zone string
+			if engine == Postgres {
+				if err := d.Read.QueryRow(`SHOW TimeZone`).Scan(&zone); err != nil || zone != "America/New_York" {
+					t.Fatalf("the session's time zone is %q, %v", zone, err)
+				}
+			}
+			makeGooseTable(t, d, gooseRow{0, true, ""}, gooseRow{1, true, "2026-01-02 03:04:05"}, gooseRow{2, true, ""})
+			d.Write.Exec(`CREATE TABLE a (id integer PRIMARY KEY); CREATE TABLE b (id integer PRIMARY KEY)`)
+			before := statusOf(t, d)
+			if err := d.Migrate(ctx, abcd(), "app_migrations"); err != nil {
+				t.Fatal(err)
+			}
+			after := statusOf(t, d)
+			if !before.at[0].Equal(at) || !after.at[0].Equal(at) || before.at[1].IsZero() || !after.at[1].Equal(before.at[1]) {
+				t.Fatalf("after: %v; before: %v; want %v first", after.at, before.at, at)
+			}
+		})
 		t.Run("a version whose file is gone", func(t *testing.T) {
 			d := fresh(t, engine)
 			makeGooseTable(t, d, gooseRow{0, true, ""}, gooseRow{1, true, ""}, gooseRow{9, true, ""})
