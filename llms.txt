@@ -5,11 +5,11 @@
 ## Building applications
 - [Guide for agents](https://github.com/scttymn/gantry/blob/main/docs/agents.md): start here when building or maintaining a Gantry app; defaults, pinned tools, generators, Strict, verification and deployment
 - [README](https://github.com/scttymn/gantry/blob/main/README.md): create an app, run it and find the framework packages
-- [Development checks](https://github.com/scttymn/gantry/blob/main/docs/development.md): current checks and fixes, automatic browser panel, exceptions, timing and an editor example
+- [Development checks](https://github.com/scttymn/gantry/blob/main/docs/development.md): current checks and fixes, automatic browser panel, exceptions, migrations (and upgrading from goose), timing and an editor example
 - [Gantry Strict](https://github.com/scttymn/gantry/blob/main/docs/strict.md): purpose, rule registry, extensions and coverage limits
 - [Security](https://github.com/scttymn/gantry/blob/main/docs/security.md): trusted proxies (`TRUSTED_PROXIES`), server timeouts, HSTS and the Content-Security-Policy, with upgrade steps
-- [Authentication](https://github.com/scttymn/gantry/blob/main/docs/auth.md): email/password and email-code login, verified signup, delivery and shared limits
-- [Mail](https://github.com/scttymn/gantry/blob/main/docs/mail.md): shared app mail configuration, SMTP delivery and the development inbox
+- [Authentication](https://github.com/scttymn/gantry/blob/main/docs/auth.md): email/password and email-code login, verified signup, email changes, delivery, shared send limits (`Auth.Throttle`) and upgrading email-code apps
+- [Mail](https://github.com/scttymn/gantry/blob/main/docs/mail.md): shared app mail configuration, SMTP delivery, the development inbox and `Mailer.Capturing`
 - [Social login](https://github.com/scttymn/gantry/blob/main/docs/social-login.md): Apple/Google provider setup, verified identity linking and shared database sessions
 
 ## Working on Gantry

@@ -37,7 +37,7 @@ var (
 	goDirective      = regexp.MustCompile(`^//go:[a-z]`)
 	nolintDirective  = regexp.MustCompile(`^//\s*nolint\b`)
 	nolintWithReason = regexp.MustCompile(`^//nolint:[a-z0-9-]+(,[a-z0-9-]+)* // \S`)
-	sqlDirective     = regexp.MustCompile(`^-- (name: \S+ :(one|many|exec|execrows|execresult|execlastid|copyfrom|batchexec|batchmany|batchone)|migrate:(up|down)|\+goose (Up|Down))\s*$`)
+	sqlDirective     = regexp.MustCompile(`^-- (name: \S+ :(one|many|exec|execrows|execresult|execlastid|copyfrom|batchexec|batchmany|batchone)|migrate:(up|down)|\+goose (Up|Down|StatementBegin|StatementEnd))\s*$`)
 	goModDirective   = regexp.MustCompile(`^// indirect\s*$`)
 )
 

@@ -84,7 +84,7 @@ as proof. Checks run at startup, not continuously during Houston's rebuilds.
 | `cache-set-cookie` | Violation | Set cookies and sessions on routes whose handler runs for every visitor | a route the page cache serves has a handler that sets a cookie, the flash or a session, which a cached copy never sends; set it on a route added with Handle |
 | `comments` | Violation | Keep intent in names, types and tests, which the compiler and CI check, not in comments, which go stale and give a workaround a place to explain itself instead of being fixed | a comment outside a Go doc comment on an exported framework name or package clause, or any comment in an app or a generator's template; put the intent in a name, type or test, and fix a workaround's root cause instead of explaining it. Directives stay: //go:, //nolint:<linter> // <reason>, sqlc's -- name: and a migration's -- migrate:up and -- migrate:down lines |
 | `migration-down` | Violation | Keep rollback and testkit.Migrations checking every migration's undo | migration has no -- migrate:down section, so rolling back stops at it; add one that undoes the up, or leave it empty to mark the migration irreversible |
-| `migration-markers` | Advice | Keep migrations running when gantry stops reading goose's markers | migration marks its sections with goose's -- +goose Up and -- +goose Down, which a later release stops reading; rewrite every migration's with sed -i.bak -e 's/^-- +goose Up/-- migrate:up/' -e 's/^-- +goose Down/-- migrate:down/' db/migrations/*.sql && rm db/migrations/*.sql.bak |
+| `migration-markers` | Advice | Keep migrations running when gantry stops reading goose's markers | migration has goose's -- +goose Up, Down, StatementBegin or StatementEnd lines, which a later release stops reading (gantry runs each section as one script, so StatementBegin and StatementEnd do nothing); rewrite every migration's with sed -i.bak -e 's/^-- +goose Up/-- migrate:up/' -e 's/^-- +goose Down/-- migrate:down/' -e '/^-- +goose StatementBegin/d' -e '/^-- +goose StatementEnd/d' db/migrations/*.sql && rm db/migrations/*.sql.bak |
 
 <!-- /rules -->
 
@@ -546,10 +546,12 @@ keeps it, and copies the migrations it has as applied into a new
 `app_migrations`, in the order they ran. `jobs` does the same with
 `gantry_jobs_migrations`. Nothing else changes, and `db/schema.sql` leaves
 the old table out. Files marked `-- +goose Up` and `-- +goose Down` still
-run; `check` advises rewriting them (`migration-markers`), with this:
+run, and their `-- +goose StatementBegin` and `StatementEnd` lines do
+nothing, since each section runs as one script; `check` advises rewriting
+them (`migration-markers`), with this, which deletes those two:
 
 ```sh
-sed -i.bak -e 's/^-- +goose Up/-- migrate:up/' -e 's/^-- +goose Down/-- migrate:down/' db/migrations/*.sql && rm db/migrations/*.sql.bak
+sed -i.bak -e 's/^-- +goose Up/-- migrate:up/' -e 's/^-- +goose Down/-- migrate:down/' -e '/^-- +goose StatementBegin/d' -e '/^-- +goose StatementEnd/d' db/migrations/*.sql && rm db/migrations/*.sql.bak
 ```
 
 To roll back to a release from before this one, put goose's tables back

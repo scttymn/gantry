@@ -47,13 +47,14 @@ func TestMigrationMarkers(t *testing.T) {
 	put(t, root, "db/migrations/00001_start.sql", gooseStart)
 	put(t, root, "db/migrations/00002_backfill.sql", "\n-- +goose Up\r\nUPDATE posts SET id = id;\r\n-- +goose Down\r\n")
 	put(t, root, "db/migrations/00003_titles.sql", "-- migrate:up\nALTER TABLE posts ADD COLUMN title text;\n-- migrate:down\nALTER TABLE posts DROP COLUMN title;\n")
+	put(t, root, "db/migrations/00004_tags.sql", "-- +goose Up\n-- +goose StatementBegin\nCREATE TABLE tags (id integer);\nCREATE INDEX tags_id ON tags (id);\n-- +goose StatementEnd\n-- migrate:down\nDROP TABLE tags;\n")
 	put(t, root, "app/models/posts.sql", "-- name: Posts :many\nSELECT * FROM posts;\n")
 	got, err := Scan(root)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got) != 2 || got[0].File != "db/migrations/00001_start.sql" || got[0].Line != 1 || got[1].File != "db/migrations/00002_backfill.sql" || got[1].Line != 2 {
-		t.Fatalf("want an advisory on each of the two goose files, at its first marker, and nothing else (no comments, no migration-down): %+v", got)
+	if len(got) != 3 || got[0].File != "db/migrations/00001_start.sql" || got[0].Line != 1 || got[1].File != "db/migrations/00002_backfill.sql" || got[1].Line != 2 || got[2].File != "db/migrations/00004_tags.sql" || got[2].Line != 1 {
+		t.Fatalf("want an advisory on each of the three goose files, at its first marker, and nothing else (no comments, no migration-down): %+v", got)
 	}
 	for _, w := range got {
 		if w.Rule != "migration-markers" || w.Severity != Advice || !strings.Contains(w.Message, markersRewrite) {
@@ -70,6 +71,10 @@ func TestMigrationMarkers(t *testing.T) {
 	rewritten, _ := os.ReadFile(filepath.Join(root, "db/migrations/00001_start.sql"))
 	if want := strings.NewReplacer("-- +goose Up", "-- migrate:up", "-- +goose Down", "-- migrate:down").Replace(gooseStart); string(rewritten) != want {
 		t.Fatalf("rewritten:\n%s\nwant:\n%s", rewritten, want)
+	}
+	tags, _ := os.ReadFile(filepath.Join(root, "db/migrations/00004_tags.sql"))
+	if want := "-- migrate:up\nCREATE TABLE tags (id integer);\nCREATE INDEX tags_id ON tags (id);\n-- migrate:down\nDROP TABLE tags;\n"; string(tags) != want {
+		t.Fatalf("rewritten:\n%s\nwant:\n%s", tags, want)
 	}
 	if left, _ := filepath.Glob(filepath.Join(root, "db/migrations/*.bak")); len(left) != 0 {
 		t.Fatalf("left behind: %v", left)
