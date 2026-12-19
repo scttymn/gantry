@@ -138,16 +138,35 @@ func checkBackgroundWork(s *Source, report func(int, string)) error {
 	return visitNodes(s, func(n ast.Node, _ []ast.Node, aliases map[string]string, offset func(token.Pos) int) {
 		switch n := n.(type) {
 		case *ast.GoStmt:
-			report(offset(n.Pos()), "a go statement in app code outlives the request:"+lost+". Enqueue a job (a.Jobs) for work after the response, broadcast with live to update pages, or use sync.WaitGroup.Go for work the request waits for")
+			report(offset(n.Pos()), "a go statement in app code outlives the request:"+lost+". Enqueue a job (a.Jobs) for work after the response, broadcast with live to update pages or with a ws.Hub to push to sockets (BroadcastLatest sends a burst's latest once), or use sync.WaitGroup.Go for work the request waits for")
 		case *ast.CallExpr:
 			switch pkg, name := packageCall(n, aliases); {
 			case pkg == "time" && name == "Sleep":
-				report(offset(n.Pos()), "time.Sleep in app code holds a request, or a job's worker, doing nothing; to do something later, EnqueueIn or EnqueueAt a job")
+				report(offset(n.Pos()), "time.Sleep in app code holds a request, or a job's worker, doing nothing; to do something later, EnqueueIn or EnqueueAt a job, and to pace pushes to sockets, ws.Hub's BroadcastLatest")
 			case pkg == "time" && name == "AfterFunc":
-				report(offset(n.Pos()), "time.AfterFunc runs its function in a goroutine of its own:"+lost+". EnqueueIn or EnqueueAt a job instead")
+				report(offset(n.Pos()), "time.AfterFunc runs its function in a goroutine of its own:"+lost+". If the work must happen, EnqueueIn or EnqueueAt a job. If it's a push a client re-syncs anyway (batching socket updates), ws.Hub's BroadcastLatest or BroadcastLatestFunc sends the latest once an interval")
 			}
 		}
 	})
+}
+
+var webSocketLibraries = []string{"github.com/gorilla/websocket", "github.com/coder/websocket", "nhooyr.io/websocket", "golang.org/x/net/websocket", "github.com/gobwas/ws", "github.com/lxzan/gws"}
+
+func checkWebSocketLibrary(s *Source, report func(int, string)) error {
+	if _, ok := appPackage(s.Path); !ok {
+		return nil
+	}
+	set, file, err := goHeader(s)
+	if file == nil {
+		return err
+	}
+	for _, spec := range file.Imports {
+		imp, _ := strconv.Unquote(spec.Path.Value)
+		if slices.ContainsFunc(webSocketLibraries, func(lib string) bool { return within(imp, lib) }) {
+			report(set.Position(spec.Path.Pos()).Offset, imp+" in app code: gantry's ws.Hub serves sockets with rooms, broadcasts compiled once for every client, coalesced pushes (BroadcastLatest) and per-address and per-room limits, without a goroutine a socket; ws.Dial is its client. Use them, or say why this package with an exception")
+		}
+	}
+	return nil
 }
 
 var rawSQL = []string{"Exec", "ExecContext", "Query", "QueryContext", "QueryRow", "QueryRowContext", "Prepare", "PrepareContext", "Begin", "BeginTx"}
