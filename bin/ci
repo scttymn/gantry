@@ -210,10 +210,14 @@ fi
 
 if [ -n "$PLAN_NEED_WS" ]; then
 	step "ws for other systems"
-	toolchain -- sh -c 'for goos in darwin freebsd windows; do GOOS=$goos go vet ./ws/... || exit 1; done'
+	for goos in darwin freebsd windows; do
+		toolchain -- env GOOS="$goos" go vet ./ws/...
+	done
 
 	step "ws on macOS (kqueue)"
-	if [ "$(uname -s)" = Darwin ] && command -v go >/dev/null; then
+	if [ "$(uname -s)" = Darwin ] && command -v go >/dev/null && [ -n "$fast" ]; then
+		go test ./ws/...
+	elif [ "$(uname -s)" = Darwin ] && command -v go >/dev/null; then
 		go test -race ./ws/...
 	else
 		echo "kqueue is macOS's: the workflow's ws-macos job runs ws's tests there"

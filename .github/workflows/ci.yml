@@ -138,7 +138,7 @@ jobs:
         run: bin/go sh -c "go vet $PLAN_LINT_PACKAGES"
       - name: ws for other systems
         if: steps.plan.outputs.need_ws == 'true'
-        run: bin/go sh -c 'for goos in darwin freebsd windows; do GOOS=$goos go vet ./ws/... || exit 1; done'
+        run: for goos in darwin freebsd windows; do bin/go env GOOS=$goos go vet ./ws/...; done
       - name: gofmt
         if: steps.plan.outputs.need_fmt == 'true'
         run: |
