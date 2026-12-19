@@ -149,8 +149,7 @@ gantry and its apps to that:
   code is reported too: git keeps the old version.
 - What stays is what a tool reads: `//go:` directives,
   `//nolint:<linter> // <reason>` (a bare `//nolint` is reported), sqlc's
-  `-- name:` and goose's
-  `-- +goose Up`, `Down`, `StatementBegin` and `StatementEnd`, cgo's preamble,
+  `-- name:`, a migration's `-- migrate:up` and `-- migrate:down`, cgo's preamble,
   a script's `#!` line and `go.mod`'s `// indirect`. A license header is the
   one other exception the policy allows, when gantry adopts one (#37); the
   packages `importmap pin` vendors keep theirs, and aren't read.

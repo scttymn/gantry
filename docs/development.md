@@ -122,8 +122,8 @@ Intent goes in a name, a type or a test, which the compiler and the tests
 check; a comment that explains a workaround is a sign to fix its cause. What
 stays are directives a tool reads: `//go:` lines,
 `//nolint:<linter> // <reason>`, sqlc's `-- name: Name :one` (`:many`, `:exec`
-and the rest), goose's `-- +goose Up`, `Down`, `StatementBegin` and
-`StatementEnd`, a script's `#!` line and `go.mod`'s `// indirect`. Go that says
+and the rest), a migration's `-- migrate:up` and `-- migrate:down`, a
+script's `#!` line and `go.mod`'s `// indirect`. Go that says
 it's generated (`// Code generated ... DO NOT EDIT.`, as sqlc's is) and the
 packages `importmap pin`
 vendors into `assets/js/vendor/`, which keep their license notices, aren't
@@ -518,6 +518,48 @@ optional `testkit.Links` resolution (`CheckLinks: true`), no public leakage of
 signed-in role markers, and 409 conflicts on stale `lock_version` edits. Any
 failure prints the seed and step trace so the exact sequence can be replayed.
 
+## Migrations
+
+An app's migrations are the `.sql` files in `db/migrations`, named
+`<version>_<name>.sql` (`g migration` writes the version as the time,
+`20260929120000_create_posts.sql`). Each has a `-- migrate:up` line and the
+SQL that makes the change, then a `-- migrate:down` line and the SQL that
+undoes it. A down section left empty marks the migration irreversible, and
+`bin/gantry db rollback` stops there.
+
+A section runs as one script, in a transaction with the migration's record,
+so a migration is applied whole or not at all, and a Postgres function's
+`$$` body or a SQLite trigger needs nothing around it. A failing migration's
+error names its file, and on Postgres its line. Every pending migration runs,
+older than the newest applied or not, and a rollback undoes the most recently
+applied first. Instances that start at once take turns, and each migration
+runs once.
+
+The record is the `app_migrations` table (`gantry_jobs_migrations` for
+`jobs`): each version, its file's name, when it ran, and the order it ran in.
+
+Upgrading from goose: an app's first `db migrate` or `db rollback` on this
+release, on boot or by hand, renames goose's table to `app_migrations_goose`,
+keeps it, and copies the migrations it has as applied into a new
+`app_migrations`, in the order they ran. `jobs` does the same with
+`gantry_jobs_migrations`. Nothing else changes, and `db/schema.sql` leaves
+the old table out. Files marked `-- +goose Up` and `-- +goose Down` still
+run; `check` advises rewriting them (`migration-markers`), with this:
+
+```sh
+sed -i.bak -e 's/^-- +goose Up/-- migrate:up/' -e 's/^-- +goose Down/-- migrate:down/' db/migrations/*.sql && rm db/migrations/*.sql.bak
+```
+
+To roll back to a release from before this one, put goose's tables back
+first, or its migrate fails at boot. For each converted table:
+
+```sql
+DROP TABLE app_migrations; ALTER TABLE app_migrations_goose RENAME TO app_migrations;
+```
+
+Migrations applied since the upgrade aren't in goose's table, so goose
+sees them as pending.
+
 ## Edit forms and lock_version
 
 A table that `g resource` or `g migration create_<table>` makes has a
@@ -545,10 +587,10 @@ resource in:
    in it, for either engine:
 
    ```sql
-   -- +goose Up
+   -- migrate:up
    ALTER TABLE "posts" ADD COLUMN "lock_version" integer NOT NULL DEFAULT 0;
 
-   -- +goose Down
+   -- migrate:down
    ALTER TABLE "posts" DROP COLUMN "lock_version";
    ```
 
