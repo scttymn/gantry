@@ -26,6 +26,7 @@ type sqliteConn interface {
 
 type sqliteRows interface {
 	driver.Rows
+	driver.RowsColumnScanner
 	driver.RowsColumnTypeDatabaseTypeName
 	driver.RowsColumnTypeLength
 	driver.RowsColumnTypeNullable

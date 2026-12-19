@@ -318,7 +318,8 @@ func TestStatementCacheKeepsDriverInterfaces(t *testing.T) {
 	compare("rows", rawRows, wrappedRows,
 		(*driver.RowsColumnTypeDatabaseTypeName)(nil), (*driver.RowsColumnTypeLength)(nil),
 		(*driver.RowsColumnTypeNullable)(nil), (*driver.RowsColumnTypePrecisionScale)(nil),
-		(*driver.RowsColumnTypeScanType)(nil), (*driver.RowsNextResultSet)(nil))
+		(*driver.RowsColumnTypeScanType)(nil), (*driver.RowsNextResultSet)(nil),
+		(*driver.RowsColumnScanner)(nil))
 }
 
 func TestStatementCacheSameQueryNested(t *testing.T) {

@@ -806,11 +806,7 @@ func (r *cRows) Next(dest []driver.Value) error {
 				dest[i] = v
 			}
 		case sqliteBlob:
-			if c.n == 0 {
-				dest[i] = []byte(nil)
-			} else {
-				dest[i] = C.GoBytes(c.p, c.n)
-			}
+			dest[i] = C.GoBytes(c.p, c.n)
 		default:
 			dest[i] = nil
 		}
