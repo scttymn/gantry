@@ -100,7 +100,7 @@ func TestMigrate(t *testing.T) {
 				}
 			}
 			var n int
-			if err := d.Read.QueryRow(`SELECT COUNT(*) FROM app_migrations WHERE version = 1`).Scan(&n); err != nil || n != 1 {
+			if err := d.Read.QueryRow(`SELECT COUNT(*) FROM app_migrations WHERE version_id = 1`).Scan(&n); err != nil || n != 1 {
 				t.Fatalf("recorded %d times, err %v", n, err)
 			}
 		})

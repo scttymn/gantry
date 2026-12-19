@@ -52,7 +52,7 @@ catalog. See [the purpose and extension contract](docs/strict.md) and
 ## Packages
 | Package | What it does |
 |---|---|
-| `db` | Opens SQLite or Postgres from a URL; SQLite gets one writer and a read pool. [Migrations](docs/development.md#migrations) of its own (`-- migrate:up` and `-- migrate:down`, each run in a transaction; migrate, roll back, status; instances starting at once take turns; goose's table is converted on the first migrate or rollback, and `-- +goose` markers still run), the schema as SQL, a SQL console, and a data version that changes on every write. |
+| `db` | Opens SQLite or Postgres from a URL; SQLite gets one writer and a read pool. [Migrations](docs/development.md#migrations) of its own (`-- migrate:up` and `-- migrate:down`, each run in a transaction; migrate, roll back, status; instances starting at once take turns; goose's table stays the record, and `-- +goose` markers still run), the schema as SQL, a SQL console, and a data version that changes on every write. |
 | `web` | Handlers that return errors, one place that turns them into pages, the middleware every app wants, and the page cache. |
 | `assets` | Fingerprinted, minified, gzipped-once assets; stylesheet bundles drawn into the page or linked by size, with the first screen's fonts preloaded by name (`Face{Family: "Oswald", Weight: 600}`). |
 | `images` | Resized copies at fixed widths, 160 to 2400 about 1.5× apart, never enlarged: WebP by default, formats as adapters (`images/heic` reads iPhones' photos), made once in a child process. One `Server` serves the copies and writes the `<img>` tags that ask for them, so a page can't ask for one it doesn't serve. |

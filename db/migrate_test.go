@@ -405,14 +405,6 @@ func rollAll(t *testing.T, d *DB) []string {
 	return done
 }
 
-const documentedGooseRollback = `BEGIN;
-DELETE FROM app_migrations_goose WHERE version_id <> 0;
-INSERT INTO app_migrations_goose (version_id, is_applied) SELECT version, true FROM app_migrations ORDER BY position;
-DROP TABLE app_migrations;
-ALTER TABLE app_migrations_goose RENAME TO app_migrations;
-COMMIT;
-`
-
 func gooseVersions(t *testing.T, d *DB) []int64 {
 	t.Helper()
 	rows, err := d.Read.Query(`SELECT version_id FROM app_migrations ORDER BY id`)
@@ -456,9 +448,11 @@ func TestUpgradeFromGoose(t *testing.T) {
 			if !slices.Equal(after.applied, []bool{true, true, true, true}) || !after.at[0].Equal(at) || !after.at[1].Equal(before.at[1]) {
 				t.Fatalf("after: %+v; before: %+v", after, before)
 			}
-			var kept int
-			if err := d.Read.QueryRow(`SELECT COUNT(*) FROM app_migrations_goose`).Scan(&kept); err != nil || kept != 4 {
-				t.Fatalf("goose's table: %d rows, %v", kept, err)
+			if exists(d, "app_migrations_goose") {
+				t.Fatal("Migrate renamed goose's table")
+			}
+			if versions := gooseVersions(t, d); !slices.Equal(versions, []int64{0, 1, 3, 2, 4}) {
+				t.Fatalf("goose's table, in the order it has them: %v", versions)
 			}
 			if done := rollAll(t, d); !slices.Equal(done, []string{"00004_d.sql", "00002_b.sql", "00003_c.sql", "00001_a.sql"}) {
 				t.Fatalf("rolled back %q", done)
@@ -473,15 +467,18 @@ func TestUpgradeFromGoose(t *testing.T) {
 				}
 			}
 		})
-		t.Run("a rollback converts it too", func(t *testing.T) {
+		t.Run("a rollback reads goose's table in place", func(t *testing.T) {
 			d := fresh(t, engine)
 			makeGooseTable(t, d, gooseRow{0, true, ""}, gooseRow{1, true, ""}, gooseRow{2, true, ""})
 			d.Write.Exec(`CREATE TABLE a (id integer PRIMARY KEY); CREATE TABLE b (id integer PRIMARY KEY)`)
-			if done, err := d.Rollback(ctx, abcd(), "app_migrations", 1); err != nil || !slices.Equal(done, []string{"00002_b.sql"}) || exists(d, "b") || !exists(d, "app_migrations_goose") {
+			if done, err := d.Rollback(ctx, abcd(), "app_migrations", 1); err != nil || !slices.Equal(done, []string{"00002_b.sql"}) || exists(d, "b") || exists(d, "app_migrations_goose") {
 				t.Fatalf("%q, %v", done, err)
 			}
+			if versions := gooseVersions(t, d); !slices.Equal(versions, []int64{0, 1}) {
+				t.Fatalf("goose's table after rollback: %v", versions)
+			}
 		})
-		t.Run("the documented SQL puts goose's table back as it stands", func(t *testing.T) {
+		t.Run("goose still sees the versions after migrate and rollback", func(t *testing.T) {
 			d := fresh(t, engine)
 			makeGooseTable(t, d, gooseRow{0, true, ""}, gooseRow{2, true, ""}, gooseRow{1, true, ""})
 			d.Write.Exec(`CREATE TABLE a (id integer PRIMARY KEY); CREATE TABLE b (id integer PRIMARY KEY)`)
@@ -491,20 +488,17 @@ func TestUpgradeFromGoose(t *testing.T) {
 			if done, err := d.Rollback(ctx, abcd(), "app_migrations", 1); err != nil || !slices.Equal(done, []string{"00004_d.sql"}) {
 				t.Fatalf("%q, %v", done, err)
 			}
-			if _, err := d.Write.Exec(documentedGooseRollback); err != nil {
-				t.Fatal(err)
-			}
 			if exists(d, "app_migrations_goose") {
-				t.Fatal("goose's table wasn't renamed back")
+				t.Fatal("Migrate renamed goose's table")
 			}
 			if versions := gooseVersions(t, d); !slices.Equal(versions, []int64{0, 2, 1, 3}) {
 				t.Fatalf("goose's table, in the order it has them: %v; want its version 0, then the applied ones in the order they ran", versions)
 			}
 			if back := statusOf(t, d); !slices.Equal(back.applied, []bool{true, true, true, false}) {
-				t.Fatalf("goose's table after the SQL: %+v", back)
+				t.Fatalf("goose's table after rollback: %+v", back)
 			}
 			if done := rollAll(t, d); !slices.Equal(done, []string{"00003_c.sql", "00001_a.sql", "00002_b.sql"}) {
-				t.Fatalf("upgraded again, rolled back %q", done)
+				t.Fatalf("rolled back %q", done)
 			}
 		})
 		t.Run("a messy history: repeats, a rolled-back version, version 0s, no times", func(t *testing.T) {
@@ -529,7 +523,7 @@ func TestUpgradeFromGoose(t *testing.T) {
 			if err := d.Migrate(ctx, abcd(), "app_migrations"); err != nil || !exists(d, "b") || !exists(d, "d") {
 				t.Fatal(err)
 			}
-			if after := statusOf(t, d); !slices.Equal(after.applied, []bool{true, true, true, true}) || after.at[2].IsZero() {
+			if after := statusOf(t, d); !slices.Equal(after.applied, []bool{true, true, true, true}) {
 				t.Fatalf("after: %+v", after)
 			}
 			if done := rollAll(t, d); !slices.Equal(done, []string{"00004_d.sql", "00002_b.sql", "00003_c.sql", "00001_a.sql"}) {
@@ -601,39 +595,17 @@ func TestUpgradeFromGooseAgainKeepsToItsSchema(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := tenant.Write.Exec(documentedGooseRollback); err != nil {
-		t.Fatal(err)
-	}
 	if err := tenant.Migrate(ctx, abcd(), "app_migrations"); err != nil {
-		t.Fatalf("upgrading again: %v", err)
+		t.Fatalf("migrating again: %v", err)
 	}
-	rows, err := public.Read.Query(`SELECT n.nspname || '.' || r.relname || ' ' || c.conname FROM pg_constraint c JOIN pg_class r ON r.oid = c.conrelid JOIN pg_namespace n ON n.oid = r.relnamespace WHERE c.contype = 'p' AND r.relname LIKE 'app_migrations%' ORDER BY 1`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rows.Close()
-	var keys []string
-	for rows.Next() {
-		var key string
-		if err := rows.Scan(&key); err != nil {
-			t.Fatal(err)
-		}
-		keys = append(keys, key)
-	}
-	if err := rows.Err(); err != nil {
-		t.Fatal(err)
-	}
-	want := []string{
-		"public.app_migrations app_migrations_pkey",
-		"public.app_migrations_goose app_migrations_goose_pkey",
-		"tenant.app_migrations app_migrations_pkey",
-		"tenant.app_migrations_goose app_migrations_goose_pkey",
-	}
-	if !slices.Equal(keys, want) {
-		t.Fatalf("primary keys %q; want %q", keys, want)
+	if exists(public, "app_migrations_goose") || exists(tenant, "app_migrations_goose") {
+		t.Fatal("Migrate renamed goose's table")
 	}
 	if st := statusOf(t, tenant); !slices.Equal(st.applied, []bool{true, true, true, true}) {
-		t.Fatalf("upgraded again: %+v", st)
+		t.Fatalf("tenant: %+v", st)
+	}
+	if st := statusOf(t, public); !slices.Equal(st.applied, []bool{true, true, true, true}) {
+		t.Fatalf("public: %+v", st)
 	}
 }
 
@@ -857,7 +829,7 @@ func TestSchemaPostgres(t *testing.T) {
 func gooseLastApplied(t *testing.T, d *DB, table string) int64 {
 	t.Helper()
 	var v int64
-	err := d.Write.QueryRow(`SELECT version_id FROM `+table+` WHERE version_id <> 0 ORDER BY id DESC LIMIT 1`).Scan(&v)
+	err := d.Write.QueryRow(`SELECT version_id FROM ` + table + ` WHERE version_id <> 0 ORDER BY id DESC LIMIT 1`).Scan(&v)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0
 	}
