@@ -341,13 +341,18 @@ func gooseApplied(table string) string {
 
 func (d *DB) convertGooseTable(ctx context.Context, tx *Tx, table string, files []migrationFile) error {
 	old := table + "_goose"
-	renames := []string{`ALTER TABLE ` + table + ` RENAME TO ` + old}
-	if d.Engine == Postgres {
-		renames = append(renames, `ALTER INDEX IF EXISTS `+table+`_pkey RENAME TO `+old+`_pkey`)
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE `+table+` RENAME TO `+old); err != nil {
+		return fmt.Errorf("renaming goose's table to %s: %w", old, err)
 	}
-	for _, rename := range renames {
-		if _, err := tx.ExecContext(ctx, rename); err != nil {
-			return fmt.Errorf("renaming goose's table to %s: %w", old, err)
+	if d.Engine == Postgres {
+		var keyed bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pg_constraint c JOIN pg_class r ON r.oid = c.conrelid JOIN pg_namespace n ON n.oid = r.relnamespace WHERE n.nspname = current_schema() AND r.relname = $1 AND c.contype = 'p' AND c.conname = $2)`, old, table+"_pkey").Scan(&keyed); err != nil {
+			return err
+		}
+		if keyed {
+			if _, err := tx.ExecContext(ctx, `ALTER TABLE `+old+` RENAME CONSTRAINT `+table+`_pkey TO `+old+`_pkey`); err != nil {
+				return fmt.Errorf("renaming goose's table's primary key to %s_pkey: %w", old, err)
+			}
 		}
 	}
 	if err := d.createMigrationsTable(ctx, tx, table); err != nil {

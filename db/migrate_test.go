@@ -575,6 +575,67 @@ func TestUpgradeFromGoose(t *testing.T) {
 	})
 }
 
+func TestUpgradeFromGooseAgainKeepsToItsSchema(t *testing.T) {
+	ctx := context.Background()
+	u, err := url.Parse(freshURL(t, Postgres))
+	if err != nil {
+		t.Fatal(err)
+	}
+	public := openURL(t, u.String())
+	if _, err := public.Write.Exec(`CREATE SCHEMA tenant`); err != nil {
+		t.Fatal(err)
+	}
+	q := u.Query()
+	q.Set("search_path", "tenant,public")
+	u.RawQuery = q.Encode()
+	tenant := openURL(t, u.String())
+	var schema string
+	if err := tenant.Read.QueryRow(`SELECT current_schema()`).Scan(&schema); err != nil || schema != "tenant" {
+		t.Fatalf("the tenant pool's schema is %q, %v", schema, err)
+	}
+	for _, d := range []*DB{public, tenant} {
+		makeGooseTable(t, d, gooseRow{0, true, ""}, gooseRow{1, true, ""}, gooseRow{2, true, ""})
+		d.Write.Exec(`CREATE TABLE a (id integer PRIMARY KEY); CREATE TABLE b (id integer PRIMARY KEY)`)
+		if err := d.Migrate(ctx, abcd(), "app_migrations"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := tenant.Write.Exec(documentedGooseRollback); err != nil {
+		t.Fatal(err)
+	}
+	if err := tenant.Migrate(ctx, abcd(), "app_migrations"); err != nil {
+		t.Fatalf("upgrading again: %v", err)
+	}
+	rows, err := public.Read.Query(`SELECT n.nspname || '.' || r.relname || ' ' || c.conname FROM pg_constraint c JOIN pg_class r ON r.oid = c.conrelid JOIN pg_namespace n ON n.oid = r.relnamespace WHERE c.contype = 'p' AND r.relname LIKE 'app_migrations%' ORDER BY 1`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var keys []string
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			t.Fatal(err)
+		}
+		keys = append(keys, key)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"public.app_migrations app_migrations_pkey",
+		"public.app_migrations_goose app_migrations_goose_pkey",
+		"tenant.app_migrations app_migrations_pkey",
+		"tenant.app_migrations_goose app_migrations_goose_pkey",
+	}
+	if !slices.Equal(keys, want) {
+		t.Fatalf("primary keys %q; want %q", keys, want)
+	}
+	if st := statusOf(t, tenant); !slices.Equal(st.applied, []bool{true, true, true, true}) {
+		t.Fatalf("upgraded again: %+v", st)
+	}
+}
+
 func runsMigrations(n int) fstest.MapFS {
 	files := fstest.MapFS{"00001_runs.sql": {Data: []byte("-- migrate:up\nCREATE TABLE runs (version integer NOT NULL, direction text NOT NULL);\nINSERT INTO runs VALUES (1, 'up');\n-- migrate:down\nDROP TABLE runs;\n")}}
 	for v := 2; v <= n; v++ {
