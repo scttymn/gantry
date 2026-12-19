@@ -47,6 +47,8 @@ const (
 	defaultShutdownTimeout       = 5 * time.Second
 	roomShards                   = 64
 	wheelBuckets                 = 30
+	maxWheelScan                 = time.Second
+	minWheelTick                 = 10 * time.Millisecond
 )
 
 // The errors AcceptWith and Client.Join return when a limit or Close turns
@@ -1066,9 +1068,39 @@ func (h *Hub) wheelRemove(c *Client) {
 	h.wheelMu.Unlock()
 }
 
+func wheelScanPeriod(ping, pongTimeout, writeTimeout time.Duration) time.Duration {
+	scan := maxWheelScan
+	for _, d := range []time.Duration{ping, pongTimeout, writeTimeout} {
+		if d > 0 && d < scan {
+			scan = d
+		}
+	}
+	return scan
+}
+
+func wheelTickAndStride(scan time.Duration) (time.Duration, int) {
+	tick := scan / wheelBuckets
+	stride := 1
+	if tick < minWheelTick {
+		tick = minWheelTick
+		stride = int((int64(wheelBuckets)*int64(tick) + int64(scan) - 1) / int64(scan))
+		if stride < 1 {
+			stride = 1
+		}
+		if stride > wheelBuckets {
+			stride = wheelBuckets
+		}
+	}
+	if tick <= 0 {
+		tick = minWheelTick
+	}
+	return tick, stride
+}
+
 func (h *Hub) wheelLoop() {
 	defer h.bgWg.Done()
-	ticker := time.NewTicker(time.Second)
+	tick, stride := wheelTickAndStride(wheelScanPeriod(h.o.Ping, h.o.PongTimeout, h.o.WriteTimeout))
+	ticker := time.NewTicker(tick)
 	defer ticker.Stop()
 	bucket := 0
 	pingFrame := newControlFrame(OpPing, staticPingFrame)
@@ -1082,40 +1114,42 @@ func (h *Hub) wheelLoop() {
 			pingNs := int64(h.o.Ping)
 			pongTimeoutNs := int64(h.o.PongTimeout)
 
-			h.wheelMu.Lock()
-			var list []*Client
-			b := h.wheel[bucket]
-			if len(b) > 0 {
-				list = make([]*Client, 0, len(b))
-				for c := range b {
-					list = append(list, c)
-				}
-			}
-			h.wheelMu.Unlock()
-
-			for _, c := range list {
-				ws := c.writeSince.Load()
-				if ws > 0 && nowNs-ws > writeTimeoutNs {
-					c.Close(StatusGoingAway, "write timeout")
-					continue
-				}
-				if pingNs <= 0 {
-					continue
-				}
-				ps := c.pingSentNs.Load()
-				if ps > 0 {
-					if nowNs-ps > pongTimeoutNs {
-						c.Close(StatusGoingAway, "ping timeout")
+			for i := 0; i < stride; i++ {
+				h.wheelMu.Lock()
+				var list []*Client
+				b := h.wheel[bucket]
+				if len(b) > 0 {
+					list = make([]*Client, 0, len(b))
+					for c := range b {
+						list = append(list, c)
 					}
-					continue
 				}
-				lr := c.lastRecvNs.Load()
-				if nowNs-lr >= pingNs {
-					c.pingSentNs.Store(nowNs)
-					c.enqueue(pingFrame, false)
+				h.wheelMu.Unlock()
+
+				for _, c := range list {
+					ws := c.writeSince.Load()
+					if ws > 0 && nowNs-ws > writeTimeoutNs {
+						c.Close(StatusGoingAway, "write timeout")
+						continue
+					}
+					if pingNs <= 0 {
+						continue
+					}
+					ps := c.pingSentNs.Load()
+					if ps > 0 {
+						if nowNs-ps > pongTimeoutNs {
+							c.Close(StatusGoingAway, "ping timeout")
+						}
+						continue
+					}
+					lr := c.lastRecvNs.Load()
+					if nowNs-lr >= pingNs {
+						c.pingSentNs.Store(nowNs)
+						c.enqueue(pingFrame, false)
+					}
 				}
+				bucket = (bucket + 1) % wheelBuckets
 			}
-			bucket = (bucket + 1) % wheelBuckets
 		}
 	}
 }
