@@ -136,6 +136,9 @@ jobs:
         env:
           PLAN_LINT_PACKAGES: ${{ steps.plan.outputs.lint_packages }}
         run: bin/go sh -c "go vet $PLAN_LINT_PACKAGES"
+      - name: ws for other systems
+        if: steps.plan.outputs.need_ws == 'true'
+        run: bin/go sh -c 'for goos in darwin freebsd windows; do GOOS=$goos go vet ./ws/... || exit 1; done'
       - name: gofmt
         if: steps.plan.outputs.need_fmt == 'true'
         run: |
@@ -223,6 +226,70 @@ jobs:
           case " $PLAN_BENCH_MODULES " in
             *" bench/feed "*) GANTRY_DIR=bench/feed bin/go go test ./... ;;
           esac
+
+  ws-macos:
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Plan
+        id: plan
+        shell: bash
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || '' }}
+        run: |
+          if [ -n "$BASE" ]; then
+            go run ./internal/ciplan/cmd/ciplan -base "$BASE" -format github >"$RUNNER_TEMP/plan"
+          else
+            go run ./internal/ciplan/cmd/ciplan -full -format github >"$RUNNER_TEMP/plan"
+          fi
+          cat "$RUNNER_TEMP/plan" >>"$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/plan"
+      - name: ws on macOS (kqueue)
+        if: steps.plan.outputs.need_ws == 'true'
+        run: go test -race ./ws/...
+
+  autobahn:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Plan
+        id: plan
+        shell: bash
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || '' }}
+        run: |
+          if [ -n "$BASE" ]; then
+            go run ./internal/ciplan/cmd/ciplan -base "$BASE" -format github >"$RUNNER_TEMP/plan"
+          else
+            go run ./internal/ciplan/cmd/ciplan -full -format github >"$RUNNER_TEMP/plan"
+          fi
+          cat "$RUNNER_TEMP/plan" >>"$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/plan"
+      - name: Autobahn test suite
+        if: steps.plan.outputs.need_ws == 'true'
+        env:
+          AUTOBAHN_REPORTS: ${{ runner.temp }}/autobahn
+        run: ws/internal/autobahn/run.sh
+      - if: failure() && steps.plan.outputs.need_ws == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: autobahn-reports
+          path: ${{ runner.temp }}/autobahn
+          if-no-files-found: ignore
 
   # The release job's build and probe, on a made-up tag: the four CLI binaries
   # cross-compiled by the Dockerfile, and the tag set in them by -X
