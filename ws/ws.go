@@ -49,6 +49,7 @@ const (
 	wheelBuckets                 = 30
 	maxWheelScan                 = time.Second
 	minWheelTick                 = 10 * time.Millisecond
+	wheelChecksPerTimeout        = 4
 )
 
 // The errors AcceptWith and Client.Join return when a limit or Close turns
@@ -1071,8 +1072,15 @@ func (h *Hub) wheelRemove(c *Client) {
 func wheelScanPeriod(ping, pongTimeout, writeTimeout time.Duration) time.Duration {
 	scan := maxWheelScan
 	for _, d := range []time.Duration{ping, pongTimeout, writeTimeout} {
-		if d > 0 && d < scan {
-			scan = d
+		if d <= 0 {
+			continue
+		}
+		part := d / wheelChecksPerTimeout
+		if part < minWheelTick {
+			part = minWheelTick
+		}
+		if part < scan {
+			scan = part
 		}
 	}
 	return scan
