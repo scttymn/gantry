@@ -145,13 +145,15 @@ bin/gantry exec templ generate
 ```
 
 Follow the app's existing generation workflow and do not edit generated Go
-instead of its `.sql` or `.templ` source: `bin/gantry check --generated`
-generates it again in a copy of the app and fails on a difference, naming the
-source to edit, and on a generated file whose source is gone, which no generate
-deletes. It runs the `templ` and `sqlc` on the machine; run it with the versions
-the app's Dockerfile installs (the app's CI does), since a file another version
-made is reported as made by that version, not as an edit. Keep the Dockerfile's asset precompile
-step so tests and production use the optimized assets. Preserve the app's
+instead of its `.sql` or `.templ` source: `bin/gantry check` generates it
+again in a copy of the app and fails on a difference, naming the source to
+edit, and on a generated file whose source is gone, which no generate
+deletes. `bin/gantry check --generated` is the same generated-file check on
+its own. It runs the `templ` and `sqlc` on the machine; run it with the
+versions the app's Dockerfile installs (the app's CI does), since a file
+another version made is reported as made by that version, not as an edit.
+Keep the Dockerfile's asset precompile step so tests and production use the
+optimized assets. Preserve the app's
 SQLite/upload volumes and apply schema changes through migrations. Development
 fixtures belong to the app; do not introduce a shared default production login.
 
@@ -159,8 +161,8 @@ fixtures belong to the app; do not introduce a shared default production login.
 
 ```sh
 bin/gantry check --rules   # the installed rule catalog and guidance
-bin/gantry check           # violations and advisory findings
-bin/gantry check --strict  # nonzero for violations or a failed scan
+bin/gantry check           # violations, advisory findings, and stale generated Go
+bin/gantry check --strict  # nonzero for violations, stale generated Go, or a failed scan
 ```
 
 `bin/gantry dev` runs checks before starting Houston; findings do not block the
@@ -212,14 +214,14 @@ Before handing over or deploying the change:
 
 ```sh
 bin/gantry check --strict
-bin/gantry check --generated
 bin/gantry test
 bin/gantry verify
 ```
 
-`check --strict`, `check --generated`, the test suite and `verify` are
-separate checks; an app's `.github/workflows/ci.yml`, which `gantry new`
-writes, runs all four on every pull request, the tests as `test --changed`.
+`check --strict` covers Strict findings and stale generated Go. An app's
+`.github/workflows/ci.yml`, which `gantry new` writes, still also runs
+`check --generated` for callers that pass that flag, then the test suite and
+`verify` on every pull request, the tests as `test --changed`.
 Its `.githooks/pre-push`, which `gantry new` writes and turns on, runs
 `check --strict` and the whole of `test` before every `git push`, and stops a
 push when either fails. `bin/gantry test` runs the test stage a deploy runs,

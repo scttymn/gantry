@@ -72,6 +72,17 @@ func TestStrictFollowsCachedResources(t *testing.T) {
 		t.Fatalf("gantry g resource: exit %d: %s", code, stderr)
 	}
 	wire(t, dir, out)
+	d := testkit.DB(t, func(ctx context.Context, d *db.DB) error {
+		return d.Migrate(ctx, os.DirFS(filepath.Join(dir, "db", "migrations")), "app_migrations")
+	})
+	schema, err := d.Schema(t.Context(), "app_migrations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "db", "schema.sql"), []byte(schema), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	generateSources(t, dir)
 	if code, out, _ := gantry(t, dir, "check", "--strict"); code != 0 {
 		t.Fatalf("the routed resource fails Strict before it's cached: exit %d\n%s", code, out)
 	}
@@ -89,6 +100,7 @@ func TestStrictFollowsCachedResources(t *testing.T) {
 
 func TestCheckWithoutFeatureMap(t *testing.T) {
 	dir := shopApp(t, "sqlite")
+	generateSources(t, dir)
 	for _, f := range []string{"test/features.yaml", "app/features_test.go"} {
 		if err := os.Remove(filepath.Join(dir, f)); err != nil {
 			t.Fatal(err)
@@ -314,6 +326,148 @@ func TestCheckGenerated(t *testing.T) {
 	lookPath = func(name string) (string, error) { return "", exec.ErrNotFound }
 	if code, out := check(); code != 1 || !strings.Contains(out, "templ isn't installed") {
 		t.Errorf("no templ: exit %d\n%s", code, out)
+	}
+}
+
+func generateSources(t *testing.T, dir string) {
+	t.Helper()
+	for _, tool := range []string{"templ", "sqlc"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skip(tool + " isn't installed: run it in the toolchain (bin/go)")
+		}
+	}
+	tools := []string{"templ"}
+	if hasQueries(dir) {
+		tools = []string{"sqlc", "templ"}
+	}
+	for _, tool := range tools {
+		cmd := exec.Command(tool, "generate")
+		cmd.Dir = dir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%s generate: %v\n%s", tool, err, out)
+		}
+	}
+}
+
+func TestCheckCatchesStaleGenerated(t *testing.T) {
+	dir := shopApp(t, "sqlite")
+	generate(t, dir, "posts", "title:string")
+	d := testkit.DB(t, func(ctx context.Context, d *db.DB) error {
+		return d.Migrate(ctx, os.DirFS(filepath.Join(dir, "db", "migrations")), "app_migrations")
+	})
+	schema, err := d.Schema(t.Context(), "app_migrations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "db", "schema.sql"), []byte(schema), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	generateSources(t, dir)
+
+	for _, args := range [][]string{{"check"}, {"check", "--strict"}, {"check", "--generated"}} {
+		if code, out, stderr := gantry(t, dir, args...); code != 0 {
+			t.Fatalf("fresh gantry %s: exit %d\n%s%s", strings.Join(args, " "), code, out, stderr)
+		}
+	}
+
+	schemaPath := filepath.Join(dir, "db", "schema.sql")
+	if err := os.WriteFile(schemaPath, []byte(schema+"\nCREATE TABLE auth_email_changes (id integer);\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"check"}, {"check", "--strict"}} {
+		code, out, stderr := gantry(t, dir, args...)
+		if code != 1 {
+			t.Errorf("stale schema: gantry %s exit %d, want 1\n%s%s", strings.Join(args, " "), code, out, stderr)
+		}
+		if !strings.Contains(out, "app/models/tables.go") {
+			t.Errorf("stale schema: gantry %s has no tables.go in\n%s%s", strings.Join(args, " "), out, stderr)
+		}
+	}
+	if code, out, stderr := gantry(t, dir, "check", "--generated"); code != 1 || !strings.Contains(out, "app/models/tables.go") {
+		t.Errorf("stale schema: check --generated exit %d\n%s%s", code, out, stderr)
+	}
+
+	if err := os.WriteFile(schemaPath, []byte(schema), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	generateSources(t, dir)
+	if code, out, stderr := gantry(t, dir, "check", "--strict"); code != 0 {
+		t.Fatalf("schema restored: exit %d\n%s%s", code, out, stderr)
+	}
+
+	templPath := filepath.Join(dir, "app", "posts", "index.templ")
+	body, err := os.ReadFile(templPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edited := strings.Replace(string(body), `"Title"`, `"Headline"`, 1)
+	if edited == string(body) {
+		t.Fatalf("index.templ has no Title column to edit:\n%s", body)
+	}
+	if err := os.WriteFile(templPath, []byte(edited), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"check"}, {"check", "--strict"}} {
+		code, out, stderr := gantry(t, dir, args...)
+		if code != 1 {
+			t.Errorf("stale templ: gantry %s exit %d, want 1\n%s%s", strings.Join(args, " "), code, out, stderr)
+		}
+		if !strings.Contains(out, "app/posts/index_templ.go") {
+			t.Errorf("stale templ: gantry %s has no index_templ.go in\n%s%s", strings.Join(args, " "), out, stderr)
+		}
+	}
+
+	generateSources(t, dir)
+	for _, args := range [][]string{{"check"}, {"check", "--strict"}, {"check", "--generated"}} {
+		if code, out, stderr := gantry(t, dir, args...); code != 0 {
+			t.Errorf("regenerated gantry %s: exit %d\n%s%s", strings.Join(args, " "), code, out, stderr)
+		}
+	}
+}
+
+func TestCheckWithoutGeneratorTools(t *testing.T) {
+	dir := shopApp(t, "sqlite")
+	lookPath = func(string) (string, error) { return "", exec.ErrNotFound }
+	t.Cleanup(func() { lookPath = exec.LookPath })
+	for _, args := range [][]string{{"check"}, {"check", "--strict"}} {
+		code, out, stderr := gantry(t, dir, args...)
+		if code != 0 {
+			t.Errorf("no tools: gantry %s exit %d, want 0\n%s%s", strings.Join(args, " "), code, out, stderr)
+		}
+		if !strings.Contains(out+stderr, "templ isn't installed") || !strings.Contains(out+stderr, "generated files were not checked") {
+			t.Errorf("no tools: gantry %s has no skip message in\n%s%s", strings.Join(args, " "), out, stderr)
+		}
+	}
+	if code, out, stderr := gantry(t, dir, "check", "--generated"); code != 1 || !strings.Contains(out+stderr, "templ isn't installed") {
+		t.Errorf("no tools: check --generated exit %d\n%s%s", code, out, stderr)
+	}
+}
+
+func TestCheckYAMLListQueries(t *testing.T) {
+	dir := shopApp(t, "sqlite")
+	generate(t, dir, "posts", "title:string")
+	d := testkit.DB(t, func(ctx context.Context, d *db.DB) error {
+		return d.Migrate(ctx, os.DirFS(filepath.Join(dir, "db", "migrations")), "app_migrations")
+	})
+	schema, err := d.Schema(t.Context(), "app_migrations")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "db", "schema.sql"), []byte(schema), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	yaml := "version: \"2\"\nsql:\n  - engine: sqlite\n    schema: db/schema.sql\n    queries:\n      - app/models/posts.sql\n    gen:\n      go:\n        package: models\n        out: app/models\n        sql_package: database/sql\n        output_db_file_name: queries.go\n        output_models_file_name: tables.go\n        emit_empty_slices: true\n"
+	if err := os.WriteFile(filepath.Join(dir, "sqlc.yaml"), []byte(yaml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	generateSources(t, dir)
+	if !hasQueries(dir) {
+		t.Fatal("YAML list queries were not seen")
+	}
+	for _, args := range [][]string{{"check"}, {"check", "--strict"}, {"check", "--generated"}} {
+		if code, out, stderr := gantry(t, dir, args...); code != 0 {
+			t.Errorf("YAML list: gantry %s exit %d\n%s%s", strings.Join(args, " "), code, out, stderr)
+		}
 	}
 }
 

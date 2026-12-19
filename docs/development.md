@@ -7,23 +7,30 @@ development features. This guide describes the checks currently implemented;
 `bin/gantry dev` checks the project before starting Houston. Warnings do not
 block the server. Run `bin/gantry check` again after edits, or use
 `bin/gantry check --strict` in CI (exit 1 when unsuppressed violations are found; advice does not fail CI).
-`bin/gantry check --generated` is a separate check: templ's and sqlc's Go,
-generated again in a copy of the app, must be what the app has, so a hand
-edit to generated code fails it rather than being lost to the next generate,
-and so does a generated file whose `.templ` or `.sql` is gone. It runs the
-`templ` and `sqlc` on the machine, which should be the versions the app's
-Dockerfile installs: a file another version made is reported as such.
+When the app has `sqlc.yaml`, `gantry check` and `gantry check --strict` also
+regenerate templ's and sqlc's Go in a copy of the app and fail when a
+generated file is missing, edited, left behind after its source is gone, or
+made by another tool version. If `templ` or `sqlc` is not on PATH, those
+commands say the generated files were not checked and leave the Strict scan
+result as it is. `bin/gantry check --generated` is that same generated-file
+check on its own, for callers that still pass the flag, and it fails when a
+needed generator is missing. Both run the `templ` and `sqlc` on the machine,
+which should be the versions the app's Dockerfile installs: a file another
+version made is reported as such. App CI copies those tools onto PATH before
+`check --strict`.
 
 Upgrading: this release builds with templ v0.3.1118, so an app's go.mod gets
 it too. Code an older templ made doesn't compile against it (it calls
 `templ.JoinURLErrs` and `templ.ResolveAttributeValue`, which are gone). Change
 the app's Dockerfile to `go install github.com/a-h/templ/cmd/templ@v0.3.1118`,
 then run `templ generate` and commit what it rewrites;
-`bin/gantry check --generated` names any file still made by the old one.
+`bin/gantry check` names any file still made by the old one.
 
-The checks read local `.html`, `.templ`, `.js`, Go source and `.sql` files, without starting a
-server, executing JavaScript, or making network requests. They skip dependencies,
-built assets, Git metadata and test fixtures, and do not follow symlinks.
+The Strict scan reads local `.html`, `.templ`, `.js`, Go source and `.sql` files, without starting a
+server, executing JavaScript, or making network requests. The generated-file
+check copies the app and runs `templ` and `sqlc` in that copy. Both skip
+dependencies, built assets, Git metadata and test fixtures, and do not follow
+symlinks.
 
 - **asset-url:** a literal local script or stylesheet URL can keep serving old
   code after a deployment. Use `assets.Path`, `assets.Styles.Tag`, or
@@ -176,7 +183,8 @@ before it fails `check --strict` until its comments are gone, each one's
 intent in a name, a type or a test.
 
 `bin/gantry check --json` prints the same scan as one JSON object, for tools
-and agents. Its field names are stable:
+and agents. It does not run the generated-file check, so the object stays the
+Strict findings. Its field names are stable:
 
 ```json
 {
