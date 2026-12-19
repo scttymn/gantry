@@ -546,37 +546,28 @@ applied first. Instances that start at once take turns, and each migration
 runs once.
 
 The record is the `app_migrations` table (`gantry_jobs_migrations` for
-`jobs`): each version, its file's name, when it ran, and the order it ran in.
+`jobs`): goose's columns (`id`, `version_id`, `is_applied`, `tstamp`), so a
+release from before gantry ran its own migrations still sees what has run.
 
 Upgrading from goose: an app's first `db migrate` or `db rollback` on this
-release, on boot or by hand, renames goose's table to `app_migrations_goose`,
-keeps it, and copies the migrations it has as applied into a new
-`app_migrations`, in the order they ran. `jobs` does the same with
-`gantry_jobs_migrations`. Nothing else changes, and `db/schema.sql` leaves
-the old table out. Files marked `-- +goose Up` and `-- +goose Down` still
-run, and their `-- +goose StatementBegin` and `StatementEnd` lines do
-nothing, since each section runs as one script; `check` advises rewriting
-them (`migration-markers`), with this, which deletes those two:
+release, on boot or by hand, keeps goose's table and applies whatever is
+pending. `jobs` does the same with `gantry_jobs_migrations`. A database that
+already ran v0.19.0 has the newer table (`version`, `name`, `applied_at`,
+`position`) and may still have `app_migrations_goose`; the next migrate or
+rollback rewrites the live table as goose's, in the order those migrations
+ran, and drops the leftover copy. `db/schema.sql` leaves both names out.
+Files marked `-- +goose Up` and `-- +goose Down` still run, and their
+`-- +goose StatementBegin` and `StatementEnd` lines do nothing, since each
+section runs as one script; `check` advises rewriting them
+(`migration-markers`), with this, which deletes those two:
 
 ```sh
 sed -i.bak -e 's/^-- +goose Up/-- migrate:up/' -e 's/^-- +goose Down/-- migrate:down/' -e '/^-- +goose StatementBegin/d' -e '/^-- +goose StatementEnd/d' db/migrations/*.sql && rm db/migrations/*.sql.bak
 ```
 
-To roll back to a release from before this one, put goose's tables back
-first, or its migrate fails at boot. This brings goose's table up to date
-with what's applied now, in the order it ran (goose records each as applied
-at the time you run it), then puts it back, all or nothing, on SQLite and
-Postgres alike; run it for each converted table (`app_migrations`,
-`gantry_jobs_migrations`):
-
-```sql
-BEGIN;
-DELETE FROM app_migrations_goose WHERE version_id <> 0;
-INSERT INTO app_migrations_goose (version_id, is_applied) SELECT version, true FROM app_migrations ORDER BY position;
-DROP TABLE app_migrations;
-ALTER TABLE app_migrations_goose RENAME TO app_migrations;
-COMMIT;
-```
+To roll back to a release from before v0.19.0, deploy that release. Its
+migrate reads `app_migrations` and `gantry_jobs_migrations` as goose's
+tables. No SQL is needed.
 
 ## Edit forms and lock_version
 

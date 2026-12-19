@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"errors"
 	"fmt"
 	"net/url"
@@ -404,14 +405,6 @@ func rollAll(t *testing.T, d *DB) []string {
 	return done
 }
 
-const documentedGooseRollback = `BEGIN;
-DELETE FROM app_migrations_goose WHERE version_id <> 0;
-INSERT INTO app_migrations_goose (version_id, is_applied) SELECT version, true FROM app_migrations ORDER BY position;
-DROP TABLE app_migrations;
-ALTER TABLE app_migrations_goose RENAME TO app_migrations;
-COMMIT;
-`
-
 func gooseVersions(t *testing.T, d *DB) []int64 {
 	t.Helper()
 	rows, err := d.Read.Query(`SELECT version_id FROM app_migrations ORDER BY id`)
@@ -455,9 +448,11 @@ func TestUpgradeFromGoose(t *testing.T) {
 			if !slices.Equal(after.applied, []bool{true, true, true, true}) || !after.at[0].Equal(at) || !after.at[1].Equal(before.at[1]) {
 				t.Fatalf("after: %+v; before: %+v", after, before)
 			}
-			var kept int
-			if err := d.Read.QueryRow(`SELECT COUNT(*) FROM app_migrations_goose`).Scan(&kept); err != nil || kept != 4 {
-				t.Fatalf("goose's table: %d rows, %v", kept, err)
+			if exists(d, "app_migrations_goose") {
+				t.Fatal("Migrate renamed goose's table")
+			}
+			if versions := gooseVersions(t, d); !slices.Equal(versions, []int64{0, 1, 3, 2, 4}) {
+				t.Fatalf("goose's table, in the order it has them: %v", versions)
 			}
 			if done := rollAll(t, d); !slices.Equal(done, []string{"00004_d.sql", "00002_b.sql", "00003_c.sql", "00001_a.sql"}) {
 				t.Fatalf("rolled back %q", done)
@@ -472,15 +467,18 @@ func TestUpgradeFromGoose(t *testing.T) {
 				}
 			}
 		})
-		t.Run("a rollback converts it too", func(t *testing.T) {
+		t.Run("a rollback reads goose's table in place", func(t *testing.T) {
 			d := fresh(t, engine)
 			makeGooseTable(t, d, gooseRow{0, true, ""}, gooseRow{1, true, ""}, gooseRow{2, true, ""})
 			d.Write.Exec(`CREATE TABLE a (id integer PRIMARY KEY); CREATE TABLE b (id integer PRIMARY KEY)`)
-			if done, err := d.Rollback(ctx, abcd(), "app_migrations", 1); err != nil || !slices.Equal(done, []string{"00002_b.sql"}) || exists(d, "b") || !exists(d, "app_migrations_goose") {
+			if done, err := d.Rollback(ctx, abcd(), "app_migrations", 1); err != nil || !slices.Equal(done, []string{"00002_b.sql"}) || exists(d, "b") || exists(d, "app_migrations_goose") {
 				t.Fatalf("%q, %v", done, err)
 			}
+			if versions := gooseVersions(t, d); !slices.Equal(versions, []int64{0, 1}) {
+				t.Fatalf("goose's table after rollback: %v", versions)
+			}
 		})
-		t.Run("the documented SQL puts goose's table back as it stands", func(t *testing.T) {
+		t.Run("goose still sees the versions after migrate and rollback", func(t *testing.T) {
 			d := fresh(t, engine)
 			makeGooseTable(t, d, gooseRow{0, true, ""}, gooseRow{2, true, ""}, gooseRow{1, true, ""})
 			d.Write.Exec(`CREATE TABLE a (id integer PRIMARY KEY); CREATE TABLE b (id integer PRIMARY KEY)`)
@@ -490,20 +488,17 @@ func TestUpgradeFromGoose(t *testing.T) {
 			if done, err := d.Rollback(ctx, abcd(), "app_migrations", 1); err != nil || !slices.Equal(done, []string{"00004_d.sql"}) {
 				t.Fatalf("%q, %v", done, err)
 			}
-			if _, err := d.Write.Exec(documentedGooseRollback); err != nil {
-				t.Fatal(err)
-			}
 			if exists(d, "app_migrations_goose") {
-				t.Fatal("goose's table wasn't renamed back")
+				t.Fatal("Migrate renamed goose's table")
 			}
 			if versions := gooseVersions(t, d); !slices.Equal(versions, []int64{0, 2, 1, 3}) {
 				t.Fatalf("goose's table, in the order it has them: %v; want its version 0, then the applied ones in the order they ran", versions)
 			}
 			if back := statusOf(t, d); !slices.Equal(back.applied, []bool{true, true, true, false}) {
-				t.Fatalf("goose's table after the SQL: %+v", back)
+				t.Fatalf("goose's table after rollback: %+v", back)
 			}
 			if done := rollAll(t, d); !slices.Equal(done, []string{"00003_c.sql", "00001_a.sql", "00002_b.sql"}) {
-				t.Fatalf("upgraded again, rolled back %q", done)
+				t.Fatalf("rolled back %q", done)
 			}
 		})
 		t.Run("a messy history: repeats, a rolled-back version, version 0s, no times", func(t *testing.T) {
@@ -528,7 +523,7 @@ func TestUpgradeFromGoose(t *testing.T) {
 			if err := d.Migrate(ctx, abcd(), "app_migrations"); err != nil || !exists(d, "b") || !exists(d, "d") {
 				t.Fatal(err)
 			}
-			if after := statusOf(t, d); !slices.Equal(after.applied, []bool{true, true, true, true}) || after.at[2].IsZero() {
+			if after := statusOf(t, d); !slices.Equal(after.applied, []bool{true, true, true, true}) {
 				t.Fatalf("after: %+v", after)
 			}
 			if done := rollAll(t, d); !slices.Equal(done, []string{"00004_d.sql", "00002_b.sql", "00003_c.sql", "00001_a.sql"}) {
@@ -600,39 +595,17 @@ func TestUpgradeFromGooseAgainKeepsToItsSchema(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := tenant.Write.Exec(documentedGooseRollback); err != nil {
-		t.Fatal(err)
-	}
 	if err := tenant.Migrate(ctx, abcd(), "app_migrations"); err != nil {
-		t.Fatalf("upgrading again: %v", err)
+		t.Fatalf("migrating again: %v", err)
 	}
-	rows, err := public.Read.Query(`SELECT n.nspname || '.' || r.relname || ' ' || c.conname FROM pg_constraint c JOIN pg_class r ON r.oid = c.conrelid JOIN pg_namespace n ON n.oid = r.relnamespace WHERE c.contype = 'p' AND r.relname LIKE 'app_migrations%' ORDER BY 1`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rows.Close()
-	var keys []string
-	for rows.Next() {
-		var key string
-		if err := rows.Scan(&key); err != nil {
-			t.Fatal(err)
-		}
-		keys = append(keys, key)
-	}
-	if err := rows.Err(); err != nil {
-		t.Fatal(err)
-	}
-	want := []string{
-		"public.app_migrations app_migrations_pkey",
-		"public.app_migrations_goose app_migrations_goose_pkey",
-		"tenant.app_migrations app_migrations_pkey",
-		"tenant.app_migrations_goose app_migrations_goose_pkey",
-	}
-	if !slices.Equal(keys, want) {
-		t.Fatalf("primary keys %q; want %q", keys, want)
+	if exists(public, "app_migrations_goose") || exists(tenant, "app_migrations_goose") {
+		t.Fatal("Migrate renamed goose's table")
 	}
 	if st := statusOf(t, tenant); !slices.Equal(st.applied, []bool{true, true, true, true}) {
-		t.Fatalf("upgraded again: %+v", st)
+		t.Fatalf("tenant: %+v", st)
+	}
+	if st := statusOf(t, public); !slices.Equal(st.applied, []bool{true, true, true, true}) {
+		t.Fatalf("public: %+v", st)
 	}
 }
 
@@ -851,4 +824,193 @@ func TestSchemaPostgres(t *testing.T) {
 	if again != s {
 		t.Fatal("the schema isn't the same twice, so it would churn in git")
 	}
+}
+
+func gooseLastApplied(t *testing.T, d *DB, table string) int64 {
+	t.Helper()
+	var v int64
+	err := d.Write.QueryRow(`SELECT version_id FROM ` + table + ` WHERE version_id <> 0 ORDER BY id DESC LIMIT 1`).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0
+	}
+	if err != nil {
+		t.Fatalf("goose lastApplied on %s: %v", table, err)
+	}
+	return v
+}
+
+func gooseListed(t *testing.T, d *DB, table string) []int64 {
+	t.Helper()
+	rows, err := d.Read.Query(`SELECT version_id, is_applied FROM ` + table + ` ORDER BY id DESC`)
+	if err != nil {
+		t.Fatalf("goose ListMigrations on %s: %v", table, err)
+	}
+	defer rows.Close()
+	var versions []int64
+	for rows.Next() {
+		var v int64
+		var applied bool
+		if err := rows.Scan(&v, &applied); err != nil {
+			t.Fatal(err)
+		}
+		if applied && v != 0 {
+			versions = append(versions, v)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return versions
+}
+
+func makeGantryVersionTable(t *testing.T, d *DB, table string, versions ...int64) {
+	t.Helper()
+	stamp := "timestamp"
+	if d.Engine == Postgres {
+		stamp = "timestamptz"
+	}
+	if _, err := d.Write.Exec(`CREATE TABLE ` + table + ` (version bigint PRIMARY KEY, name text NOT NULL, applied_at ` + stamp + ` NOT NULL, position bigint NOT NULL UNIQUE)`); err != nil {
+		t.Fatal(err)
+	}
+	for i, v := range versions {
+		if _, err := d.Write.Exec(`INSERT INTO `+table+` (version, name, applied_at, position) VALUES ($1, $2, CURRENT_TIMESTAMP, $3)`, v, "unknown", i+1); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestMigrationTablesStayReadableByPreV0190(t *testing.T) {
+	ctx := context.Background()
+	engines(t, func(t *testing.T, engine Engine) {
+		for _, table := range []string{"app_migrations", "gantry_jobs_migrations"} {
+			t.Run(table, func(t *testing.T) {
+				t.Run("fresh database", func(t *testing.T) {
+					d := fresh(t, engine)
+					if err := d.Migrate(ctx, twoMigrations(), table); err != nil {
+						t.Fatal(err)
+					}
+					if last := gooseLastApplied(t, d, table); last != 20260929120000 {
+						t.Fatalf("goose lastApplied %d", last)
+					}
+					if got := gooseListed(t, d, table); !slices.Equal(got, []int64{20260929120000, 1}) {
+						t.Fatalf("goose listed %v", got)
+					}
+					st, err := d.Status(ctx, twoMigrations(), table)
+					if err != nil || len(st) != 2 || !st[0].Applied || !st[1].Applied {
+						t.Fatalf("status %+v, %v", st, err)
+					}
+				})
+				t.Run("upgrade from a pre-v0.19.0 goose table", func(t *testing.T) {
+					d := fresh(t, engine)
+					ddl := `CREATE TABLE ` + table + ` (
+						id INTEGER PRIMARY KEY AUTOINCREMENT,
+						version_id INTEGER NOT NULL,
+						is_applied INTEGER NOT NULL,
+						tstamp TIMESTAMP DEFAULT (datetime('now'))
+					)`
+					if engine == Postgres {
+						ddl = `CREATE TABLE ` + table + ` (
+							id integer PRIMARY KEY GENERATED BY DEFAULT AS IDENTITY,
+							version_id bigint NOT NULL,
+							is_applied boolean NOT NULL,
+							tstamp timestamp NOT NULL DEFAULT now()
+						)`
+					}
+					if _, err := d.Write.Exec(ddl); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := d.Write.Exec(`INSERT INTO `+table+` (version_id, is_applied) VALUES (0, $1), (1, $1)`, true); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := d.Write.Exec(`CREATE TABLE posts (id integer PRIMARY KEY, title text NOT NULL, created_at timestamp NOT NULL)`); err != nil {
+						t.Fatal(err)
+					}
+					if err := d.Migrate(ctx, twoMigrations(), table); err != nil || !exists(d, "tags") {
+						t.Fatalf("upgrade: %v", err)
+					}
+					if last := gooseLastApplied(t, d, table); last != 20260929120000 {
+						t.Fatalf("goose lastApplied %d", last)
+					}
+					if got := gooseListed(t, d, table); !slices.Equal(got, []int64{20260929120000, 1}) {
+						t.Fatalf("goose listed %v", got)
+					}
+				})
+				t.Run("rollback leaves goose able to read remaining versions", func(t *testing.T) {
+					d := fresh(t, engine)
+					if err := d.Migrate(ctx, twoMigrations(), table); err != nil {
+						t.Fatal(err)
+					}
+					if done, err := d.Rollback(ctx, twoMigrations(), table, 1); err != nil || !slices.Equal(done, []string{"20260929120000_create_tags.sql"}) {
+						t.Fatalf("%q, %v", done, err)
+					}
+					if last := gooseLastApplied(t, d, table); last != 1 {
+						t.Fatalf("goose lastApplied %d", last)
+					}
+					if got := gooseListed(t, d, table); !slices.Equal(got, []int64{1}) {
+						t.Fatalf("goose listed %v", got)
+					}
+				})
+				t.Run("upgrade from a v0.19.0 table", func(t *testing.T) {
+					d := fresh(t, engine)
+					makeGantryVersionTable(t, d, table, 1)
+					if _, err := d.Write.Exec(`CREATE TABLE posts (id integer PRIMARY KEY, title text NOT NULL, created_at timestamp NOT NULL)`); err != nil {
+						t.Fatal(err)
+					}
+					if err := d.Migrate(ctx, twoMigrations(), table); err != nil || !exists(d, "tags") {
+						t.Fatalf("upgrade: %v", err)
+					}
+					if last := gooseLastApplied(t, d, table); last != 20260929120000 {
+						t.Fatalf("goose lastApplied %d", last)
+					}
+					if got := gooseListed(t, d, table); !slices.Equal(got, []int64{20260929120000, 1}) {
+						t.Fatalf("goose listed %v", got)
+					}
+					st, err := d.Status(ctx, twoMigrations(), table)
+					if err != nil || !st[0].Applied || !st[1].Applied {
+						t.Fatalf("status %+v, %v", st, err)
+					}
+				})
+				t.Run("upgrade from a v0.19.0 table that kept goose's copy", func(t *testing.T) {
+					d := fresh(t, engine)
+					makeGantryVersionTable(t, d, table, 1)
+					goose := table + "_goose"
+					ddl := `CREATE TABLE ` + goose + ` (
+						id INTEGER PRIMARY KEY AUTOINCREMENT,
+						version_id INTEGER NOT NULL,
+						is_applied INTEGER NOT NULL,
+						tstamp TIMESTAMP DEFAULT (datetime('now'))
+					)`
+					if engine == Postgres {
+						ddl = `CREATE TABLE ` + goose + ` (
+							id integer PRIMARY KEY GENERATED BY DEFAULT AS IDENTITY,
+							version_id bigint NOT NULL,
+							is_applied boolean NOT NULL,
+							tstamp timestamp NOT NULL DEFAULT now()
+						)`
+					}
+					if _, err := d.Write.Exec(ddl); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := d.Write.Exec(`INSERT INTO `+goose+` (version_id, is_applied) VALUES (0, $1), (1, $1)`, true); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := d.Write.Exec(`CREATE TABLE posts (id integer PRIMARY KEY, title text NOT NULL, created_at timestamp NOT NULL)`); err != nil {
+						t.Fatal(err)
+					}
+					if done, err := d.Rollback(ctx, twoMigrations(), table, 0); err != nil || len(done) != 0 {
+						t.Fatalf("zero-step rollback: %q, %v", done, err)
+					}
+					if err := d.Migrate(ctx, twoMigrations(), table); err != nil || !exists(d, "tags") {
+						t.Fatalf("upgrade: %v", err)
+					}
+					if last := gooseLastApplied(t, d, table); last != 20260929120000 {
+						t.Fatalf("goose lastApplied %d", last)
+					}
+					if exists(d, goose) {
+						t.Fatalf("%s still present after the live table is goose-readable", goose)
+					}
+				})
+			})
+		}
+	})
 }
