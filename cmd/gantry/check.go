@@ -12,7 +12,7 @@ var checkDevelopment = devcheck.Scan
 
 func checkFlags() (fs *flag.FlagSet, strict, rules, asJSON, generated, local *bool) {
 	fs = flagSet("check")
-	strict = fs.Bool("strict", false, "fail on a violation")
+	strict = fs.Bool("strict", false, "fail on a violation or advisory finding")
 	rules = fs.Bool("rules", false, "the rules, with their guidance")
 	asJSON = fs.Bool("json", false, "as JSON, with stable field names (docs/development.md)")
 	generated = fs.Bool("generated", false, "fail on generated Go (templ's, sqlc's) that isn't what its source makes")
@@ -71,18 +71,17 @@ func developmentCheck(root string, args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	var generatedErr error
 	if !*asJSON && hasSQLC(root) {
 		if err := generatedReady(root, *local); err != nil {
 			fmt.Fprintf(out, "gantry check: %v; generated files were not checked\n", err)
-		} else {
-			generatedErr = generatedCheck(root, *local, out)
+		} else if err := generatedCheck(root, *local, out); err != nil {
+			return err
 		}
 	}
-	if *strict && report.Violations > 0 {
+	if *strict && (report.Violations > 0 || report.Advisories > 0) {
 		return errExit(1)
 	}
-	return generatedErr
+	return nil
 }
 
 func staticCheck(root string, asJSON bool, out io.Writer) (checkReport, error) {

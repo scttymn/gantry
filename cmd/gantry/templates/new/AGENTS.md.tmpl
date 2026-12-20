@@ -12,7 +12,7 @@ Use `bin/gantry`, which runs the CLI that matches `go.mod`. Ask the tools rather
 ```sh
 bin/gantry --help          # commands and generators
 bin/gantry check --rules   # the rules this version checks, with their guidance
-bin/gantry check --strict  # nonzero on a violation or stale generated Go: run it before you finish
+bin/gantry check --strict  # nonzero on a violation, advisory finding, or stale generated Go: run it before you finish
 bin/gantry check --generated  # the generated-file check alone; check --strict already runs it
 bin/gantry test            # the tests, in a throwaway copy (--changed: the packages your change affects)
 bin/gantry routes --json   # every route, from the app's router

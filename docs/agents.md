@@ -165,14 +165,15 @@ fixtures belong to the app; do not introduce a shared default production login.
 ```sh
 bin/gantry check --rules   # the installed rule catalog and guidance
 bin/gantry check           # violations, advisory findings, and stale generated Go (in container via Houston; --local for host tools)
-bin/gantry check --strict  # nonzero for violations, stale generated Go, or a failed scan
+bin/gantry check --strict  # nonzero for violations, advisory findings, stale generated Go, or a failed scan
 ```
 
 `bin/gantry dev` runs checks before starting Houston; findings do not block the
 server. For each finding, inspect the named file and use the recommended Gantry
-pattern when it applies. Review advisory findings even though they do not fail
-strict mode. Do not hide findings by disabling the panel or moving code beyond
-the scanner's reach.
+pattern when it applies. Both violations and advisory findings fail
+`check --strict`, so fix them or add a justified exception in
+`.gantry-check.json`. Do not hide findings by disabling the panel or moving
+code beyond the scanner's reach.
 
 Write no comments: an app has none, tests included, and `comments` fails
 `check --strict` on any but a tool's directives (`//go:`, sqlc's `-- name:`,
@@ -243,8 +244,8 @@ page cache's headers, and that no signed-in user's cached page is shown to
 anyone else. It is the app's `TestFeatures`, which `bin/gantry test` runs with
 the rest. It runs on the test stack, never against a deployed app: see
 [after a deploy](development.md#after-a-deploy).
-Report remaining advice and justified exceptions rather than equating a zero
-exit status with no findings. Use the app's existing tests and Gantry's `testkit`
+Report justified exceptions rather than equating a zero exit status with no
+departures. Use the app's existing tests and Gantry's `testkit`
 helpers where relevant: `Links`/`Crawl` for page assets and navigation,
 `Migrations` for schema changes, and test databases for persistence.
 

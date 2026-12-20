@@ -37,8 +37,9 @@ configuration. Adding a built-in entry automatically reaches all consumers.
    concrete bypass and the recommended implementation, including the cases where
    the recommendation does not apply.
 2. Implement a focused rule and add it to `DefaultRules()`. Prefer syntax or
-   framework metadata to text matching. Use advice when context is needed; do not
-   turn guesses into strict failures.
+   framework metadata to text matching. Use advice when context may justify an
+   exception (both violations and advice fail `check --strict` unless excepted);
+   do not add guesswork rules when reliable detection is unavailable.
 3. Test the bypass, recommended pattern, legitimate alternatives, source location
    and severity. Keep diagnostics deterministic and avoid network access or file
    mutation. Do not put secrets or entire source contents in a diagnostic.

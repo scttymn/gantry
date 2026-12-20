@@ -205,8 +205,10 @@ include its adoption path in the feature work:
 - Add a focused Strict rule for detectable bypasses, naming the built-in solution
   and the benefit it preserves. If detection would be unreliable, document that
   limitation and the appropriate measurement or review instead.
-- Test compliant apps, bypasses and legitimate alternatives. Make uncertain
-  recommendations advisory; reserve strict failures for clear violations.
+- Test compliant apps, bypasses and legitimate alternatives. Use advisory
+  severity when context may justify an exception (both violations and
+  advisories fail `check --strict` unless excepted), and reserve rules for
+  patterns that can be detected reliably.
 - Keep terminal and browser diagnostics on the shared rule registry, and document
   new failures in the release notes so apps can adopt upgrades deliberately.
 
