@@ -197,31 +197,343 @@ func TestNewAppDevelopmentDefaults(t *testing.T) {
 
 }
 
-func TestStrictAllowsAdvice(t *testing.T) {
+func TestStrictFailsOnAdvice(t *testing.T) {
+	fs, _, _, _, _, _ := checkFlags()
+	if got := fs.Lookup("strict").Usage; got != "fail on a violation or advisory finding" {
+		t.Errorf("--strict usage = %q, want %q", got, "fail on a violation or advisory finding")
+	}
+
+	var out, errOut bytes.Buffer
+	if code := run([]string{"check", "--strict"}, t.TempDir(), &out, &errOut); code != 0 || !strings.Contains(out.String(), "gantry check: 0 violation(s), 0 advisory finding(s)") {
+		t.Fatalf("clean --strict: exit %d\n%s%s", code, out.String(), errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"check", "--strict", "--json"}, t.TempDir(), &out, &errOut); code != 0 || strings.TrimSpace(out.String()) != `{"violations":0,"advisories":0,"findings":[]}` {
+		t.Fatalf("clean --strict --json: exit %d\n%s%s", code, out.String(), errOut.String())
+	}
+
 	root := t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "editor.js"), []byte(`document.querySelector('form')`), 0644); err != nil {
 		t.Fatal(err)
 	}
-	var out bytes.Buffer
-	if code := run([]string{"check", "--strict"}, root, &out, &out); code != 0 {
-		t.Fatal(code, out.String())
+
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"check", "--strict"}, root, &out, &errOut); code != 1 {
+		t.Errorf("advisory --strict: exit %d, want 1\n%s%s", code, out.String(), errOut.String())
 	}
-	if !strings.Contains(out.String(), "advice [form-scope]") {
-		t.Fatal(out.String())
+	if !strings.Contains(out.String(), "advice [form-scope]") || !strings.Contains(out.String(), "gantry check: 0 violation(s), 1 advisory finding(s)") {
+		t.Errorf("advisory --strict output:\n%s", out.String())
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"check"}, root, &out, &errOut); code != 0 {
+		t.Errorf("advisory plain check: exit %d, want 0\n%s%s", code, out.String(), errOut.String())
+	}
+	if !strings.Contains(out.String(), "advice [form-scope]") || !strings.Contains(out.String(), "gantry check: 0 violation(s), 1 advisory finding(s)") {
+		t.Errorf("advisory plain check output:\n%s", out.String())
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"check", "--strict", "--json"}, root, &out, &errOut); code != 1 {
+		t.Errorf("advisory --strict --json: exit %d, want 1\n%s%s", code, out.String(), errOut.String())
+	}
+	var report checkReport
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+		t.Fatalf("advisory --strict --json decode: %v\n%s", err, out.String())
+	}
+	if report.Violations != 0 || report.Advisories != 1 || len(report.Findings) != 1 || report.Findings[0].Rule != "form-scope" || report.Findings[0].Severity != "advice" {
+		t.Errorf("advisory --strict --json report = %+v", report)
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"check", "--json"}, root, &out, &errOut); code != 0 {
+		t.Errorf("advisory --json: exit %d, want 0\n%s%s", code, out.String(), errOut.String())
+	}
+
+	if err := os.WriteFile(filepath.Join(root, ".gantry-check.json"), []byte(`{"requireIssue":true,"exceptions":[{"rule":"form-scope","file":"editor.js","reason":"Standalone form page (#170)."}]}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"check", "--strict"}, root, &out, &errOut); code != 0 || !strings.Contains(out.String(), "gantry check: 0 violation(s), 0 advisory finding(s)") {
+		t.Errorf("excepted advisory --strict: exit %d\n%s%s", code, out.String(), errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"check", "--strict", "--json"}, root, &out, &errOut); code != 0 || strings.TrimSpace(out.String()) != `{"violations":0,"advisories":0,"findings":[]}` {
+		t.Errorf("excepted advisory --strict --json: exit %d\n%s%s", code, out.String(), errOut.String())
+	}
+
+	migRoot := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(migRoot, "db", "migrations"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(migRoot, "db", "migrations", "00001_init.sql"), []byte("-- +goose Up\nCREATE TABLE items (id integer);\n-- +goose Down\nDROP TABLE items;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"check", "--strict"}, migRoot, &out, &errOut); code != 1 || !strings.Contains(out.String(), "advice [migration-markers]") {
+		t.Errorf("migration-markers --strict: exit %d\n%s%s", code, out.String(), errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"check"}, migRoot, &out, &errOut); code != 0 {
+		t.Errorf("migration-markers plain check: exit %d\n%s%s", code, out.String(), errOut.String())
+	}
+	if err := os.WriteFile(filepath.Join(migRoot, ".gantry-check.json"), []byte(`{"requireIssue":true,"exceptions":[{"rule":"migration-markers","file":"db/migrations/00001_init.sql","reason":"Migrating markers in #170."}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"check", "--strict"}, migRoot, &out, &errOut); code != 0 || !strings.Contains(out.String(), "gantry check: 0 violation(s), 0 advisory finding(s)") {
+		t.Errorf("excepted migration-markers --strict: exit %d\n%s%s", code, out.String(), errOut.String())
+	}
+}
+
+func TestStrictLocalFailsOnAdvice(t *testing.T) {
+	made := "// Code generated by templ - DO NOT EDIT.\n\n// templ: version: " + pins.Templ + "\n\npackage posts\n"
+	root := t.TempDir()
+	for name, body := range map[string]string{
+		"sqlc.yaml":                "version: \"2\"\nsql:\n  - engine: sqlite\n    schema: db/schema.sql\n    queries: app/models/*.sql\n",
+		"app/posts/index.templ":    "package posts\n",
+		"app/posts/index_templ.go": made,
+		"editor.js":                `document.querySelector('form')`,
+	} {
+		p := filepath.Join(root, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	steps(t, "")
+	runQuietlyIn = func(dir, name string, args ...string) ([]byte, error) {
+		if name == "templ" {
+			return nil, os.WriteFile(filepath.Join(dir, "app", "posts", "index_templ.go"), []byte(made), 0o644)
+		}
+		return nil, nil
+	}
+
+	code, out, stderr := gantry(t, root, "check", "--strict", "--local")
+	if code != 1 {
+		t.Errorf("advisory --strict --local: exit %d, want 1\n%s%s", code, out, stderr)
+	}
+	for _, want := range []string{"advice [form-scope]", "gantry check: 0 violation(s), 1 advisory finding(s)", "gantry check: 0 stale generated file(s)"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("advisory --strict --local missing %q in\n%s", want, out)
+		}
+	}
+
+	if code, out, stderr := gantry(t, root, "check", "--local"); code != 0 || !strings.Contains(out, "advice [form-scope]") || !strings.Contains(out, "0 stale generated file(s)") {
+		t.Errorf("advisory --local: exit %d\n%s%s", code, out, stderr)
+	}
+	if code, out, stderr := gantry(t, root, "check", "--strict"); code != 1 || !strings.Contains(out, "advice [form-scope]") || !strings.Contains(out, "generated files were not checked") {
+		t.Errorf("advisory --strict with skipped generated check: exit %d\n%s%s", code, out, stderr)
+	}
+
+	if err := os.WriteFile(filepath.Join(root, ".gantry-check.json"), []byte(`{"requireIssue":true,"exceptions":[{"rule":"form-scope","file":"editor.js","reason":"Standalone form page (#170)."}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, stderr := gantry(t, root, "check", "--strict", "--local"); code != 0 || !strings.Contains(out, "0 violation(s), 0 advisory finding(s)") || !strings.Contains(out, "0 stale generated file(s)") {
+		t.Errorf("excepted advisory --strict --local: exit %d\n%s%s", code, out, stderr)
+	}
+
+	if err := os.WriteFile(filepath.Join(root, "app", "posts", "index_templ.go"), []byte(made+"// stale\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, stderr := gantry(t, root, "check", "--strict", "--local"); code != 1 || !strings.Contains(out, "1 stale generated file(s)") {
+		t.Errorf("stale generated --strict --local: exit %d\n%s%s", code, out, stderr)
+	}
+	if code, out, stderr := gantry(t, root, "check", "--local"); code != 1 || !strings.Contains(out, "1 stale generated file(s)") {
+		t.Errorf("stale generated --local: exit %d\n%s%s", code, out, stderr)
+	}
+}
+
+func TestStrictSurfacesGeneratedError(t *testing.T) {
+	made := "// Code generated by templ - DO NOT EDIT.\n\n// templ: version: " + pins.Templ + "\n\npackage posts\n"
+	cases := []struct {
+		name        string
+		findingFile string
+		findingBody string
+		wantFinding string
+		wantSummary string
+	}{
+		{
+			name:        "advisory",
+			findingFile: "editor.js",
+			findingBody: `document.querySelector('form')`,
+			wantFinding: "advice [form-scope]",
+			wantSummary: "gantry check: 0 violation(s), 1 advisory finding(s)",
+		},
+		{
+			name:        "violation",
+			findingFile: "app/editor.html",
+			findingBody: "<!doctype html>\n<script src=\"/menu-assets/editor.js?v=1\"></script>",
+			wantFinding: "error [asset-url]",
+			wantSummary: "gantry check: 1 violation(s), 0 advisory finding(s)",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			for name, body := range map[string]string{
+				"compose.yml":              "name: shop\nservices:\n  app:\n    build: { context: ., target: dev }\n",
+				"sqlc.yaml":                "version: \"2\"\nsql:\n  - engine: sqlite\n    schema: db/schema.sql\n    queries: app/models/*.sql\n",
+				"app/posts/index.templ":    "package posts\n",
+				"app/posts/index_templ.go": made,
+				tc.findingFile:             tc.findingBody,
+			} {
+				p := filepath.Join(root, filepath.FromSlash(name))
+				if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			t.Run("local tool error", func(t *testing.T) {
+				steps(t, "")
+				runQuietlyIn = func(dir, name string, args ...string) ([]byte, error) {
+					return []byte("templ parse error\n"), errors.New("exit status 1")
+				}
+
+				code, out, stderr := gantry(t, root, "check", "--strict", "--local")
+				if code != 1 {
+					t.Errorf("exit %d, want 1\nstdout:\n%s\nstderr:\n%s", code, out, stderr)
+				}
+				for _, want := range []string{tc.wantFinding, tc.wantSummary, "templ parse error"} {
+					if !strings.Contains(out, want) {
+						t.Errorf("stdout missing %q:\n%s", want, out)
+					}
+				}
+				if want := "gantry: templ generate failed in a copy of the app (exit status 1)"; !strings.Contains(stderr, want) {
+					t.Errorf("stderr = %q, want %q", stderr, want)
+				}
+			})
+
+			t.Run("container tool error", func(t *testing.T) {
+				steps(t, "")
+				runQuietlyIn = func(dir, name string, args ...string) ([]byte, error) {
+					return []byte("container templ error\n"), errors.New("exit status 1")
+				}
+
+				code, out, stderr := gantry(t, root, "check", "--strict")
+				if code != 1 {
+					t.Errorf("exit %d, want 1\nstdout:\n%s\nstderr:\n%s", code, out, stderr)
+				}
+				for _, want := range []string{tc.wantFinding, tc.wantSummary, "container templ error"} {
+					if !strings.Contains(out, want) {
+						t.Errorf("stdout missing %q:\n%s", want, out)
+					}
+				}
+				if want := "gantry: running templ generate in the app's container via houston exec failed (exit status 1)"; !strings.Contains(stderr, want) {
+					t.Errorf("stderr = %q, want %q", stderr, want)
+				}
+			})
+
+			t.Run("container interrupt", func(t *testing.T) {
+				steps(t, "")
+				wasNotify := notifyInterrupt
+				t.Cleanup(func() { notifyInterrupt = wasNotify })
+				var sigCh chan<- os.Signal
+				notifyInterrupt = func(c chan<- os.Signal) func() {
+					sigCh = c
+					return func() {}
+				}
+				runQuietlyIn = func(dir, name string, args ...string) ([]byte, error) {
+					sigCh <- os.Interrupt
+					return nil, errExit(130)
+				}
+
+				code, out, stderr := gantry(t, root, "check", "--strict")
+				if code != 1 {
+					t.Errorf("exit %d, want 1\nstdout:\n%s\nstderr:\n%s", code, out, stderr)
+				}
+				for _, want := range []string{tc.wantFinding, tc.wantSummary} {
+					if !strings.Contains(out, want) {
+						t.Errorf("stdout missing %q:\n%s", want, out)
+					}
+				}
+				if want := "gantry: interrupted"; !strings.Contains(stderr, want) {
+					t.Errorf("stderr = %q, want %q", stderr, want)
+				}
+			})
+
+			t.Run("stale generated", func(t *testing.T) {
+				steps(t, "")
+				runQuietlyIn = func(dir, name string, args ...string) ([]byte, error) {
+					if name == "templ" {
+						return nil, os.WriteFile(filepath.Join(dir, "app", "posts", "index_templ.go"), []byte(made+"// regenerated\n"), 0o644)
+					}
+					return nil, nil
+				}
+
+				code, out, stderr := gantry(t, root, "check", "--strict", "--local")
+				if code != 1 {
+					t.Errorf("exit %d, want 1\nstdout:\n%s\nstderr:\n%s", code, out, stderr)
+				}
+				for _, want := range []string{tc.wantFinding, tc.wantSummary, "gantry check: 1 stale generated file(s)"} {
+					if !strings.Contains(out, want) {
+						t.Errorf("stdout missing %q:\n%s", want, out)
+					}
+				}
+				if stderr != "" {
+					t.Errorf("stderr = %q, want empty", stderr)
+				}
+			})
+		})
 	}
 }
 
 func TestStaleExceptionIsAdvice(t *testing.T) {
 	root := t.TempDir()
-	if err := os.WriteFile(filepath.Join(root, ".gantry-check.json"), []byte(`{"exceptions":[{"rule":"asset-url","file":"app/gone.html","reason":"Deleted page."}]}`), 0644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, ".gantry-check.json"), []byte(`{"exceptions":[{"rule":"asset-url","file":"app/gone.html","reason":"Deleted page (#170)."}]}`), 0644); err != nil {
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
-	if code := run([]string{"check", "--strict"}, root, &out, &out); code != 0 {
-		t.Fatal(code, out.String())
+	if code := run([]string{"check"}, root, &out, &out); code != 0 {
+		t.Errorf("stale exception plain check: exit %d, want 0\n%s", code, out.String())
+	}
+	if !strings.Contains(out.String(), ".gantry-check.json: advice [stale-exception]: exception asset-url app/gone.html matched nothing") || !strings.Contains(out.String(), "0 violation(s), 1 advisory finding(s)") {
+		t.Errorf("stale exception plain check output:\n%s", out.String())
+	}
+	out.Reset()
+	if code := run([]string{"check", "--strict"}, root, &out, &out); code != 1 {
+		t.Errorf("stale exception --strict: exit %d, want 1\n%s", code, out.String())
 	}
 	if !strings.Contains(out.String(), ".gantry-check.json: advice [stale-exception]: exception asset-url app/gone.html matched nothing") {
-		t.Fatal(out.String())
+		t.Errorf("stale exception --strict output:\n%s", out.String())
+	}
+
+	reasonRoot := t.TempDir()
+	if err := os.WriteFile(filepath.Join(reasonRoot, "editor.js"), []byte(`document.querySelector('form')`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(reasonRoot, ".gantry-check.json"), []byte(`{"exceptions":[{"rule":"form-scope","file":"editor.js","reason":"Standalone form page."}]}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if code := run([]string{"check"}, reasonRoot, &out, &out); code != 0 {
+		t.Errorf("exception-reason plain check: exit %d, want 0\n%s", code, out.String())
+	}
+	if !strings.Contains(out.String(), ".gantry-check.json: advice [exception-reason]:") || !strings.Contains(out.String(), "0 violation(s), 1 advisory finding(s)") {
+		t.Errorf("exception-reason plain check output:\n%s", out.String())
+	}
+	out.Reset()
+	if code := run([]string{"check", "--strict"}, reasonRoot, &out, &out); code != 1 {
+		t.Errorf("exception-reason --strict: exit %d, want 1\n%s", code, out.String())
+	}
+	if !strings.Contains(out.String(), ".gantry-check.json: advice [exception-reason]:") {
+		t.Errorf("exception-reason --strict output:\n%s", out.String())
 	}
 }
 

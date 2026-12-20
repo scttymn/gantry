@@ -6,7 +6,7 @@ development features. This guide describes the checks currently implemented;
 
 `bin/gantry dev` runs the static Strict scan before starting Houston. Warnings
 do not block the server. Run `bin/gantry check` again after edits, or use
-`bin/gantry check --strict` in CI (exit 1 when unsuppressed violations are found; advice does not fail CI).
+`bin/gantry check --strict` in CI (exit 1 when unsuppressed violations or advisory findings are found).
 When the app has `sqlc.yaml`, `bin/gantry check` and `bin/gantry check --strict`
 also regenerate templ's and sqlc's Go in a copy of the app inside the app's
 container via Houston (`houston exec`) and fail when a generated file is
@@ -101,8 +101,10 @@ as proof. Checks run at startup, not continuously during Houston's rebuilds.
 
 <!-- /rules -->
 
-Strict mode fails on violations. Advisory findings require context and stay
-visible in both the terminal and browser without failing CI. The Go checks use
+Strict mode fails on both violations and advisory findings. Advisory findings
+require context—fix them when the pattern applies or add a documented
+exception in `.gantry-check.json`—and stay non-blocking during `bin/gantry dev`
+and plain `bin/gantry check`. The Go checks use
 syntax trees and imported package names, so import aliases work and comments
 are not treated as calls. Generated templ Go files are skipped, and test Go
 files by every rule but `comments`.
@@ -205,7 +207,7 @@ Strict findings. Its field names are stable:
 `findings` is in the order the text lists them, and empty, not null, when
 there are none. `line` is 0 for a finding about a file as a whole, and
 `severity` is `error` (a violation) or `advice`. With `--strict` it still exits
-1 on a violation, after printing. `check --rules --json` is the catalog: an
+1 on a violation or advisory finding, after printing. `check --rules --json` is the catalog: an
 array of objects with `id`, `severity`, `purpose` and `guidance`.
 
 For an intentional departure, add an exception to `.gantry-check.json` in the
@@ -224,23 +226,25 @@ project root. A new app has the file, with no exceptions:
 }
 ```
 
-Exceptions match exactly one file and rule, apply to terminal and browser
-checks, and require a reason. Wildcards, unknown rules, unknown config fields,
-empty reasons and an exception for `comments`, which takes none, are rejected. Keep exceptions narrow and review this file
+Exceptions match exactly one file and rule (violation or advisory), apply to
+terminal and browser checks, and require a reason. Wildcards, unknown rules,
+unknown config fields, empty reasons and an exception for `comments`, which
+takes none, are rejected. Keep exceptions narrow and review this file
 alongside code changes. They suppress all findings of that rule in the named
 file; line numbers are intentionally not used because edits move lines.
 
 An exception that suppresses nothing, because the file was fixed, moved or
 deleted, or an upgrade stopped the rule firing there, is reported as
-`stale-exception` advice on `.gantry-check.json`. Remove it: left in place, it
-would hide the next violation of that rule in that file. It is advice so that
-an upgrade doesn't fail CI.
+`stale-exception` advice on `.gantry-check.json` and fails `check --strict`.
+Remove it: left in place, it would hide a future finding of that rule in that
+file.
 
 A reason should point at where the exception was decided: an issue (`#123`) or
 a link to an issue or decision record (`https://...`). With
 `"requireIssue": true`, as a new app has, the scan fails on a reason without one. Without it, as
 in a file from before the setting existed, each such reason is reported as
-`exception-reason` advice instead.
+`exception-reason` advice instead, which still fails `check --strict` (while
+leaving `bin/gantry check` and `bin/gantry dev` non-blocking).
 
 ## Routes and the feature map
 
