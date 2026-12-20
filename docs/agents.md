@@ -145,13 +145,16 @@ bin/gantry exec templ generate
 ```
 
 Follow the app's existing generation workflow and do not edit generated Go
-instead of its `.sql` or `.templ` source: `bin/gantry check` generates it
-again in a copy of the app and fails on a difference, naming the source to
-edit, and on a generated file whose source is gone, which no generate
-deletes. `bin/gantry check --generated` is the same generated-file check on
-its own. It runs the `templ` and `sqlc` on the machine; run it with the
-versions the app's Dockerfile installs (the app's CI does), since a file
-another version made is reported as made by that version, not as an edit.
+instead of its `.sql` or `.templ` source: `bin/gantry check`,
+`bin/gantry check --strict`, and `bin/gantry check --generated` (the
+generated-file check on its own) run `templ` and `sqlc` inside the app's
+container via Houston by default, regenerating in a temporary copy without
+touching the working tree and failing on a difference (naming the source to
+edit), on a tool version mismatch, or on a generated file whose source is gone
+(which no generate deletes). They never use `templ` or `sqlc` from the host
+PATH unless you explicitly opt in with `--local` (`bin/gantry check --local`,
+`bin/gantry check --strict --local`, or `bin/gantry check --generated --local`),
+where host tools should match the versions the app's Dockerfile installs.
 Keep the Dockerfile's asset precompile step so tests and production use the
 optimized assets. Preserve the app's
 SQLite/upload volumes and apply schema changes through migrations. Development
@@ -161,7 +164,7 @@ fixtures belong to the app; do not introduce a shared default production login.
 
 ```sh
 bin/gantry check --rules   # the installed rule catalog and guidance
-bin/gantry check           # violations, advisory findings, and stale generated Go
+bin/gantry check           # violations, advisory findings, and stale generated Go (in container via Houston; --local for host tools)
 bin/gantry check --strict  # nonzero for violations, stale generated Go, or a failed scan
 ```
 

@@ -31,7 +31,7 @@ type command struct {
 }
 
 var commands = []command{
-	{name: "check", about: "development checks (no server needed)", flags: func() *flag.FlagSet { fs, _, _, _, _ := checkFlags(); return fs },
+	{name: "check", about: "development checks (no server needed)", flags: func() *flag.FlagSet { fs, _, _, _, _, _ := checkFlags(); return fs },
 		run: func(root string, args []string, out, _ io.Writer) error { return developmentCheck(root, args, out) }},
 	{name: "new", args: "NAME", flags: func() *flag.FlagSet { return new(newOptions).flags("NAME") }, run: newApp},
 	{name: "g resource", args: "[NAMESPACE/]TABLE FIELD:TYPE[:required]...", about: "a table, its model and its pages",
@@ -62,7 +62,7 @@ var commands = []command{
 	{name: "hooks", args: "install", about: "a git pre-push hook that runs check --strict and test", run: hooksCommand,
 		help: "Writes .githooks/pre-push, unless the app has one, and sets git config core.hooksPath .githooks. git push --no-verify skips it."},
 	{name: "dev", houston: true, run: func(root string, args []string, _, errOut io.Writer) error {
-		if err := developmentCheck(root, nil, errOut); err != nil {
+		if _, err := staticCheck(root, false, errOut); err != nil {
 			fmt.Fprintln(errOut, "gantry check:", err)
 		}
 		return houston(root, append([]string{"dev"}, args...), errOut)
