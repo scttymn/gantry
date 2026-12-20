@@ -216,8 +216,8 @@ func buildApp(t *testing.T, dir, engine string) {
 		}
 	}
 	var out strings.Builder
-	if err := generatedCheck(dir, &out); err != nil {
-		t.Errorf("check --generated: %v\n%s", err, out.String())
+	if err := generatedCheck(dir, true, &out); err != nil {
+		t.Errorf("check --generated --local: %v\n%s", err, out.String())
 	}
 }
 

@@ -4,33 +4,39 @@
 development features. This guide describes the checks currently implemented;
 `bin/gantry check --rules` lists their purposes and recommended fixes.
 
-`bin/gantry dev` checks the project before starting Houston. Warnings do not
-block the server. Run `bin/gantry check` again after edits, or use
+`bin/gantry dev` runs the static Strict scan before starting Houston. Warnings
+do not block the server. Run `bin/gantry check` again after edits, or use
 `bin/gantry check --strict` in CI (exit 1 when unsuppressed violations are found; advice does not fail CI).
-When the app has `sqlc.yaml`, `gantry check` and `gantry check --strict` also
-regenerate templ's and sqlc's Go in a copy of the app and fail when a
-generated file is missing, edited, left behind after its source is gone, or
-made by another tool version. If `templ` or `sqlc` is not on PATH, those
-commands say the generated files were not checked and leave the Strict scan
-result as it is. `bin/gantry check --generated` is that same generated-file
-check on its own, for callers that still pass the flag, and it fails when a
-needed generator is missing. Both run the `templ` and `sqlc` on the machine,
-which should be the versions the app's Dockerfile installs: a file another
-version made is reported as such. App CI copies those tools onto PATH before
-`check --strict`.
+When the app has `sqlc.yaml`, `bin/gantry check` and `bin/gantry check --strict`
+also regenerate templ's and sqlc's Go in a copy of the app inside the app's
+container via Houston (`houston exec`) and fail when a generated file is
+missing, edited, left behind after its source is gone, or made by another tool
+version. By default they never use `templ` or `sqlc` from the host PATH: if
+`compose.yml` or `houston` is unavailable, those commands say the generated
+files were not checked and leave the Strict scan result as it is.
+`bin/gantry check --generated` is that same generated-file check on its own,
+for callers that still pass the flag, and it fails when `compose.yml` or
+`houston` is missing. To run `templ` and `sqlc` from the host PATH on this
+machine instead, opt in explicitly with `--local` (`bin/gantry check --local`,
+`bin/gantry check --strict --local`, or `bin/gantry check --generated --local`);
+those host tools should match the versions the app's Dockerfile installs, and a
+file another version made is reported as such.
 
 Upgrading: this release builds with templ v0.3.1118, so an app's go.mod gets
 it too. Code an older templ made doesn't compile against it (it calls
 `templ.JoinURLErrs` and `templ.ResolveAttributeValue`, which are gone). Change
 the app's Dockerfile to `go install github.com/a-h/templ/cmd/templ@v0.3.1118`,
-then run `templ generate` and commit what it rewrites;
-`bin/gantry check` names any file still made by the old one.
+rebuild the dev image (restart `bin/gantry dev`), then run
+`bin/gantry exec templ generate` and commit what it rewrites; `bin/gantry check`
+names any file still made by the old one.
 
 The Strict scan reads local `.html`, `.templ`, `.js`, Go source and `.sql` files, without starting a
 server, executing JavaScript, or making network requests. The generated-file
-check copies the app and runs `templ` and `sqlc` in that copy. Both skip
-dependencies, built assets, Git metadata and test fixtures, and do not follow
-symlinks.
+check packs a copy of the app without its existing generated files and runs
+`templ` and `sqlc` in a temporary directory inside the app's container via
+Houston (or in a local temporary copy with `--local`), without modifying the
+working tree. Both skip dependencies, built assets, Git metadata and test
+fixtures, and do not follow symlinks.
 
 - **asset-url:** a literal local script or stylesheet URL can keep serving old
   code after a deployment. Use `assets.Path`, `assets.Styles.Tag`, or

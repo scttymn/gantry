@@ -10,13 +10,14 @@ import (
 
 var checkDevelopment = devcheck.Scan
 
-func checkFlags() (fs *flag.FlagSet, strict, rules, asJSON, generated *bool) {
+func checkFlags() (fs *flag.FlagSet, strict, rules, asJSON, generated, local *bool) {
 	fs = flagSet("check")
 	strict = fs.Bool("strict", false, "fail on a violation")
 	rules = fs.Bool("rules", false, "the rules, with their guidance")
 	asJSON = fs.Bool("json", false, "as JSON, with stable field names (docs/development.md)")
 	generated = fs.Bool("generated", false, "fail on generated Go (templ's, sqlc's) that isn't what its source makes")
-	return fs, strict, rules, asJSON, generated
+	local = fs.Bool("local", false, "on this machine, not in the app's container")
+	return fs, strict, rules, asJSON, generated, local
 }
 
 type checkReport struct {
@@ -43,15 +44,15 @@ type checkRule struct {
 }
 
 func developmentCheck(root string, args []string, out io.Writer) error {
-	fs, strict, rules, asJSON, generated := checkFlags()
+	fs, strict, rules, asJSON, generated, local := checkFlags()
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
-	if fs.NArg() > 0 || *strict && *rules || *generated && (*strict || *rules || *asJSON) {
+	if fs.NArg() > 0 || *strict && *rules || *generated && (*strict || *rules || *asJSON) || *local && (*rules || *asJSON) {
 		return usageError{}
 	}
 	if *generated {
-		return generatedCheck(root, out)
+		return generatedCheck(root, *local, out)
 	}
 	if *rules {
 		var list []checkRule
@@ -66,9 +67,28 @@ func developmentCheck(root string, args []string, out io.Writer) error {
 		}
 		return nil
 	}
-	warnings, err := checkDevelopment(root)
+	report, err := staticCheck(root, *asJSON, out)
 	if err != nil {
 		return err
+	}
+	var generatedErr error
+	if !*asJSON && hasSQLC(root) {
+		if err := generatedReady(root, *local); err != nil {
+			fmt.Fprintf(out, "gantry check: %v; generated files were not checked\n", err)
+		} else {
+			generatedErr = generatedCheck(root, *local, out)
+		}
+	}
+	if *strict && report.Violations > 0 {
+		return errExit(1)
+	}
+	return generatedErr
+}
+
+func staticCheck(root string, asJSON bool, out io.Writer) (checkReport, error) {
+	warnings, err := checkDevelopment(root)
+	if err != nil {
+		return checkReport{}, err
 	}
 	report := checkReport{Findings: []checkFinding{}}
 	for _, w := range warnings {
@@ -79,30 +99,19 @@ func developmentCheck(root string, args []string, out io.Writer) error {
 		}
 		report.Findings = append(report.Findings, checkFinding{w.File, w.Line, w.Rule, w.Severity, w.Message})
 	}
-	if *asJSON {
+	if asJSON {
 		if err := json.NewEncoder(out).Encode(report); err != nil {
-			return err
+			return checkReport{}, err
 		}
-	} else {
-		for _, f := range report.Findings {
-			location := f.File
-			if f.Line > 0 {
-				location = fmt.Sprintf("%s:%d", f.File, f.Line)
-			}
-			fmt.Fprintf(out, "%s: %s [%s]: %s\n", location, f.Severity, f.Rule, f.Message)
+		return report, nil
+	}
+	for _, f := range report.Findings {
+		location := f.File
+		if f.Line > 0 {
+			location = fmt.Sprintf("%s:%d", f.File, f.Line)
 		}
-		fmt.Fprintf(out, "gantry check: %d violation(s), %d advisory finding(s)\n", report.Violations, report.Advisories)
+		fmt.Fprintf(out, "%s: %s [%s]: %s\n", location, f.Severity, f.Rule, f.Message)
 	}
-	var generatedErr error
-	if !*asJSON && hasSQLC(root) {
-		if err := generatedToolsReady(root); err != nil {
-			fmt.Fprintf(out, "gantry check: %v; generated files were not checked\n", err)
-		} else {
-			generatedErr = generatedCheck(root, out)
-		}
-	}
-	if *strict && report.Violations > 0 {
-		return errExit(1)
-	}
-	return generatedErr
+	fmt.Fprintf(out, "gantry check: %d violation(s), %d advisory finding(s)\n", report.Violations, report.Advisories)
+	return report, nil
 }
