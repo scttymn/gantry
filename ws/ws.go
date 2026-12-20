@@ -15,6 +15,12 @@
 // The last line sends the room the latest board at most once a second,
 // however often it changes.
 //
+// Mount the socket on the Router. Handler's middleware leaves the upgrade
+// alone, and Proxies records the visitor's address, so ClientIP: web.ClientIP
+// is the address a trusted proxy named (CF-Connecting-IP behind Cloudflare).
+// A mux that skips Router.Handler never runs Proxies, and web.ClientIP is
+// then the proxy's own address.
+//
 // On Linux, macOS and FreeBSD one poller (epoll, kqueue) watches every plain
 // TCP socket and a few workers read and write them, so a socket costs no
 // goroutine; a socket elsewhere, or over TLS the server ends itself, has a
@@ -47,6 +53,9 @@ const (
 	defaultShutdownTimeout       = 5 * time.Second
 	roomShards                   = 64
 	wheelBuckets                 = 30
+	maxWheelScan                 = time.Second
+	minWheelTick                 = 10 * time.Millisecond
+	wheelChecksPerTimeout        = 4
 )
 
 // The errors AcceptWith and Client.Join return when a limit or Close turns
@@ -69,11 +78,13 @@ type Options struct {
 	SendBuffer int
 	// sockets the hub holds: 100,000; negative for no limit
 	MaxClients int
-	// sockets one address may hold: no limit
+	// sockets one address may hold: no limit when 0. 64 is typical behind
+	// a proxy. ClientIP names the address.
 	MaxClientsPerIP int
 	// ClientIP is the address MaxClientsPerIP counts a request under: the
 	// peer's when nil. Behind a proxy, as a deployed app is, every peer is
-	// the proxy: pass web.ClientIP.
+	// the proxy: pass web.ClientIP, and mount the socket on the Router so
+	// Proxies has recorded the visitor's address.
 	ClientIP func(*http.Request) string
 	// clients a room holds: no limit
 	MaxRoomClients int
@@ -1165,9 +1176,46 @@ func (h *Hub) wheelRemove(c *Client) {
 	h.wheelMu.Unlock()
 }
 
+func wheelScanPeriod(ping, pongTimeout, writeTimeout time.Duration) time.Duration {
+	scan := maxWheelScan
+	for _, d := range []time.Duration{ping, pongTimeout, writeTimeout} {
+		if d <= 0 {
+			continue
+		}
+		part := d / wheelChecksPerTimeout
+		if part < minWheelTick {
+			part = minWheelTick
+		}
+		if part < scan {
+			scan = part
+		}
+	}
+	return scan
+}
+
+func wheelTickAndStride(scan time.Duration) (time.Duration, int) {
+	tick := scan / wheelBuckets
+	stride := 1
+	if tick < minWheelTick {
+		tick = minWheelTick
+		stride = int((int64(wheelBuckets)*int64(tick) + int64(scan) - 1) / int64(scan))
+		if stride < 1 {
+			stride = 1
+		}
+		if stride > wheelBuckets {
+			stride = wheelBuckets
+		}
+	}
+	if tick <= 0 {
+		tick = minWheelTick
+	}
+	return tick, stride
+}
+
 func (h *Hub) wheelLoop() {
 	defer h.bgWg.Done()
-	ticker := time.NewTicker(time.Second)
+	tick, stride := wheelTickAndStride(wheelScanPeriod(h.o.Ping, h.o.PongTimeout, h.o.WriteTimeout))
+	ticker := time.NewTicker(tick)
 	defer ticker.Stop()
 	bucket := 0
 	pingFrame := newControlFrame(OpPing, staticPingFrame)
@@ -1181,40 +1229,42 @@ func (h *Hub) wheelLoop() {
 			pingNs := int64(h.o.Ping)
 			pongTimeoutNs := int64(h.o.PongTimeout)
 
-			h.wheelMu.Lock()
-			var list []*Client
-			b := h.wheel[bucket]
-			if len(b) > 0 {
-				list = make([]*Client, 0, len(b))
-				for c := range b {
-					list = append(list, c)
-				}
-			}
-			h.wheelMu.Unlock()
-
-			for _, c := range list {
-				ws := c.writeSince.Load()
-				if ws > 0 && nowNs-ws > writeTimeoutNs {
-					go c.finalizeClose(StatusGoingAway, "write timeout", true)
-					continue
-				}
-				if pingNs <= 0 {
-					continue
-				}
-				ps := c.pingSentNs.Load()
-				if ps > 0 {
-					if nowNs-ps > pongTimeoutNs {
-						go c.finalizeClose(StatusGoingAway, "ping timeout", true)
+			for i := 0; i < stride; i++ {
+				h.wheelMu.Lock()
+				var list []*Client
+				b := h.wheel[bucket]
+				if len(b) > 0 {
+					list = make([]*Client, 0, len(b))
+					for c := range b {
+						list = append(list, c)
 					}
-					continue
 				}
-				lr := c.lastRecvNs.Load()
-				if nowNs-lr >= pingNs {
-					c.pingSentNs.Store(nowNs)
-					c.enqueue(pingFrame, false)
+				h.wheelMu.Unlock()
+
+				for _, c := range list {
+					ws := c.writeSince.Load()
+					if ws > 0 && nowNs-ws > writeTimeoutNs {
+						go c.finalizeClose(StatusGoingAway, "write timeout", true)
+						continue
+					}
+					if pingNs <= 0 {
+						continue
+					}
+					ps := c.pingSentNs.Load()
+					if ps > 0 {
+						if nowNs-ps > pongTimeoutNs {
+							go c.finalizeClose(StatusGoingAway, "ping timeout", true)
+						}
+						continue
+					}
+					lr := c.lastRecvNs.Load()
+					if nowNs-lr >= pingNs {
+						c.pingSentNs.Store(nowNs)
+						c.enqueue(pingFrame, false)
+					}
 				}
+				bucket = (bucket + 1) % wheelBuckets
 			}
-			bucket = (bucket + 1) % wheelBuckets
 		}
 	}
 }

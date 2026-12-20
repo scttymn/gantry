@@ -1778,3 +1778,77 @@ func TestCloseRoomThenHubCloseDeliversQueuedMessages(t *testing.T) {
 		t.Fatalf("OnLeave count = %d, want 1", got)
 	}
 }
+
+func TestMaxClientsPerIP(t *testing.T) {
+	serve := func(t *testing.T, limit int) (*Hub, *httptest.Server) {
+		t.Helper()
+		hub := New(Options{
+			MaxClientsPerIP:    limit,
+			DisableCompression: true,
+			Ping:               -1,
+			ClientIP: func(r *http.Request) string {
+				if ip := r.Header.Get("X-Real-IP"); ip != "" {
+					return ip
+				}
+				return "127.0.0.1"
+			},
+		})
+		t.Cleanup(hub.Close)
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = hub.Accept(w, r, "", "", Handler{})
+		}))
+		t.Cleanup(srv.Close)
+		return hub, srv
+	}
+	dial := func(t *testing.T, srv *httptest.Server, ip string) (*Conn, error) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		h := http.Header{}
+		h.Set("X-Real-IP", ip)
+		return Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/", &DialOptions{HTTPHeader: h})
+	}
+	mustDial := func(t *testing.T, srv *httptest.Server, ip string) *Conn {
+		t.Helper()
+		c, err := dial(t, srv, ip)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = c.Close(StatusNormalClosure, "") })
+		return c
+	}
+
+	t.Run("default", func(t *testing.T) {
+		_, srv := serve(t, 0)
+		for range 65 {
+			mustDial(t, srv, "203.0.113.9")
+		}
+	})
+
+	t.Run("custom", func(t *testing.T) {
+		hub, srv := serve(t, 2)
+		c1 := mustDial(t, srv, "203.0.113.9")
+		mustDial(t, srv, "203.0.113.9")
+		if _, err := dial(t, srv, "203.0.113.9"); refusedWith(err) != http.StatusTooManyRequests {
+			t.Fatalf("third socket from one IP: %v", err)
+		}
+		mustDial(t, srv, "203.0.113.10")
+		_ = c1.Close(StatusNormalClosure, "")
+		deadline := time.Now().Add(2 * time.Second)
+		for hub.TotalClients() != 2 && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		mustDial(t, srv, "203.0.113.9")
+	})
+
+	t.Run("64", func(t *testing.T) {
+		_, srv := serve(t, 64)
+		for range 64 {
+			mustDial(t, srv, "203.0.113.9")
+		}
+		if _, err := dial(t, srv, "203.0.113.9"); refusedWith(err) != http.StatusTooManyRequests {
+			t.Fatalf("65th socket: %v", err)
+		}
+		mustDial(t, srv, "203.0.113.10")
+	})
+}

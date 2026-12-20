@@ -13,8 +13,8 @@ import (
 // (Rails' structure.sql), which needs pg_dump installed. An app writes it to
 // db/schema.sql after migrating (as Rails keeps schema.rb), and sqlc reads
 // that, rather than replaying every migration. Tables named in skip (the
-// migrations' version tables) are left out, with the table+"_goose" that
-// Migrate keeps of each from goose, and so are gantry's own
+// migrations' version tables) are left out, with the table+"_goose" a
+// v0.19.0 database may still have, and so are gantry's own
 // (gantry_settings, where sign keeps its key), which aren't the app's.
 func (d *DB) Schema(ctx context.Context, skip ...string) (string, error) {
 	if d.Engine == Postgres {

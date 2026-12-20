@@ -26,6 +26,24 @@ from any other before the app sees them.
 Secure cookies, generated URLs, HSTS and per-address rate limits (sign-in,
 emailed codes) all rest on them.
 
+Mount a WebSocket on the router, the same way as any other route. The
+upgrade then runs `rt.Proxies`, and `web.ClientIP` is the visitor's address:
+
+```go
+rt.Proxies.ClientIP = "CF-Connecting-IP"
+hub := ws.New(ws.Options{ClientIP: web.ClientIP, MaxClientsPerIP: 64})
+rt.Handle("GET /ws/rooms/{code}", func(w http.ResponseWriter, r *http.Request) error {
+	_ = hub.Accept(w, r, "room:"+r.PathValue("code"), "", ws.Handler{})
+	return nil
+})
+```
+
+`MaxClientsPerIP` is the per-address socket limit. Zero, the default, is no
+limit. 64 is a typical value behind a proxy.
+
+A mux that skips `rt.Handler()` never runs `rt.Proxies`. `web.ClientIP` is
+then the proxy's address, and `MaxClientsPerIP` counts every visitor as one.
+
 With nothing set, the trusted proxies are `web.PrivateNetworks`: anything
 that reaches the app from a loopback, private or link-local address, as Rails
 does. Houston puts an app behind its proxy on a private network, so that's
