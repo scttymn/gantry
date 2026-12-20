@@ -4,7 +4,7 @@ go 1.27.5
 
 require (
 	github.com/a-h/templ v0.3.1118
-	github.com/scttymn/gantry v0.19.1
+	github.com/scttymn/gantry v0.19.2
 )
 
 require (
