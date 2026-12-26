@@ -1,6 +1,7 @@
 package gantry_test
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -233,15 +234,24 @@ func TestCIPlansInEveryJob(t *testing.T) {
 		t.Fatal(err)
 	}
 	type step struct {
-		Name, ID, If, Run, Shell string
-		Env                      map[string]string
+		Name, ID, Run, Shell, Uses string
+		If                         *string
+		Env                        map[string]string
+		With                       map[string]any
+		ContinueOnError            any `yaml:"continue-on-error"`
+	}
+	type ciJob struct {
+		Name            string            `yaml:"name"`
+		RunsOn          string            `yaml:"runs-on"`
+		TimeoutMinutes  int               `yaml:"timeout-minutes"`
+		Needs           any               `yaml:"needs"`
+		If              string            `yaml:"if"`
+		ContinueOnError any               `yaml:"continue-on-error"`
+		Outputs         map[string]string `yaml:"outputs"`
+		Steps           []step            `yaml:"steps"`
 	}
 	var workflow struct {
-		Jobs map[string]struct {
-			Needs any
-			If    string
-			Steps []step
-		}
+		Jobs map[string]ciJob `yaml:"jobs"`
 	}
 	if err := yaml.Unmarshal(raw, &workflow); err != nil {
 		t.Fatal(err)
@@ -249,30 +259,301 @@ func TestCIPlansInEveryJob(t *testing.T) {
 	if len(workflow.Jobs) == 0 {
 		t.Fatal("ci.yml has no jobs")
 	}
-	for name, job := range workflow.Jobs {
-		if job.Needs != nil || strings.Contains(job.If, "needs.") {
-			t.Errorf("job %s needs another job: a skipped job passes, so it plans for itself", name)
+
+	stripExpr := func(s string) string {
+		s = strings.TrimSpace(s)
+		if inner, ok := strings.CutPrefix(s, "${{"); ok {
+			if inner, ok := strings.CutSuffix(inner, "}}"); ok {
+				return strings.TrimSpace(inner)
+			}
 		}
-		plan := slices.IndexFunc(job.Steps, func(s step) bool { return s.ID == "plan" })
+		return s
+	}
+	needsList := func(raw any) []string {
+		switch v := raw.(type) {
+		case nil:
+			return nil
+		case string:
+			return []string{v}
+		case []any:
+			out := make([]string, 0, len(v))
+			for _, item := range v {
+				if s, ok := item.(string); ok {
+					out = append(out, s)
+				}
+			}
+			return out
+		default:
+			return []string{"<invalid>"}
+		}
+	}
+	stepIf := func(s step) string {
+		if s.If == nil {
+			return ""
+		}
+		return *s.If
+	}
+	stepUsesPlan := func(s step) bool {
+		if strings.Contains(stepIf(s), "steps.plan.") || strings.Contains(s.Run, "steps.plan.") {
+			return true
+		}
+		for _, v := range s.Env {
+			if strings.Contains(v, "steps.plan.") {
+				return true
+			}
+		}
+		return false
+	}
+	hasContinueOnError := func(v any) bool {
+		if v == nil {
+			return false
+		}
+		b, ok := v.(bool)
+		return !ok || b
+	}
+	const wantPlanBase = `${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || '' }}`
+	planResultExpr := regexp.MustCompile(`\$\{\{\s*needs\.plan\.result\s*\}\}`)
+	fakeGoBin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(fakeGoBin, "go"), []byte("#!/bin/sh\nprintf '%s\\n' \"$@\" >\"$FAKE_GO_ARGS\"\nprintf 'need_ws=true\\n'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	checkPlanStep := func(name string, steps []step) int {
+		plan := slices.IndexFunc(steps, func(s step) bool { return s.ID == "plan" })
 		if plan < 0 {
 			t.Errorf("job %s has no step with id plan", name)
-			continue
+			return -1
 		}
-		p := job.Steps[plan]
+		p := steps[plan]
 		if p.Name != "Plan" || p.Shell != "bash" || !strings.Contains(p.Run, "./internal/ciplan/cmd/ciplan") {
 			t.Errorf("job %s's plan step: name %q, shell %q; want Plan, bash (-o pipefail), running ciplan", name, p.Name, p.Shell)
 		}
-		for i, s := range job.Steps {
-			uses := s.If + s.Run
-			for _, v := range s.Env {
-				uses += v
+		if p.If != nil {
+			t.Errorf("job %s's plan step sets if %q: planning must not be conditional", name, *p.If)
+		}
+		if hasContinueOnError(p.ContinueOnError) {
+			t.Errorf("job %s's plan step sets continue-on-error: a planning failure must fail the job", name)
+		}
+		if got := p.Env["BASE"]; got != wantPlanBase {
+			t.Errorf("job %s's plan step env BASE is %q, want %q", name, got, wantPlanBase)
+		}
+		if !strings.Contains(p.Run, `-base "$BASE"`) || !strings.Contains(p.Run, "-full") {
+			t.Errorf("job %s's plan step must include both -base \"$BASE\" and -full branches:\n%s", name, p.Run)
+		}
+		if p.Shell == "bash" {
+			for _, c := range []struct {
+				base string
+				full bool
+			}{
+				{base: "origin/main", full: false},
+				{base: "", full: true},
+			} {
+				dir := t.TempDir()
+				argsFile := filepath.Join(dir, "go.args")
+				ghOut := filepath.Join(dir, "github_output")
+				cmd := exec.Command("bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", p.Run)
+				cmd.Dir = dir
+				cmd.Env = []string{
+					"PATH=" + fakeGoBin + string(os.PathListSeparator) + os.Getenv("PATH"),
+					"RUNNER_TEMP=" + dir,
+					"GITHUB_OUTPUT=" + ghOut,
+					"FAKE_GO_ARGS=" + argsFile,
+					"BASE=" + c.base,
+				}
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Errorf("job %s's plan step with BASE=%q failed: %v\n%s", name, c.base, err, out)
+					continue
+				}
+				rawArgs, err := os.ReadFile(argsFile)
+				if err != nil {
+					t.Errorf("job %s's plan step with BASE=%q did not invoke go: %v", name, c.base, err)
+					continue
+				}
+				gotArgs := strings.Split(strings.TrimSpace(string(rawArgs)), "\n")
+				hasBase := false
+				for i := 0; i+1 < len(gotArgs); i++ {
+					if gotArgs[i] == "-base" && gotArgs[i+1] == c.base {
+						hasBase = true
+					}
+				}
+				hasFull := slices.Contains(gotArgs, "-full")
+				if !slices.Contains(gotArgs, "./internal/ciplan/cmd/ciplan") {
+					t.Errorf("job %s's plan step with BASE=%q ran %q, want ./internal/ciplan/cmd/ciplan", name, c.base, gotArgs)
+				}
+				if c.full && (!hasFull || slices.Contains(gotArgs, "-base")) {
+					t.Errorf("job %s's plan step with empty BASE ran %q, want -full without -base", name, gotArgs)
+				}
+				if !c.full && (!hasBase || hasFull) {
+					t.Errorf("job %s's plan step with BASE=%q ran %q, want -base %q without -full", name, c.base, gotArgs, c.base)
+				}
+				outBytes, err := os.ReadFile(ghOut)
+				if err != nil || !strings.Contains(string(outBytes), "need_ws=true") {
+					t.Errorf("job %s's plan step with BASE=%q did not write plan outputs to GITHUB_OUTPUT", name, c.base)
+				}
 			}
-			if i < plan && strings.Contains(uses, "steps.plan.") {
+		}
+		for i, s := range steps {
+			if i != plan && (s.ID == "plan" || s.Name == "Plan") {
+				t.Errorf("job %s has a second plan step %q", name, s.Name)
+			}
+			if i < plan && stepUsesPlan(s) {
 				t.Errorf("job %s's step %q reads the plan before it's made", name, s.Name)
 			}
 			if strings.Contains(s.Run, "GITHUB_OUTPUT") && strings.Contains(s.Run, "|") {
 				t.Errorf("job %s's step %q pipes into its outputs: a pipe's status is its last command's", name, s.Name)
 			}
+		}
+		return plan
+	}
+	failsUnlessPlanSucceeded := func(s step) bool {
+		if stripExpr(stepIf(s)) != "needs.plan.result != 'success'" {
+			return false
+		}
+		if s.Uses != "" || strings.TrimSpace(s.Run) == "" || hasContinueOnError(s.ContinueOnError) {
+			return false
+		}
+		var shell string
+		var args []string
+		switch s.Shell {
+		case "", "bash":
+			shell, args = "bash", []string{"--noprofile", "--norc", "-eo", "pipefail", "-c"}
+		case "sh":
+			shell, args = "sh", []string{"-e", "-c"}
+		default:
+			return false
+		}
+		dir := t.TempDir()
+		for _, result := range []string{"failure", "cancelled", "skipped"} {
+			script := planResultExpr.ReplaceAllString(s.Run, result)
+			cmd := exec.Command(shell, append(slices.Clone(args), script)...)
+			cmd.Dir = dir
+			env := []string{"PATH=" + os.Getenv("PATH")}
+			for k, v := range s.Env {
+				env = append(env, k+"="+planResultExpr.ReplaceAllString(v, result))
+			}
+			cmd.Env = env
+			var exitErr *exec.ExitError
+			if err := cmd.Run(); !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+				return false
+			}
+		}
+		return true
+	}
+
+	for name, job := range workflow.Jobs {
+		if strings.TrimSpace(job.Name) != "" {
+			t.Errorf("job %s sets name %q: omit job-level name so the check name stays %q", name, job.Name, name)
+		}
+	}
+
+	planJob, ok := workflow.Jobs["plan"]
+	if !ok {
+		t.Errorf("ci.yml has no plan job")
+	} else {
+		if planJob.RunsOn != "ubuntu-24.04" {
+			t.Errorf("job plan runs-on %q, want ubuntu-24.04", planJob.RunsOn)
+		}
+		if planJob.Needs != nil || strings.TrimSpace(planJob.If) != "" {
+			t.Errorf("job plan has needs %v or if %q: plan must never be skipped", planJob.Needs, planJob.If)
+		}
+		if hasContinueOnError(planJob.ContinueOnError) {
+			t.Errorf("job plan sets continue-on-error: plan failures must not appear as success")
+		}
+		planIdx := checkPlanStep("plan", planJob.Steps)
+		checkoutIdx := slices.IndexFunc(planJob.Steps, func(s step) bool {
+			if !strings.HasPrefix(s.Uses, "actions/checkout@") {
+				return false
+			}
+			depth, ok := s.With["fetch-depth"]
+			return ok && (depth == 0 || depth == "0")
+		})
+		if checkoutIdx < 0 || (planIdx >= 0 && checkoutIdx >= planIdx) {
+			t.Errorf("job plan must check out with fetch-depth: 0 before running ciplan")
+		}
+		if strings.TrimSpace(planJob.Outputs["need_ws"]) != "${{ steps.plan.outputs.need_ws }}" {
+			t.Errorf("job plan output need_ws is %q, want ${{ steps.plan.outputs.need_ws }}", planJob.Outputs["need_ws"])
+		}
+	}
+
+	gatedWS := map[string]struct {
+		runsOn     string
+		minTimeout int
+	}{
+		"ws-macos": {runsOn: "macos-26", minTimeout: 45},
+		"autobahn": {runsOn: "ubuntu-24.04", minTimeout: 30},
+	}
+	for name, want := range gatedWS {
+		job, ok := workflow.Jobs[name]
+		if !ok {
+			t.Errorf("ci.yml has no %s job", name)
+			continue
+		}
+		if got := needsList(job.Needs); !slices.Equal(got, []string{"plan"}) {
+			t.Errorf("job %s needs %v, want [plan]", name, got)
+		}
+		if got := stripExpr(job.If); got != "needs.plan.outputs.need_ws == 'true'" {
+			t.Errorf("job %s if is %q, want needs.plan.outputs.need_ws == 'true'", name, job.If)
+		}
+		if job.RunsOn != want.runsOn {
+			t.Errorf("job %s runs-on %q, want %q", name, job.RunsOn, want.runsOn)
+		}
+		if job.TimeoutMinutes < want.minTimeout {
+			t.Errorf("job %s timeout-minutes is %d, want >= %d", name, job.TimeoutMinutes, want.minTimeout)
+		}
+		for _, s := range job.Steps {
+			if s.ID == "plan" || s.Name == "Plan" {
+				t.Errorf("job %s has its own plan step; it should rely on the plan job", name)
+			}
+			if stepUsesPlan(s) {
+				t.Errorf("job %s step %q references steps.plan after removing its plan step", name, s.Name)
+			}
+			if name == "autobahn" && strings.HasPrefix(s.Uses, "actions/upload-artifact@") {
+				if got := stripExpr(stepIf(s)); got != "failure()" {
+					t.Errorf("job autobahn upload step if is %q, want failure()", stepIf(s))
+				}
+			}
+		}
+	}
+
+	required := []string{"test", "check", "release-build"}
+	for _, name := range required {
+		job, ok := workflow.Jobs[name]
+		if !ok {
+			t.Errorf("ci.yml has no required job %s", name)
+			continue
+		}
+		if !slices.Contains(needsList(job.Needs), "plan") {
+			t.Errorf("required job %s must need plan so a plan failure fails it", name)
+		}
+	}
+
+	const wantRequiredIf = "!cancelled() || needs.plan.result != 'success'"
+	for name, job := range workflow.Jobs {
+		if name == "plan" {
+			continue
+		}
+		if _, gated := gatedWS[name]; gated {
+			continue
+		}
+		if hasContinueOnError(job.ContinueOnError) {
+			t.Errorf("job %s sets continue-on-error: a required job must not swallow failures", name)
+		}
+		planIdx := checkPlanStep(name, job.Steps)
+		needs := needsList(job.Needs)
+		if len(needs) == 0 {
+			if strings.TrimSpace(job.If) != "" {
+				t.Errorf("job %s has if %q without gating approval: a skipped required check passes", name, job.If)
+			}
+			continue
+		}
+		if !slices.Equal(needs, []string{"plan"}) {
+			t.Errorf("job %s needs %v: only plan may be needed so no other failure skips it", name, needs)
+		}
+		if got := stripExpr(job.If); got != wantRequiredIf {
+			t.Errorf("job %s needs plan with if %q: must be ${{ %s }} so superseded runs cancel once plan succeeds while a failed or cancelled plan does not skip it", name, job.If, wantRequiredIf)
+		}
+		guardIdx := slices.IndexFunc(job.Steps, failsUnlessPlanSucceeded)
+		if guardIdx < 0 || (planIdx >= 0 && guardIdx >= planIdx) {
+			t.Errorf("job %s needs plan without an early step that fails unless needs.plan.result == 'success'", name)
 		}
 	}
 }
