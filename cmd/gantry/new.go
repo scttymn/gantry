@@ -55,7 +55,7 @@ type NewApp struct {
 	DevWork string
 }
 
-const latestRelease = "v0.19.3"
+const latestRelease = "v0.20.0"
 
 var releaseVersion string
 
