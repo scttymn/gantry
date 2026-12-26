@@ -65,6 +65,7 @@ func TestBinCIRunsTheCIWorkflow(t *testing.T) {
 		"ws's other systems":     `for goos in ([\w ]+); do`,
 		"ws's macOS tests":       `go test -race (\./ws/\S+)`,
 		"Autobahn's script":      `ws/internal/autobahn/run\.sh`,
+		"JS tests":               `node --test assets/js/ws\.test\.mjs`,
 	} {
 		found := regexp.MustCompile(re).FindAllStringSubmatch(workflow, -1)
 		if len(found) == 0 {
@@ -135,8 +136,9 @@ func binCIWith(t *testing.T, args, env []string, without ...string) (string, []s
 		"git":       "#!/bin/sh\ncase \"$1\" in rev-parse) echo \"$PWD/.git\" ;; *) printf 'bin/ci\\0' ;; esac\n",
 		"curl":      "#!/bin/sh\nwhile [ $# -gt 0 ]; do case \"$1\" in -o) : >\"$2\"; shift ;; esac; shift; done\n",
 		"sha256sum": "#!/bin/sh\nprintf '" + pins.TLASHA256 + "  %s\\n' \"$1\"\n",
+		"node":      "#!/bin/sh\necho \"node $*\" >>\"$FAKE_DOCKER_LOG\"\n",
 	}
-	for _, tool := range []string{"docker", "df", "git", "jq", "curl", "sha256sum", "bash", "sh", "awk", "basename", "cat", "cut", "dirname", "du", "mkdir", "mktemp", "mv", "rm", "seq", "sleep", "timeout", "tr", "uname"} {
+	for _, tool := range []string{"docker", "df", "git", "jq", "curl", "sha256sum", "node", "bash", "sh", "awk", "basename", "cat", "cut", "dirname", "du", "mkdir", "mktemp", "mv", "rm", "seq", "sleep", "timeout", "tr", "uname"} {
 		if slices.Contains(without, tool) {
 			continue
 		}
@@ -191,13 +193,24 @@ func TestBinCIRunsCIPlansPlan(t *testing.T) {
 					t.Errorf("bin/ci didn't run the plan's %q:\n%s", want, out)
 				}
 			}
-			for _, never := range []string{"go test ./...", "FuzzSignVerify", "go mod tidy", "govulncheck"} {
+			for _, never := range []string{"go test ./...", "FuzzSignVerify", "go mod tidy", "govulncheck", "node --test"} {
 				if got := called(calls, never); len(got) > 0 {
 					t.Errorf("bin/ci ran %q, which the plan hasn't: %q", never, got)
 				}
 			}
 		})
 	}
+
+	t.Run("JS tests when NeedJS is set", func(t *testing.T) {
+		jsPlan := writePlan(t, ciplan.Result{NeedJS: true})
+		out, calls, err := binCIWith(t, []string{"--fast", "--changed"}, []string{"FAKE_PLAN=" + jsPlan})
+		if err != nil {
+			t.Fatalf("bin/ci: %v\n%s", err, out)
+		}
+		if len(called(calls, "node --test assets/js/ws.test.mjs")) != 1 {
+			t.Errorf("bin/ci didn't run JS tests: %q\n%s", calls, out)
+		}
+	})
 }
 
 func TestBinCIStopsWithoutAPlan(t *testing.T) {

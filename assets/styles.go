@@ -63,7 +63,7 @@ func (a *Assets) bundle(names []string) (*Styles, int) {
 	s := &Styles{body: []byte(b.String())}
 	sum := sha256.Sum256(s.body)
 	s.hash = "sha256-" + base64.StdEncoding.EncodeToString(sum[:])
-	f := a.digestBytes("styles.css", s.body)
+	f := digestBytes("styles.css", s.body)
 	f.digested = "styles-" + hex.EncodeToString(sum[:])[:8] + ".css"
 	a.byDigest[f.digested] = f
 	s.path = "/assets/" + f.digested

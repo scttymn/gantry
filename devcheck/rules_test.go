@@ -1032,3 +1032,90 @@ func (c Controller) Update(w http.ResponseWriter, r *http.Request) error {
 		t.Fatalf("got %v, want %v", at, want)
 	}
 }
+
+func TestGantryWebSocketNeedsNoExceptions(t *testing.T) {
+	root := t.TempDir()
+	put(t, root, "go.mod", "module example.com/shop\n\ngo 1.27\n")
+	put(t, root, "assets/assets.go", `package assets
+
+import (
+	"embed"
+
+	gantry "github.com/scttymn/gantry/assets"
+)
+
+//go:embed css js public all:built
+var files embed.FS
+
+var All = gantry.MustNew(files)
+
+var ImportMap = All.ImportMap(
+	gantry.Pin("application", "application.js"),
+	gantry.PinGantry(),
+	gantry.PinAll("controllers"),
+	gantry.PinVendor("vendor"),
+)
+`)
+	put(t, root, "assets/js/application.js", `import "@hotwired/turbo"
+import "@gantry/ws"
+import { Application } from "@hotwired/stimulus"
+
+Application.start()
+`)
+	put(t, root, "assets/js/controllers/room_controller.js", `import { Controller } from "@hotwired/stimulus"
+import { connectWebSocket } from "@gantry/ws"
+
+export default class extends Controller {
+  static values = { url: String }
+
+  connect() {
+    this.socket = connectWebSocket(this.urlValue, {
+      terminalCodes: [1008, 4403, 4404],
+      pauseWhenHiddenMs: 60000,
+      onOpen: (isReconnect) => {
+        if (isReconnect) this.socket.send({ type: "sync" })
+      },
+      onMessage: (event) => {
+        this.element.textContent = event.data
+      },
+    })
+  }
+
+  disconnect() {
+    this.socket?.close()
+    this.socket = null
+  }
+}
+`)
+	put(t, root, "assets/js/controllers/stream_controller.js", `import { Controller } from "@hotwired/stimulus"
+import { connectTurboStream } from "@gantry/ws"
+
+export default class extends Controller {
+  static values = { url: String }
+
+  connect() {
+    this.stream = connectTurboStream(this.urlValue)
+  }
+
+  disconnect() {
+    this.stream?.close()
+    this.stream = null
+  }
+}
+`)
+	put(t, root, "app/dashboard/show.templ", `package dashboard
+
+import "github.com/scttymn/gantry/turbo"
+
+templ show() {
+	@turbo.WebSocketSource("/ws/resources")
+}
+`)
+	got, err := Scan(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("expected zero Strict findings without exceptions, got %+v", got)
+	}
+}

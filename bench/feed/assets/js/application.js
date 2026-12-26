@@ -1,4 +1,5 @@
 import "@hotwired/turbo"
+import "@gantry/ws"
 import { Application } from "@hotwired/stimulus"
 
 const application = Application.start()

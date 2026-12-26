@@ -75,8 +75,14 @@ func TestPrecompileScripts(t *testing.T) {
 	if b.Path("greet.js") == plain {
 		t.Error("the minified script kept the source's fingerprint")
 	}
-	if m := b.ImportMap(Pin("greet", "greet.js")); m.Imports()["greet"] != b.Path("greet.js") {
+	if m := b.ImportMap(Pin("greet", "greet.js"), PinGantry()); m.Imports()["greet"] != b.Path("greet.js") || !strings.HasPrefix(m.Imports()["@gantry/ws"], "/assets/gantry/ws-") {
 		t.Errorf("the import map: %v", m.Imports())
+	} else {
+		rec := httptest.NewRecorder()
+		b.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, m.Imports()["@gantry/ws"], nil))
+		if rec.Code != 200 || !strings.Contains(rec.Body.String(), "connectWebSocket") {
+			t.Errorf("precompiled assets serving @gantry/ws: %d", rec.Code)
+		}
 	}
 	if len(b.byName) != 2 {
 		t.Errorf("the build's files became assets: %d", len(b.byName))

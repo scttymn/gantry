@@ -177,9 +177,14 @@ func New(fsys fs.FS) (*Assets, error) {
 		if err != nil {
 			return nil, fmt.Errorf("assets: minify %s: %w", entry.name, err)
 		}
-		f := a.digestBytes(entry.name, min)
+		f := digestBytes(entry.name, min)
 		a.byName[entry.name] = f
 		a.byDigest[f.digested] = f
+	}
+	for _, mod := range builtinAssets() {
+		if _, exists := a.byDigest[mod.asset.digested]; !exists {
+			a.byDigest[mod.asset.digested] = mod.asset
+		}
 	}
 	return a, nil
 }
@@ -246,7 +251,7 @@ func (a *Assets) digestFromFS(name, fsPath string) (*asset, error) {
 	}, nil
 }
 
-func (a *Assets) digestBytes(name string, body []byte) *asset {
+func digestBytes(name string, body []byte) *asset {
 	sum := sha256.Sum256(body)
 	ext := path.Ext(name)
 	ct := contentTypeFor(ext)

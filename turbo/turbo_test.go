@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/a-h/templ"
 )
@@ -76,5 +77,56 @@ func TestRequests(t *testing.T) {
 	r.Header.Set("X-Turbo-Request-Id", "abc-1")
 	if !Accepts(r) || Frame(r) != "new_message" || RequestID(r) != "abc-1" {
 		t.Error("Turbo's request")
+	}
+}
+
+func TestWebSocketSource(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		comp templ.Component
+		want string
+	}{
+		{
+			name: "defaults",
+			comp: WebSocketSource("/ws/resources"),
+			want: `<gantry-turbo-stream-source src="/ws/resources"></gantry-turbo-stream-source>`,
+		},
+		{
+			name: "options",
+			comp: WebSocketSource("/ws/rooms/abc", WebSocketOptions{
+				TerminalCodes:   []int{1008, 4403, 4404},
+				StaleAfter:      60 * time.Second,
+				PauseWhenHidden: time.Minute,
+				InitialDelay:    500 * time.Millisecond,
+				MaxDelay:        15 * time.Second,
+			}),
+			want: `<gantry-turbo-stream-source src="/ws/rooms/abc" terminal-codes="1008,4403,4404" stale-after-ms="60000" pause-when-hidden-ms="60000" initial-delay-ms="500" max-delay-ms="15000"></gantry-turbo-stream-source>`,
+		},
+		{
+			name: "disable terminal codes and stale detection",
+			comp: WebSocketSource("/ws/public", WebSocketOptions{
+				DisableTerminalCodes: true,
+				StaleAfter:           -1,
+			}),
+			want: `<gantry-turbo-stream-source src="/ws/public" terminal-codes="" stale-after-ms="0"></gantry-turbo-stream-source>`,
+		},
+		{
+			name: "sub-millisecond duration rounds up to 1ms",
+			comp: WebSocketSource("/ws/fast", WebSocketOptions{
+				InitialDelay: 500 * time.Microsecond,
+			}),
+			want: `<gantry-turbo-stream-source src="/ws/fast" initial-delay-ms="1"></gantry-turbo-stream-source>`,
+		},
+		{
+			name: "escapes src attribute",
+			comp: WebSocketSource(`/ws?a=1&b="><script>`),
+			want: `<gantry-turbo-stream-source src="/ws?a=1&amp;b=&#34;&gt;&lt;script&gt;"></gantry-turbo-stream-source>`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := render(t, tc.comp); got != tc.want {
+				t.Errorf("got  %s\nwant %s", got, tc.want)
+			}
+		})
 	}
 }

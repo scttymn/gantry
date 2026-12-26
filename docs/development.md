@@ -50,8 +50,8 @@ fixtures, and do not follow symlinks.
 - **js-timer:** imperative timers (`setTimeout`, `setInterval`,
   `requestAnimationFrame`, `requestIdleCallback`) often patch over reactivity or
   polling problems and accumulate into hard-to-debug lag. Use Turbo Streams,
-  `live` updates or Stimulus events instead, or document a deliberate timer in
-  `.gantry-check.json`.
+  `live` updates, `@gantry/ws` for reconnecting WebSockets, or Stimulus events
+  instead, or document a deliberate timer in `.gantry-check.json`.
 - **raw-dom-html:** assigning `innerHTML` or `outerHTML`, or calling
   `insertAdjacentHTML` or `document.write`, bypasses server-side escaping.
   Render HTML with templ and Turbo Frames/Streams, or set `textContent`.
@@ -73,7 +73,7 @@ as proof. Checks run at startup, not continuously during Houston's rebuilds.
 | --- | --- | --- | --- |
 | `asset-url` | Violation | Use Gantry's asset pipeline for cache invalidation, compression and reusable assets | local script or stylesheet uses a literal URL; use assets.Path/Styles/ImportMap so deployments replace cached copies; document an intentional alternative |
 | `form-scope` | Advice | Reuse form-scoped behavior safely as shared navigation evolves | document.querySelector('form') can select a navigation form; use a form ID or a Stimulus controller scoped to that form |
-| `js-timer` | Violation | Use Turbo Streams, live updates or Stimulus events instead of imperative timer workarounds | setTimeout, setInterval, requestAnimationFrame or requestIdleCallback in JS; use Turbo Streams, live updates or Stimulus events, or document an intentional timer with an exception |
+| `js-timer` | Violation | Use Turbo Streams, live updates, @gantry/ws or Stimulus events instead of imperative timer workarounds | setTimeout, setInterval, requestAnimationFrame or requestIdleCallback in JS; use Turbo Streams, live updates, @gantry/ws or Stimulus events, or document an intentional timer with an exception |
 | `raw-dom-html` | Violation | Keep server-rendered escaping by avoiding raw HTML injection in JavaScript | innerHTML, outerHTML, insertAdjacentHTML or document.write bypasses escaping; render a Turbo Stream or Frame from templ, or set textContent |
 | `stimulus-listener` | Violation | Clean up global event listeners when a Stimulus controller disconnects so Turbo navigations don't leak them | document.addEventListener or window.addEventListener in a Stimulus controller's connect() without matching removeEventListener or AbortController abort() in disconnect(); clean it up in disconnect() or use a Stimulus data-action |
 | `shared-layout` | Advice | Keep asset loading and page enhancements in the shared layout | standalone page shell outside app/shared; prefer the shared layout so navigation, assets and development diagnostics stay consistent |
@@ -804,3 +804,116 @@ input into a script or cast it to trusted HTML/JavaScript.
 Before shipping, exercise Sign out from every authenticated page, verify new
 asset URLs after a script edit, and check that the initial editor does not need
 an extra API request to become useful.
+
+## Reconnecting WebSockets
+
+Browser `WebSocket` connections and Turbo's `<turbo-stream-source>` connect once
+and do not reconnect after a deploy, server restart, or laptop sleep. Gantry
+ships `@gantry/ws` through the asset pipeline (`assets.PinGantry()`), served
+fingerprinted, pre-gzipped, and compatible with the generated
+Content-Security-Policy with no build step and no `js-timer` or
+`stimulus-listener` exceptions in `.gantry-check.json`.
+
+New apps pin `@gantry/ws` in `assets/assets.go` and import it in
+`assets/js/application.js`. An existing app adopts it with two lines:
+
+```go
+var ImportMap = All.ImportMap(
+	gantry.Pin("application", "application.js"),
+	gantry.PinGantry(),
+	gantry.PinAll("controllers"),
+	gantry.PinVendor("vendor"),
+)
+```
+
+```js
+import "@hotwired/turbo"
+import "@gantry/ws"
+```
+
+Import `"@hotwired/turbo"` before `"@gantry/ws"` so `window.Turbo` is ready
+before `<gantry-turbo-stream-source>` elements upgrade and open their sockets.
+
+### Turbo Streams over WebSocket
+
+Render `turbo.WebSocketSource` in any `.templ` view to subscribe the page to
+Turbo Stream messages over a reconnecting WebSocket with no custom JavaScript:
+
+```templ
+package dashboard
+
+import (
+	"time"
+
+	"github.com/scttymn/gantry/turbo"
+)
+
+templ show() {
+	@turbo.WebSocketSource("/ws/resources")
+}
+
+templ room(code string) {
+	@turbo.WebSocketSource("/ws/rooms/"+code, turbo.WebSocketOptions{
+		TerminalCodes:   []int{1008, 4403, 4404},
+		PauseWhenHidden: time.Minute,
+		StaleAfter:      60 * time.Second,
+	})
+}
+```
+
+The `<gantry-turbo-stream-source>` custom element registers itself when
+`"@gantry/ws"` is imported. It wires `@hotwired/turbo`'s `connectStreamSource`
+and `disconnectStreamSource`, cleans up timers and global listeners on
+disconnect across Turbo Drive navigations, stops reconnecting on terminal close
+codes (`1008` by default), backs off exponentially with jitter (1s to 30s), and
+recovers on `visibilitychange` and `online`, replacing sockets that stayed open
+with no activity past `StaleAfter` (75s by default). It also dispatches
+`gantry:ws:open`, `gantry:ws:close`, and `gantry:ws:unavailable` events on the
+element for Stimulus `data-action` handlers. For imperative Turbo Stream
+subscriptions in JavaScript, import `connectTurboStream` from `"@gantry/ws"`.
+
+### General-purpose reconnecting WebSocket client
+
+For custom JSON or binary protocols (games, presence, collaborative state),
+import `connectWebSocket` from `"@gantry/ws"` in a Stimulus controller and close
+it in `disconnect()`:
+
+```js
+import { Controller } from "@hotwired/stimulus"
+import { connectWebSocket } from "@gantry/ws"
+
+export default class extends Controller {
+  static values = { url: String }
+
+  connect() {
+    this.socket = connectWebSocket(this.urlValue, {
+      terminalCodes: [1008, 4403, 4404],
+      pauseWhenHiddenMs: 60000,
+      onOpen: (isReconnect) => {
+        if (isReconnect) this.socket.send({ type: "sync" })
+      },
+      onMessage: (event) => {
+        this.handleFrame(JSON.parse(event.data))
+      },
+      onClose: (event, { terminal }) => {
+        this.updateStatus(terminal, event.code)
+      },
+      onUnavailable: (event) => {
+        this.showEnded(event.code)
+      },
+    })
+  }
+
+  disconnect() {
+    this.socket?.close()
+    this.socket = null
+  }
+}
+```
+
+`connectWebSocket` resolves relative paths to `ws:` or `wss:` from
+`window.location`, passes full `ws://` and `wss://` URLs through, serializes
+plain objects as JSON in `send()` while passing strings and binary buffers
+through, exposes `isOpen()`, `reconnect()`, and `close()`, and supports
+`resetBackoffOn: "message"` when a server accepts a handshake before sending a
+greeting.

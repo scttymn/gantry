@@ -16,6 +16,7 @@ var Styles = All.Styles("application.css")
 
 var ImportMap = All.ImportMap(
 	gantry.Pin("application", "application.js"),
+	gantry.PinGantry(),
 	gantry.PinAll("controllers"),
 	gantry.PinVendor("vendor"),
 )
