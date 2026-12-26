@@ -3,14 +3,45 @@ package assets
 import (
 	"context"
 	"crypto/sha256"
+	_ "embed"
 	"encoding/base64"
 	"encoding/json"
 	"io"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/a-h/templ"
 )
+
+//go:embed js/ws.js
+var wsModuleJS []byte
+
+type builtinModule struct {
+	specifier string
+	assetName string
+	body      []byte
+}
+
+type digestedBuiltin struct {
+	specifier string
+	asset     *asset
+}
+
+var gantryModules = []builtinModule{
+	{specifier: "@gantry/ws", assetName: "gantry/ws.js", body: wsModuleJS},
+}
+
+var builtinAssets = sync.OnceValue(func() []digestedBuiltin {
+	out := make([]digestedBuiltin, len(gantryModules))
+	for i, mod := range gantryModules {
+		out[i] = digestedBuiltin{
+			specifier: mod.specifier,
+			asset:     digestBytes(mod.assetName, mod.body),
+		}
+	}
+	return out
+})
 
 // ModulePin names a module for the page's import map (importmap-rails'
 // pin): code imports it by name, and the browser fetches the file.
@@ -18,6 +49,7 @@ type ModulePin struct {
 	name, file string
 	dir        string
 	vendor     bool
+	gantry     bool
 }
 
 // Pin names file, an asset, name in the import map: Pin("application",
@@ -37,6 +69,11 @@ func PinVendor(dir string) ModulePin {
 	return ModulePin{dir: strings.TrimSuffix(dir, "/"), vendor: true}
 }
 
+// PinGantry pins Gantry's built-in JavaScript modules (such as "@gantry/ws"),
+// served fingerprinted and pre-gzipped from the framework with no files to
+// vendor.
+func PinGantry() ModulePin { return ModulePin{gantry: true} }
+
 // ImportMap is the page's import map (Rails 8's importmap-rails): modules
 // by name, each an asset under its fingerprinted name, so a browser loads
 // the app's JavaScript with no build step. Declare it once, beside the
@@ -44,6 +81,7 @@ func PinVendor(dir string) ModulePin {
 //
 //	var ImportMap = All.ImportMap(
 //		gantry.Pin("application", "application.js"),
+//		gantry.PinGantry(),
 //		gantry.Pin("@hotwired/turbo", "@hotwired--turbo.js"),
 //		gantry.PinAll("controllers"))
 //
@@ -58,13 +96,22 @@ type ImportMap struct {
 // ImportMap is pins as an import map.
 func (a *Assets) ImportMap(pins ...ModulePin) *ImportMap {
 	m := &ImportMap{imports: map[string]string{}}
-	add := func(name, file string) {
+	addURL := func(name, url string) {
 		if _, ok := m.imports[name]; !ok {
 			m.names = append(m.names, name)
 		}
-		m.imports[name] = a.Path(file)
+		m.imports[name] = url
+	}
+	add := func(name, file string) {
+		addURL(name, a.Path(file))
 	}
 	for _, p := range pins {
+		if p.gantry {
+			for _, mod := range builtinAssets() {
+				addURL(mod.specifier, "/assets/"+mod.asset.digested)
+			}
+			continue
+		}
 		if p.dir == "" {
 			add(p.name, p.file)
 			continue

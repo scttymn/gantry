@@ -51,6 +51,7 @@ func sampleInputs() Inputs {
 			pkg("auth", "db", "sign", "token", "web", "test:internal/testenv"),
 			pkg("testkit", "db", "web", "internal/featuremap", "test:internal/testenv"),
 			pkg("cmd/gantry", "devcheck", "internal/pins", "testkit", "test:internal/testenv"),
+			pkg("assets"),
 			pkg("ws"),
 			pkg("ws/internal/autobahn", "ws"),
 		},
@@ -270,6 +271,20 @@ func TestPlanWS(t *testing.T) {
 func TestPlanEmpty(t *testing.T) {
 	if got := Plan(nil, sampleInputs()); got.Any() {
 		t.Errorf("no change: %+v", got)
+	}
+}
+
+func TestPlanJS(t *testing.T) {
+	for _, f := range []string{"assets/js/ws.js", "assets/js/ws.test.mjs", "assets/js/package.json"} {
+		got := Plan([]string{f}, sampleInputs())
+		if !got.NeedJS || !slices.Contains(got.Packages, "./assets") {
+			t.Errorf("%s: want NeedJS and ./assets: %+v", f, got)
+		}
+	}
+	for _, f := range []string{"web/web.go", "db/db.go", "README.md"} {
+		if got := Plan([]string{f}, sampleInputs()); got.NeedJS {
+			t.Errorf("%s doesn't touch assets/js, but sets NeedJS: %+v", f, got)
+		}
 	}
 }
 

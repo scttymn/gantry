@@ -1,13 +1,18 @@
 package assets
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http/httptest"
+	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"testing/fstest"
 )
@@ -110,4 +115,117 @@ func TestImportMapUnknownFile(t *testing.T) {
 		}
 	}()
 	a.ImportMap(Pin("missing", "missing.js"))
+}
+
+func TestPinGantry(t *testing.T) {
+	a, err := New(scripts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := a.ImportMap(Pin("application", "application.js"), PinGantry())
+	wsURL := m.Imports()["@gantry/ws"]
+	if !regexp.MustCompile(`^/assets/gantry/ws-[0-9a-f]{8}\.js$`).MatchString(wsURL) {
+		t.Fatalf("@gantry/ws URL = %q, want fingerprinted /assets/gantry/ws-<8hex>.js", wsURL)
+	}
+
+	wantSrc, err := os.ReadFile("js/ws.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rec := httptest.NewRecorder()
+	a.Handler().ServeHTTP(rec, httptest.NewRequest("GET", wsURL, nil))
+	if rec.Code != 200 || !strings.HasPrefix(rec.Header().Get("Content-Type"), "text/javascript") ||
+		rec.Header().Get("Cache-Control") != "public, max-age=31556952, immutable" ||
+		!bytes.Equal(rec.Body.Bytes(), wantSrc) {
+		t.Fatalf("GET %s: code=%d ct=%q cc=%q len=%d wantLen=%d", wsURL, rec.Code, rec.Header().Get("Content-Type"), rec.Header().Get("Cache-Control"), rec.Body.Len(), len(wantSrc))
+	}
+
+	gzReq := httptest.NewRequest("GET", wsURL, nil)
+	gzReq.Header.Set("Accept-Encoding", "gzip")
+	gzRec := httptest.NewRecorder()
+	a.Handler().ServeHTTP(gzRec, gzReq)
+	if gzRec.Code != 200 || gzRec.Header().Get("Content-Encoding") != "gzip" || !strings.Contains(gzRec.Header().Get("Vary"), "Accept-Encoding") {
+		t.Fatalf("gzip GET %s: code=%d enc=%q vary=%q", wsURL, gzRec.Code, gzRec.Header().Get("Content-Encoding"), gzRec.Header().Get("Vary"))
+	}
+	zr, err := gzip.NewReader(gzRec.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zr.Close()
+	if body, err := io.ReadAll(zr); err != nil || !bytes.Equal(body, wantSrc) {
+		t.Fatalf("gzipped body mismatch: err=%v len=%d want=%d", err, len(body), len(wantSrc))
+	}
+
+	bad := httptest.NewRecorder()
+	a.Handler().ServeHTTP(bad, httptest.NewRequest("GET", "/assets/gantry/ws-00000000.js", nil))
+	if bad.Code != 404 {
+		t.Errorf("wrong digest: %d, want 404", bad.Code)
+	}
+
+	var page strings.Builder
+	if err := m.Tag().Render(context.Background(), &page); err != nil {
+		t.Fatal(err)
+	}
+	html := page.String()
+	mapJSON := regexp.MustCompile(`^<script type="importmap">(.*?)</script>`).FindStringSubmatch(html)
+	if mapJSON == nil {
+		t.Fatalf("no importmap in %s", html)
+	}
+	if !strings.Contains(html, `<link rel="modulepreload" href="`+wsURL+`">`) {
+		t.Errorf("no modulepreload for %s in %s", wsURL, html)
+	}
+	hash := func(s string) string {
+		sum := sha256.Sum256([]byte(s))
+		return "'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'"
+	}
+	if got, want := m.Hashes(), hash(mapJSON[1])+" "+hash(`import "application"`); got != want {
+		t.Errorf("Hashes() = %s, want %s", got, want)
+	}
+
+	overridden := a.ImportMap(PinGantry(), Pin("@gantry/ws", "application.js"))
+	if overridden.Imports()["@gantry/ws"] != a.Path("application.js") {
+		t.Errorf("override failed: got %q, want %q", overridden.Imports()["@gantry/ws"], a.Path("application.js"))
+	}
+}
+
+func TestImportMapPinGantryConcurrent(t *testing.T) {
+	a, err := New(scripts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := a.Handler()
+	appURL := a.Path("application.js")
+
+	const workers = 8
+	const iters = 100
+	var wg sync.WaitGroup
+	wg.Add(workers * 2)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for range iters {
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, httptest.NewRequest("GET", appURL, nil))
+				if rec.Code != 200 {
+					t.Errorf("GET %s = %d", appURL, rec.Code)
+					return
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for range iters {
+				m := a.ImportMap(Pin("application", "application.js"), PinGantry())
+				wsURL := m.Imports()["@gantry/ws"]
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, httptest.NewRequest("GET", wsURL, nil))
+				if rec.Code != 200 {
+					t.Errorf("GET %s = %d", wsURL, rec.Code)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }

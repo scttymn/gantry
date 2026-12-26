@@ -130,10 +130,10 @@ eval "$plan_sh"
 if [ -n "$PLAN_FULL" ]; then
 	echo "every check"
 else
-	printf 'changed since %s: packages=[%s] runs=[%s] cgo=%s postgres=%s race=%s lint=%s tla=[%s] fuzz=%d scripts=%d bench=[%s] release=%s ws=%s\n' \
+	printf 'changed since %s: packages=[%s] runs=[%s] cgo=%s postgres=%s race=%s lint=%s tla=[%s] fuzz=%d scripts=%d bench=[%s] release=%s ws=%s js=%s\n' \
 		"$base" "${PLAN_PACKAGES[*]-}" "${PLAN_RUNS[*]-}" "${PLAN_NEED_CGO:-0}" "${PLAN_NEED_POSTGRES:-0}" \
 		"${PLAN_NEED_RACE:-0}" "${PLAN_NEED_LINT:-0}" "${PLAN_TLA_SPECS[*]-}" "${#PLAN_FUZZ_TARGETS[@]}" \
-		"${#PLAN_SHELL_SCRIPTS[@]}" "${PLAN_BENCH_MODULES[*]-}" "${PLAN_NEED_RELEASE:-0}" "${PLAN_NEED_WS:-0}"
+		"${#PLAN_SHELL_SCRIPTS[@]}" "${PLAN_BENCH_MODULES[*]-}" "${PLAN_NEED_RELEASE:-0}" "${PLAN_NEED_WS:-0}" "${PLAN_NEED_JS:-0}"
 fi
 if [ -z "$PLAN_ANY" ]; then
 	printf '\nbin/ci --changed: nothing changed since %s\n' "$base"
@@ -195,6 +195,18 @@ if [ "${#PLAN_PACKAGES[@]}" -gt 0 ] || [ "${#PLAN_RUNS[@]}" -gt 0 ]; then
 	if [ -n "$PLAN_NEED_CGO" ] && [ "${#PLAN_PACKAGES[@]}" -gt 0 ]; then
 		echo "== again, as an app builds: with cgo (SQLite compiled from C), linked statically"
 		toolchain "${db[@]}" "${cgo[@]}" -- go test "$tags" "${static[@]}" "${PLAN_PACKAGES[@]}"
+	fi
+fi
+
+if [ -n "$PLAN_NEED_JS" ]; then
+	step "JS tests"
+	if command -v node >/dev/null; then
+		node --test assets/js/ws.test.mjs
+	elif [ "${GITHUB_ACTIONS:-}" = true ]; then
+		echo "bin/ci: node isn't on the PATH" >&2
+		exit 1
+	else
+		echo "bin/ci: node isn't on the PATH: skipping JS tests (CI runs them)" >&2
 	fi
 fi
 

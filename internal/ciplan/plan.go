@@ -112,6 +112,7 @@ type Result struct {
 	NeedVuln     bool         `json:"need_vuln"`
 	NeedRelease  bool         `json:"need_release"`
 	NeedWS       bool         `json:"need_ws"`
+	NeedJS       bool         `json:"need_js"`
 	Packages     []string     `json:"packages"`
 	Runs         []Run        `json:"runs"`
 	LintPackages []string     `json:"lint_packages"`
@@ -124,7 +125,7 @@ type Result struct {
 // Any reports whether the plan includes any work to run.
 func (r Result) Any() bool {
 	return r.Full || r.NeedTidy || r.NeedCGO || r.NeedRace || r.NeedVet ||
-		r.NeedFmt || r.NeedLint || r.NeedLintCGO || r.NeedVuln || r.NeedRelease || r.NeedWS ||
+		r.NeedFmt || r.NeedLint || r.NeedLintCGO || r.NeedVuln || r.NeedRelease || r.NeedWS || r.NeedJS ||
 		len(r.Packages) > 0 || len(r.Runs) > 0 || len(r.BenchModules) > 0 ||
 		len(r.ShellScripts) > 0 || len(r.TLASpecs) > 0 || len(r.FuzzTargets) > 0
 }
@@ -144,6 +145,7 @@ func FullPlan(allSpecs, allScripts []string) Result {
 		NeedVuln:     true,
 		NeedRelease:  true,
 		NeedWS:       true,
+		NeedJS:       true,
 		Packages:     []string{"./..."},
 		LintPackages: []string{"./..."},
 		BenchModules: []string{"bench", "bench/feed"},
@@ -188,6 +190,9 @@ func Plan(changed []string, in Inputs) Result {
 	for _, f := range files {
 		if scriptSet[f] {
 			scripts[f] = true
+		}
+		if strings.HasPrefix(f, "assets/js/") {
+			res.NeedJS = true
 		}
 		for _, dir := range readByTestsOf[f] {
 			g.add(tested, dir)
