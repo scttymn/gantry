@@ -52,14 +52,9 @@ func TestRealGraphGeneratedAppsImports(t *testing.T) {
 }
 
 func TestRealGraphCGOImports(t *testing.T) {
-	for _, p := range realInputs(t).Packages {
-		if p.DiffersWithCGO != (p.ImportPath == testMod+"/db") {
-			t.Errorf("%s: DiffersWithCGO %v; only db's files (sqlite_c.go, sqlite_go.go) differ in an app's cgo build", p.ImportPath, p.DiffersWithCGO)
-		}
-	}
 	got := Plan([]string{"internal/pins/pins.go"}, realInputs(t))
-	if !slices.Contains(got.Packages, "./db") || !got.NeedCGO {
-		t.Errorf("db/sqlite_c.go, built with cgo, imports internal/pins, and its change doesn't test ./db with cgo: %+v", got)
+	if !slices.Contains(got.Packages, "./db") {
+		t.Errorf("db/sqlite_c.go imports internal/pins, and its change doesn't test ./db: %+v", got)
 	}
 }
 
@@ -272,16 +267,14 @@ func TestLoadFailsRatherThanPlanNothing(t *testing.T) {
 			t.Errorf("Load: %v; listing packages needs no VCS stamp", err)
 		}
 	})
-	t.Run("a package only an app's cgo build has", func(t *testing.T) {
+	t.Run("a package that requires cgo", func(t *testing.T) {
 		root := tempModule(t, map[string]string{"c/c.go": "package c\n\nimport \"C\"\n"})
 		in, err := Load(root)
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, p := range in.Packages {
-			if p.DiffersWithCGO != (p.ImportPath == "example.com/m/c") {
-				t.Errorf("%s: DiffersWithCGO %v; only c, which builds only with cgo, differs", p.ImportPath, p.DiffersWithCGO)
-			}
+		if !slices.ContainsFunc(in.Packages, func(p Package) bool { return p.ImportPath == "example.com/m/c" }) {
+			t.Errorf("Load omitted example.com/m/c, which uses cgo: %+v", in.Packages)
 		}
 	})
 	t.Run("a template's import that is", func(t *testing.T) {

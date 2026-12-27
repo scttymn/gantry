@@ -29,12 +29,13 @@ func TestVerifyFeature(t *testing.T) {
 		{"posts", "posts"},
 		{" posts, home,posts ", "posts,home"},
 	} {
+		unsetLocalGoEnv(t)
 		ran := steps(t, "")
 		code, _, stderr := gantry(t, root, "verify", "--local", "--feature", tc.flag)
 		if code != 0 || stderr != "" {
 			t.Fatalf("--feature %q: exit %d stderr=%q", tc.flag, code, stderr)
 		}
-		if want := [][]string{{base, "env", "GANTRY_ENV=test", "GANTRY_VERIFY_FEATURES=" + tc.want, "go", "test", "-count=1", "-v", "-run", "^TestFeatures$", "./app/"}}; !reflect.DeepEqual(*ran, want) {
+		if want := [][]string{slices.Concat([]string{base, "env"}, expectedDefaultLocalGoEnv(), []string{"GANTRY_ENV=test", "GANTRY_VERIFY_FEATURES=" + tc.want, "go", "test", "-count=1", "-v", "-run", "^TestFeatures$", "./app/"})}; !reflect.DeepEqual(*ran, want) {
 			t.Errorf("--feature %q: ran %q, want %q", tc.flag, *ran, want)
 		}
 	}
@@ -448,15 +449,17 @@ func TestTestCommand(t *testing.T) {
 		}
 	})
 	t.Run("--local --changed", func(t *testing.T) {
+		unsetLocalGoEnv(t)
 		root := changed(t)
 		ran := steps(t, "")
 		if code, _, stderr := gantry(t, root, "test", "--local", "--changed"); code != 0 {
 			t.Fatalf("exit %d: %s", code, stderr)
 		}
 		pkgs := []string{"./app", "./app/models", "./app/posts", "./cmd/shop"}
+		localPrefix := slices.Concat([]string{filepath.Base(root), "env"}, expectedDefaultLocalGoEnv(), []string{"GANTRY_ENV=test", "GANTRY_VERIFY_FEATURES="})
 		want := [][]string{
-			append([]string{filepath.Base(root), "env", "GANTRY_ENV=test", "GANTRY_VERIFY_FEATURES=", "go", "vet"}, pkgs...),
-			append([]string{filepath.Base(root), "env", "GANTRY_ENV=test", "GANTRY_VERIFY_FEATURES=", "go", "test"}, pkgs...),
+			slices.Concat(localPrefix, []string{"go", "vet"}, pkgs),
+			slices.Concat(localPrefix, []string{"go", "test"}, pkgs),
 		}
 		if !reflect.DeepEqual(*ran, want) {
 			t.Errorf("ran %q, want %q", *ran, want)

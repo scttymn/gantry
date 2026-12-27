@@ -18,12 +18,6 @@ import (
 	"github.com/scttymn/gantry/internal/pins"
 )
 
-// Inputs is what Plan reads of the checkout: the module's packages, with
-// their imports in both builds CI tests (bin/go's, without cgo, and an app's,
-// with cgo and SQLite's tags, whose db/sqlite_c.go imports internal/pins);
-// spec/*.tla; the shell scripts bin/shellcheck checks; and the module's
-// packages bench/feed builds and a generated app imports
-// (cmd/gantry/templates), whose changes TestGeneratorMatrix tests.
 type Inputs struct {
 	Module           string
 	Packages         []Package
@@ -162,81 +156,45 @@ func listScripts(root string) ([]string, error) {
 }
 
 func listPackages(root string) ([]Package, error) {
-	byPath := map[string]*Package{}
-	files := map[string]string{}
-	builds := map[string]int{}
-	var order []string
-	for _, build := range []struct{ env, flags []string }{
-		{[]string{"CGO_ENABLED=0"}, nil},
-		{[]string{"CGO_ENABLED=1"}, []string{"-tags=" + pins.SQLiteTags}},
-	} {
-		out, err := command(root, build.env, "go", slices.Concat([]string{"list", "-buildvcs=false", "-json"}, build.flags, []string{"./..."})...)
+	out, err := command(root, []string{"CGO_ENABLED=1"}, "go", "list", "-buildvcs=false", "-json", "-tags="+pins.SQLiteTags, "./...")
+	if err != nil {
+		return nil, err
+	}
+	var pkgs []Package
+	dec := json.NewDecoder(bytes.NewReader(out))
+	for {
+		var p struct {
+			ImportPath, Dir string
+			Imports         []string
+			UnitImports     []string `json:"testimports"`
+			XUnitImports    []string `json:"xtestimports"`
+			Error           *struct{ Err string }
+			DepsErrors      []struct{ Err string }
+		}
+		if err := dec.Decode(&p); errors.Is(err, io.EOF) {
+			break
+		} else if err != nil {
+			return nil, err
+		}
+		if p.Error != nil {
+			return nil, fmt.Errorf("%s: %s", p.ImportPath, p.Error.Err)
+		}
+		if len(p.DepsErrors) > 0 {
+			return nil, fmt.Errorf("%s: %s", p.ImportPath, p.DepsErrors[0].Err)
+		}
+		rel, err := filepath.Rel(root, p.Dir)
 		if err != nil {
 			return nil, err
 		}
-		dec := json.NewDecoder(bytes.NewReader(out))
-		for {
-			var p struct {
-				ImportPath, Dir string
-				Imports         []string
-				UnitImports     []string `json:"testimports"`
-				XUnitImports    []string `json:"xtestimports"`
-				GoFiles         []string
-				CgoFiles        []string
-				UnitFiles       []string `json:"testgofiles"`
-				XUnitFiles      []string `json:"xtestgofiles"`
-				Error           *struct{ Err string }
-				DepsErrors      []struct{ Err string }
-			}
-			if err := dec.Decode(&p); errors.Is(err, io.EOF) {
-				break
-			} else if err != nil {
-				return nil, err
-			}
-			if p.Error != nil {
-				return nil, fmt.Errorf("%s: %s", p.ImportPath, p.Error.Err)
-			}
-			if len(p.DepsErrors) > 0 {
-				return nil, fmt.Errorf("%s: %s", p.ImportPath, p.DepsErrors[0].Err)
-			}
-			rel, err := filepath.Rel(root, p.Dir)
-			if err != nil {
-				return nil, err
-			}
-			got, ok := byPath[p.ImportPath]
-			if !ok {
-				got = &Package{ImportPath: p.ImportPath, Dir: filepath.ToSlash(rel)}
-				byPath[p.ImportPath] = got
-				order = append(order, p.ImportPath)
-			}
-			got.Imports = union(got.Imports, p.Imports)
-			got.UnitImports = union(got.UnitImports, p.UnitImports)
-			got.XUnitImports = union(got.XUnitImports, p.XUnitImports)
-			built := strings.Join(slices.Concat(p.GoFiles, p.CgoFiles, p.UnitFiles, p.XUnitFiles), " ")
-			if was, ok := files[p.ImportPath]; ok && was != built {
-				got.DiffersWithCGO = true
-			}
-			files[p.ImportPath] = built
-			builds[p.ImportPath]++
-		}
-	}
-	pkgs := make([]Package, 0, len(order))
-	for _, imp := range order {
-		if builds[imp] != 2 {
-			byPath[imp].DiffersWithCGO = true
-		}
-		pkgs = append(pkgs, *byPath[imp])
+		pkgs = append(pkgs, Package{
+			ImportPath:   p.ImportPath,
+			Dir:          filepath.ToSlash(rel),
+			Imports:      p.Imports,
+			UnitImports:  p.UnitImports,
+			XUnitImports: p.XUnitImports,
+		})
 	}
 	return pkgs, nil
-}
-
-func union(a, b []string) []string {
-	for _, s := range b {
-		if !slices.Contains(a, s) {
-			a = append(a, s)
-		}
-	}
-	return a
 }
 
 func listBenchFeedImports(root, module string, known map[string]bool) ([]string, error) {
@@ -246,7 +204,7 @@ func listBenchFeedImports(root, module string, known map[string]bool) ([]string,
 	} else if err != nil {
 		return nil, err
 	}
-	out, err := command(dir, []string{"CGO_ENABLED=0"}, "go", "list", "-buildvcs=false", "-json", "./...")
+	out, err := command(dir, []string{"CGO_ENABLED=1"}, "go", "list", "-buildvcs=false", "-json", "-tags="+pins.SQLiteTags, "./...")
 	if err != nil {
 		return nil, err
 	}

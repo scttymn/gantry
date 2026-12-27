@@ -385,6 +385,8 @@ A second review (Codex's) confirmed five of those, and found the rest incomplete
 
 A failed commit now rolls back, as the translated driver's does, so database/sql never takes back a connection still in a transaction. `web.TestFailureMidStream` races under `-race` on the commit before this batch too: not this batch's (spun off as a task of its own).
 
+Later (#186), `modernc.org/sqlite` and `db/sqlite_go.go` were dropped so gantry uses C SQLite (`db/sqlite_c.go`) everywhere inside the container toolchain, while `cmd/gantry` decoupled from `testkit`/`db` so the CLI still cross-compiles with `CGO_ENABLED=0`.
+
 ### AC ↔ test map (Batch 5)
 | AC | Test | Lens |
 | --- | --- | --- |

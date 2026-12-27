@@ -2,7 +2,6 @@ package hygiene
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
@@ -400,67 +399,19 @@ func TestModulesHaveGantrysSQLite(t *testing.T) {
 		return versions
 	}
 	root := selected(".")
+	const driver = "github.com/mattn/go-sqlite3"
+	if root[driver] == "" {
+		t.Fatalf("gantry's go.mod doesn't require %s", driver)
+	}
 	for _, dir := range modules(t) {
 		versions := selected(dir)
-		for _, driver := range []string{"modernc.org/sqlite", "github.com/mattn/go-sqlite3"} {
-			if v, ok := versions[driver]; ok && v != root[driver] {
-				t.Errorf("%s has %s %s, and gantry's go.mod %s: bump them together", dir, driver, v, root[driver])
-			}
+		if v, ok := versions["modernc.org/sqlite"]; ok {
+			t.Errorf("%s depends on modernc.org/sqlite %s: gantry uses C SQLite (%s) everywhere", dir, v, driver)
 		}
-		sqlite, ok := versions["modernc.org/sqlite"]
-		if !ok {
-			continue
-		}
-		edge := "modernc.org/sqlite@" + sqlite + " modernc.org/libc@"
-		var required string
-		for line := range strings.Lines(gomod(dir, "mod", "graph")) {
-			if v, ok := strings.CutPrefix(strings.TrimSpace(line), edge); ok {
-				required = v
-			}
-		}
-		if libc := versions["modernc.org/libc"]; libc != required {
-			t.Errorf("%s builds modernc.org/sqlite %s with modernc.org/libc %s, and it requires %q: go get modernc.org/libc@%s there", dir, sqlite, libc, required, required)
+		if v, ok := versions[driver]; ok && v != root[driver] {
+			t.Errorf("%s has %s %s, and gantry's go.mod %s: bump them together", dir, driver, v, root[driver])
 		}
 	}
-}
-
-func TestBenchReportsModerncsPrepare(t *testing.T) {
-	report, err := os.ReadFile(filepath.Join(checkout, "bench", "report", "report.go"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	m := regexp.MustCompile(`moderncPrepare = "modernc\.org/sqlite\.\(\*conn\)\.(\w+)"`).FindSubmatch(report)
-	if m == nil {
-		t.Fatal("bench/report/report.go has no moderncPrepare naming a modernc.org/sqlite (*conn) method")
-	}
-	cmd := exec.Command("go", "mod", "download", "-json", "modernc.org/sqlite")
-	cmd.Dir = checkout
-	out, err := cmd.Output()
-	if err != nil {
-		t.Fatalf("go mod download modernc.org/sqlite: %v: %s", err, out)
-	}
-	var module struct{ Dir string }
-	if err := json.Unmarshal(out, &module); err != nil || module.Dir == "" {
-		t.Fatalf("go mod download modernc.org/sqlite: no directory in %s (%v)", out, err)
-	}
-	sources, err := filepath.Glob(filepath.Join(module.Dir, "*.go"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	decl := regexp.MustCompile(`(?m)^func \(\w+ \*conn\) ` + string(m[1]) + `\(`)
-	for _, f := range sources {
-		if strings.HasSuffix(f, "_test.go") {
-			continue
-		}
-		src, err := os.ReadFile(f)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if decl.Match(src) {
-			return
-		}
-	}
-	t.Errorf("modernc.org/sqlite has no (*conn).%s, which bench/report counts as compiling SQL: name the method it compiles SQL in now", m[1])
 }
 
 func TestModulesAreAllChecked(t *testing.T) {

@@ -30,6 +30,23 @@ rebuild the dev image (restart `bin/gantry dev`), then run
 `bin/gantry exec templ generate` and commit what it rewrites; `bin/gantry check`
 names any file still made by the old one.
 
+Upgrading from before v0.15.0: Gantry compiles SQLite from C in every app,
+including Postgres apps. A pre-v0.15.0 `Dockerfile` with `CGO_ENABLED=0` and
+`-tags=nodynamic` no longer compiles. Copy the `toolchain` stage's
+`CGO_ENABLED=1`, `CGO_CFLAGS`, and `GOFLAGS` `ENV` lines from a new app's
+`Dockerfile`. In the `build` stage, remove `-tags timetzdata,nodynamic` from
+`go build` so it inherits `GOFLAGS`. Add
+`-linkmode external -extldflags -static` to `-ldflags` so the binary links
+statically for `FROM scratch`. Restart `bin/gantry dev` to rebuild the dev
+image.
+
+Commands that invoke `go` on the host with `--local` (`bin/gantry test --local`,
+`bin/gantry verify --local`, `bin/gantry routes --local`,
+`bin/gantry g features --local`, and `--local` with `bin/gantry db`,
+`bin/gantry task`, or `bin/gantry tasks`) require a C compiler (cgo) because
+Gantry uses C SQLite everywhere. Gantry sets `CGO_ENABLED=1` and merges its
+SQLite `CGO_CFLAGS` and `-tags` into `GOFLAGS`, while keeping your other flags.
+
 The Strict scan reads local `.html`, `.templ`, `.js`, Go source and `.sql` files, without starting a
 server, executing JavaScript, or making network requests. The generated-file
 check packs a copy of the app without its existing generated files and runs
@@ -428,7 +445,9 @@ in the app, outside a package's directory, affects no package, so a change of
 only that runs nothing. The imports are read from
 the source, so it doesn't need Go installed. With `--local` it runs
 `go vet` and `go test` on those packages here instead of in Houston's test
-stack. An app's CI runs it on a pull request, from the pull request's base.
+stack. That requires Go and a C compiler (cgo) on the host. Gantry supplies the
+SQLite `CGO_CFLAGS` and `GOFLAGS` build tags. An app's CI runs it on a pull
+request, from the pull request's base.
 
 `g resource` and `g auth` print their feature among their next steps, to paste
 under `features` once its routes are routed. A namespaced resource's role is

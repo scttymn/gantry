@@ -4,10 +4,12 @@ package db
 
 import (
 	"context"
+	"debug/elf"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 )
@@ -34,7 +36,7 @@ func TestSQLiteWithoutTempDir(t *testing.T) {
 	if err := os.Chown(data, uid, uid); err != nil {
 		t.Fatal(err)
 	}
-	copyTestBinary(t, filepath.Join(root, "db.test"))
+	copyTestBinary(t, root, filepath.Join(root, "db.test"))
 
 	cmd := exec.Command("/db.test", "-test.run=^TestSQLiteWithoutTempDir$", "-test.v")
 	cmd.Dir = "/"
@@ -45,13 +47,19 @@ func TestSQLiteWithoutTempDir(t *testing.T) {
 	}
 }
 
-func copyTestBinary(t *testing.T, to string) {
+func copyTestBinary(t *testing.T, root, to string) {
 	t.Helper()
 	self, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
-	src, err := os.Open(self)
+	copyFile(t, self, to)
+	copyRuntimeLibs(t, self, root)
+}
+
+func copyFile(t *testing.T, from, to string) {
+	t.Helper()
+	src, err := os.Open(from)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,6 +73,42 @@ func copyTestBinary(t *testing.T, to string) {
 	}
 	if err := dst.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func copyRuntimeLibs(t *testing.T, self, root string) {
+	t.Helper()
+	f, err := elf.Open(self)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	dynamic := false
+	for _, p := range f.Progs {
+		if p.Type == elf.PT_INTERP {
+			dynamic = true
+			break
+		}
+	}
+	if !dynamic {
+		return
+	}
+	out, err := exec.Command("ldd", self).CombinedOutput()
+	if err != nil {
+		t.Fatalf("ldd %s: %v\n%s", self, err, out)
+	}
+	for _, field := range strings.Fields(string(out)) {
+		if !strings.HasPrefix(field, "/") {
+			continue
+		}
+		dst := filepath.Join(root, field)
+		if _, err := os.Stat(dst); err == nil {
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		copyFile(t, field, dst)
 	}
 }
 

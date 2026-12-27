@@ -57,7 +57,11 @@ func testCommand(root string, args []string, out, errOut io.Writer) error {
 		}
 	}
 	if *local {
-		localEnv := []string{"GANTRY_ENV=test", "GANTRY_VERIFY_FEATURES="}
+		goEnv, err := localGoEnv(root, os.Environ())
+		if err != nil {
+			return err
+		}
+		localEnv := append(goEnv, "GANTRY_ENV=test", "GANTRY_VERIFY_FEATURES=")
 		if err := exitError(runIn(root, "env", slices.Concat(localEnv, []string{"go", "vet"}, pkgs)...)); err != nil {
 			return err
 		}

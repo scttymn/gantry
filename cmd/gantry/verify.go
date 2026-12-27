@@ -18,7 +18,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/scttymn/gantry/testkit"
+	"github.com/scttymn/gantry/internal/featuremap"
 )
 
 var featuresTest = []string{"go", "test", "-count=1", "-v", "-run", "^TestFeatures$", "./app/"}
@@ -71,7 +71,11 @@ func verify(root string, args []string, out, errOut io.Writer) error {
 		artifactsDir = defaultVerifyArtifacts
 	}
 	if *local {
-		envVars := []string{"GANTRY_ENV=test"}
+		goEnv, err := localGoEnv(root, os.Environ())
+		if err != nil {
+			return err
+		}
+		envVars := append(goEnv, "GANTRY_ENV=test")
 		if *asJSON {
 			envVars = append(envVars, "GANTRY_VERIFY_JSON=1")
 		}
@@ -166,7 +170,7 @@ func runVerifyJSON(root, name string, args []string, out, errOut io.Writer) erro
 		}
 		return errors.New("verify --json got no report from TestFeatures: update the app's gantry dependency so testkit.Verify writes it")
 	}
-	var report testkit.VerifyReport
+	var report featuremap.VerifyReport
 	if decErr := json.Unmarshal(payload, &report); decErr != nil {
 		return fmt.Errorf("verify --json: invalid report: %w", decErr)
 	}
@@ -183,7 +187,7 @@ func runVerifyJSON(root, name string, args []string, out, errOut io.Writer) erro
 }
 
 func extractVerifyJSON(raw []byte) ([]byte, bool) {
-	prefix := []byte(testkit.VerifyJSONPrefix)
+	prefix := []byte(featuremap.VerifyJSONPrefix)
 	for line := range bytes.SplitSeq(raw, []byte("\n")) {
 		line = bytes.TrimRight(line, "\r")
 		if _, after, ok := bytes.Cut(line, prefix); ok {

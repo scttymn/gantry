@@ -93,8 +93,8 @@ static void gantry_row(sqlite3_stmt *s, int ncol, gantry_col *cols) {
 
 // SQLite's own busy handler (PRAGMA busy_timeout's), on its schedule and
 // timeout, except that it gives up once the connection is interrupted: the
-// call waiting for the lock ends with its context, as with the other build's
-// driver. PRAGMA busy_timeout reads 0 once it's installed.
+// call waiting for the lock ends with its context. PRAGMA busy_timeout reads
+// 0 once it's installed.
 typedef struct { sqlite3 *db; int timeout; } gantry_busy;
 
 static int gantry_busy_wait(void *p, int count) {
@@ -176,7 +176,7 @@ var sqliteCOptions = []string{
 
 func init() {
 	if missing := sqliteMissing(); len(missing) > 0 {
-		panic(fmt.Sprintf("gantry/db: SQLite was compiled without %s: build with CGO_CFLAGS=%q, as a gantry app's Dockerfile does, or without cgo", strings.Join(missing, ", "), pins.SQLiteCFlags))
+		panic(fmt.Sprintf("gantry/db: SQLite was compiled without %s: build with CGO_CFLAGS=%q, as a gantry app's Dockerfile does", strings.Join(missing, ", "), pins.SQLiteCFlags))
 	}
 }
 
@@ -290,8 +290,8 @@ type sqliteError struct {
 
 func (e *sqliteError) Error() string { return e.msg }
 
-// Code is SQLite's result code (extended), as the other build's driver's
-// error has it: an app's interface{ Code() int } finds it on either.
+// Code is SQLite's extended result code, so callers matching
+// interface{ Code() int } can inspect it.
 func (e *sqliteError) Code() int { return e.code }
 
 func sqliteErr(db *C.sqlite3, rc C.int) error {
@@ -587,13 +587,9 @@ type cResult struct{ id, changes int64 }
 func (r cResult) LastInsertId() (int64, error) { return r.id, nil }
 func (r cResult) RowsAffected() (int64, error) { return r.changes, nil }
 
-// QueryContext runs the statement to its first row, so a statement run as a
-// query has happened when it returns, read or not. ctx can interrupt it
-// until then; after, it's database/sql that closes the rows when ctx is
-// done (as with the other build's driver: an interrupt for rows left open
-// would land on whatever the connection ran next). A script runs each of
-// its statements, and its rows are the last statement's that had any (the
-// last statement's, when none had).
+// QueryContext watches ctx only until the first row; after that, database/sql
+// closes open rows when ctx ends because sqlite3_interrupt is connection-wide
+// and would hit whatever the connection runs next.
 func (s *cStmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
 	stop, err := s.c.watch(ctx)
 	if err != nil {

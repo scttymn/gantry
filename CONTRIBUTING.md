@@ -14,29 +14,28 @@ templ failing, `go vet`, the app's tests, or stale generated code. It builds
 the apps only where templ and sqlc are installed, as in `bin/go`; elsewhere
 it generates and scans them. A templ that isn't the pinned one fails it.
 
-`db` has SQLite two ways: compiled from C (`db/sqlite_c.go`, gantry's own
-binding) when the build has cgo, as an app's does, and translated to Go
-(`modernc.org/sqlite`) when it hasn't, as `bin/go` and the `gantry` CLI do. They
-answer the same (`TestSQLiteCMatchesTranslated` holds the C build to the
-other), and a change to `db` passes both: `bin/go go test ./...`, then
-`bin/go sh -c 'CGO_ENABLED=1 CGO_CFLAGS="-O2 -g -DSQLITE_SOUNDEX -DSQLITE_LIKE_DOESNT_MATCH_BLOBS -DSQLITE_ENABLE_OFFSET_SQL_FUNC -DSQLITE_ENABLE_DBPAGE_VTAB -DSQLITE_ENABLE_GEOPOLY" go test -tags nodynamic,timetzdata,netgo,osusergo,sqlite_omit_load_extension,sqlite_fts5,sqlite_math_functions,sqlite_dbstat,sqlite_stat4 -ldflags "-linkmode external -extldflags -static" ./...'`
-(statically linked, as production is: one test runs the binary in an empty
-root). The tags and C flags are an app's Dockerfile's: without the tags a cgo
-build has the translated SQLite, without the flags the C one doesn't start, and
-`TestSQLiteCCompileOptions` fails on any other difference between the two.
+`db` compiles SQLite from C (`db/sqlite_c.go`, gantry's own binding over
+`github.com/mattn/go-sqlite3`'s amalgamation). The `Dockerfile`'s toolchain
+stage sets `CGO_ENABLED=1` with the pinned `CGO_CFLAGS` and `GOFLAGS` build
+tags from [`internal/pins`](internal/pins/pins.go), so `bin/go` and CI build
+the same C SQLite that generated apps ship. A build without cgo or the required
+`sqlite_*` tags fails to compile `db`, a build missing the C flags panics at
+startup, and `TestSQLiteCCompileOptions` checks every required compile option.
+The `gantry` CLI (`cmd/gantry`) does not import `db` and still cross-compiles
+with `CGO_ENABLED=0` in the `release-build` stage.
 
 The versions gantry and its apps build with (Go, templ, the toolchain's and
 Postgres's images, SQLite's C flags and build tags) are in
 [`internal/pins`](internal/pins/pins.go), and `gantry new` writes them into an
-app. The copies kept by hand (the Dockerfile, the workflows, `bin/bench`, this
-page) are held to them by its test, which says where to change one.
+app. The copies kept by hand (the Dockerfile, the workflows, `bin/bench`,
+`bin/ci`, `bin/tlc`) are held to them by its test, which says where to change
+one.
 
 Dependabot ([`.github/dependabot.yml`](.github/dependabot.yml)) bumps the Go
 modules and the workflows' actions weekly. A dependency comes in one pull
 request for every module that has it (`bench/feed` has gantry's, as indirect
-requirements), and `modernc.org/sqlite` and `github.com/mattn/go-sqlite3` come
-together: the two are one SQLite release (`TestSQLiteCVersionMatchesTranslated`),
-at one version in every module (`TestModulesHaveGantrysSQLite`).
+requirements), and `github.com/mattn/go-sqlite3` stays at one version in every
+module (`TestModulesHaveGantrysSQLite`).
 `ci.yml`'s first check, `Modules tidy`, names any module whose `go.mod` or
 `go.sum` `go mod tidy` would change, and the command that fixes it.
 
@@ -52,9 +51,6 @@ one pull request with all its copies:
   regenerates `bench/feed`'s `_templ.go`, which must be the pinned templ's
   (`TestTemplCodeIsPinned`). Postgres stays on its major: a new one needs
   an app's data upgraded, and psql's client with it.
-- `modernc.org/libc`: `modernc.org/sqlite` runs on the one its `go.mod`
-  requires, and `go get modernc.org/sqlite@<version>` brings it, in each
-  module that has it (`TestModulesHaveGantrysSQLite`).
 
 Tests on Postgres take a server from `GANTRY_TEST_POSTGRES_URL`, which `bin/go`
 passes in (`internal/testenv`), e.g.
@@ -62,19 +58,18 @@ passes in (`internal/testenv`), e.g.
 Without it they skip, except under `CI=true`, where they fail.
 
 Every push to `main` runs the whole `ci` workflow, and a pull request the
-part of it its change needs (below): both passes on SQLite and Postgres, the cgo one again with `-race`, every module tidy, `go vet`, gofmt,
-golangci-lint and govulncheck (`go vet`, golangci-lint and govulncheck on the
-cgo build too, golangci-lint on the bench modules), shellcheck on every shell
-script git tracks (`bin/shellcheck`, which finds them by their `#!` line or
-name, an app's `bin/gantry` template and goldens among them), TLA+ model checking
-on every spec in `spec/` (`bin/tlc`), a short fuzz smoke pass over the framework's
-`testing.F` targets, the bench
-modules' tests (below), and the release's build and its probe on a made-up
-tag. A change reaching `ws` also runs its tests on macOS (its kqueue poller),
-`go vet` of it for macOS, FreeBSD and Windows, and the Autobahn conformance
-suite against its echo server (`ws/internal/autobahn/run.sh`, in Docker; a
-failed run uploads the suite's reports). Run
-golangci-lint and govulncheck with
+part of it its change needs (below): tests on SQLite and Postgres (statically
+linked, as production is), again with `-race`, every module tidy, `go vet`,
+gofmt, golangci-lint (on the bench modules too) and govulncheck, shellcheck on
+every shell script git tracks (`bin/shellcheck`, which finds them by their `#!`
+line or name, an app's `bin/gantry` template and goldens among them), TLA+ model
+checking on every spec in `spec/` (`bin/tlc`), a short fuzz smoke pass over the
+framework's `testing.F` targets, the bench modules' tests (below), and the
+release's build and its probe on a made-up tag. A change reaching `ws` also runs
+its tests on macOS (its kqueue poller), `go vet` of it for macOS, FreeBSD and
+Windows, and the Autobahn conformance suite against its echo server
+(`ws/internal/autobahn/run.sh`, in Docker; a failed run uploads the suite's
+reports). Run golangci-lint and govulncheck with
 `bin/go go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@<version> run ./...`
 (`GANTRY_DIR=bench` or `bench/feed` before it for a bench module) and
 `bin/go go run golang.org/x/vuln/cmd/govulncheck@<version> ./...`, at the
@@ -99,12 +94,11 @@ The workflow starts with a Linux `plan` job (`internal/ciplan`). A push to
 `main` plans every check, and a pull request plans those its diff from its base
 (`git diff --no-renames`) needs. That's the tests of each changed package and of
 every package that imports it, `cmd/gantry`'s too when a generated app imports
-it (`TestGeneratorMatrix`), with both builds' imports (cgo's `db/sqlite_c.go`
+it (`TestGeneratorMatrix`), listed with cgo and SQLite's tags (`db/sqlite_c.go`
 imports `internal/pins`); the TLA+ specs that model it, its fuzz targets, its
 shell scripts, the linters, tidy and govulncheck on a Go change, the bench
 modules that build it and the release build when `cmd/gantry` is among them,
-the cgo passes when one is a package an app's cgo build builds other files of
-(`db`), and the tests of another package that read a changed file
+and the tests of another package that read a changed file
 (`TestCrossPackageReadsArePlanned` finds them). Every change also runs the
 checks of the whole repo (the root package, `internal/hygiene`,
 `internal/pins`, `internal/ciplan` and

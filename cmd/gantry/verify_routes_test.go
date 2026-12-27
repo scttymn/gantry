@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -20,6 +21,7 @@ func TestVerifyJSONLocal(t *testing.T) {
 	os.WriteFile(filepath.Join(root, "app", "features_test.go"), []byte("package app_test\n\nimport \"testing\"\n\nfunc TestFeatures(t *testing.T) {}\n"), 0o644)
 
 	t.Run("passing", func(t *testing.T) {
+		unsetLocalGoEnv(t)
 		steps(t, "")
 		wantReport := testkit.VerifyReport{
 			Passed:         true,
@@ -41,7 +43,7 @@ func TestVerifyJSONLocal(t *testing.T) {
 		if code != 0 || stderr != "" {
 			t.Fatalf("exit %d, stderr %q, out %q", code, stderr, out)
 		}
-		if want := []string{"env", "GANTRY_ENV=test", "GANTRY_VERIFY_JSON=1", "GANTRY_VERIFY_FEATURES=", "go", "test", "-count=1", "-v", "-run", "^TestFeatures$", "./app/"}; !reflect.DeepEqual(ran, want) {
+		if want := slices.Concat([]string{"env"}, expectedDefaultLocalGoEnv(), []string{"GANTRY_ENV=test", "GANTRY_VERIFY_JSON=1", "GANTRY_VERIFY_FEATURES=", "go", "test", "-count=1", "-v", "-run", "^TestFeatures$", "./app/"}); !reflect.DeepEqual(ran, want) {
 			t.Errorf("ran %q, want %q", ran, want)
 		}
 		var got testkit.VerifyReport
@@ -151,13 +153,14 @@ func TestRoutesDiagram(t *testing.T) {
 		{Method: "GET", Path: "/assets/", Mounted: true},
 	}
 
+	unsetLocalGoEnv(t)
 	root := shopRoot(t, fmap)
 	ran := listedRoutes(t, routeList, nil)
 	code, out, stderr := gantry(t, root, "routes", "--diagram", "--local")
 	if code != 0 || stderr != "" {
 		t.Fatalf("exit %d: %s", code, stderr)
 	}
-	if want := [][]string{{"env", "GANTRY_ENV=development", "go", "run", "./cmd/shop", "routes", "--json"}}; !reflect.DeepEqual(*ran, want) {
+	if want := [][]string{slices.Concat([]string{"env"}, expectedDefaultLocalGoEnv(), []string{"GANTRY_ENV=development", "go", "run", "./cmd/shop", "routes", "--json"})}; !reflect.DeepEqual(*ran, want) {
 		t.Errorf("ran %q, want %q", *ran, want)
 	}
 	const want = `flowchart LR
@@ -218,13 +221,14 @@ func TestVerifyBrowserCLI(t *testing.T) {
 	dir := shopApp(t, "sqlite")
 
 	t.Run("local passes browser env vars", func(t *testing.T) {
+		unsetLocalGoEnv(t)
 		got := steps(t, "")
 		code, _, stderr := gantry(t, dir, "verify", "--browser", "--artifacts", "proof", "--local")
 		if code != 0 || stderr != "" {
 			t.Fatalf("exit %d: %s", code, stderr)
 		}
 		wantDir, _ := filepath.Abs(filepath.Join(dir, "proof"))
-		want := []string{"env", "GANTRY_ENV=test", "GANTRY_VERIFY_FEATURES=", "GANTRY_VERIFY_BROWSER=1", "GANTRY_VERIFY_ARTIFACTS=" + wantDir, "go", "test", "-count=1", "-v", "-run", "^TestFeatures$", "./app/"}
+		want := slices.Concat([]string{"env"}, expectedDefaultLocalGoEnv(), []string{"GANTRY_ENV=test", "GANTRY_VERIFY_FEATURES=", "GANTRY_VERIFY_BROWSER=1", "GANTRY_VERIFY_ARTIFACTS=" + wantDir, "go", "test", "-count=1", "-v", "-run", "^TestFeatures$", "./app/"})
 		if len(*got) != 1 || !reflect.DeepEqual((*got)[0][1:], want) {
 			t.Errorf("ran %q, want %q", *got, want)
 		}

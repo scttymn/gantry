@@ -23,7 +23,7 @@ import (
 func steps(t *testing.T, fail string) *[][]string {
 	t.Helper()
 	var got [][]string
-	was, wasQuiet, wasLook, wasVersion, wasPinned := runIn, runQuietlyIn, lookPath, houstonVersion, pinnedHouston
+	was, wasQuiet, wasLook, wasVersion, wasPinned, wasGoEnv := runIn, runQuietlyIn, lookPath, houstonVersion, pinnedHouston, readGoEnv
 	runIn = func(dir, name string, args ...string) error {
 		got = append(got, append([]string{filepath.Base(dir), name}, args...))
 		if fail != "" && strings.Join(append([]string{name}, args...), " ") == fail {
@@ -39,10 +39,26 @@ func steps(t *testing.T, fail string) *[][]string {
 	pinnedHouston = func(dir string) (string, error) {
 		return filepath.Join(dir, ".gantry", "bin", "houston"), nil
 	}
+	readGoEnv = func(_ string, env []string) (goEnvValues, error) {
+		return goEnvValues{
+			CGOFlags: envValue(env, "CGO_CFLAGS"),
+			GoFlags:  envValue(env, "GOFLAGS"),
+		}, nil
+	}
 	t.Cleanup(func() {
-		runIn, runQuietlyIn, lookPath, houstonVersion, pinnedHouston = was, wasQuiet, wasLook, wasVersion, wasPinned
+		runIn, runQuietlyIn, lookPath, houstonVersion, pinnedHouston, readGoEnv = was, wasQuiet, wasLook, wasVersion, wasPinned, wasGoEnv
 	})
 	return &got
+}
+
+func envValue(env []string, key string) string {
+	val := ""
+	for _, entry := range env {
+		if k, v, ok := strings.Cut(entry, "="); ok && k == key {
+			val = v
+		}
+	}
+	return val
 }
 
 func gantry(t *testing.T, root string, args ...string) (int, string, string) {
@@ -503,6 +519,7 @@ func TestNewGantryCheckout(t *testing.T) {
 }
 
 func TestAppCommands(t *testing.T) {
+	unsetLocalGoEnv(t)
 	root := t.TempDir()
 	os.MkdirAll(filepath.Join(root, "cmd", "shop"), 0o755)
 	steps(t, "")
@@ -513,6 +530,7 @@ func TestAppCommands(t *testing.T) {
 	os.WriteFile(filepath.Join(root, "test", "features.yaml"), []byte("features: []\n"), 0o644)
 	os.MkdirAll(filepath.Join(root, "app"), 0o755)
 	os.WriteFile(filepath.Join(root, "app", "features_test.go"), []byte("package app_test\n\nimport \"testing\"\n\nfunc TestFeatures(t *testing.T) {}\n"), 0o644)
+	localPrefix := append([]string{"env"}, expectedDefaultLocalGoEnv()...)
 	for _, tc := range []struct {
 		args []string
 		want []string
@@ -521,10 +539,10 @@ func TestAppCommands(t *testing.T) {
 		{[]string{"db", "rollback", "2"}, []string{"houston", "exec", "go", "run", "./cmd/shop", "db", "rollback", "2"}},
 		{[]string{"task", "backfill", "--dry-run"}, []string{"houston", "exec", "go", "run", "./cmd/shop", "task", "backfill", "--dry-run"}},
 		{[]string{"tasks"}, []string{"houston", "exec", "go", "run", "./cmd/shop", "tasks"}},
-		{[]string{"db", "migrate", "--local"}, []string{"env", "GANTRY_ENV=development", "go", "run", "./cmd/shop", "db", "migrate"}},
+		{[]string{"db", "migrate", "--local"}, slices.Concat(localPrefix, []string{"GANTRY_ENV=development", "go", "run", "./cmd/shop", "db", "migrate"})},
 		{[]string{"routes"}, []string{"houston", "exec", "go", "run", "./cmd/shop", "routes"}},
-		{[]string{"routes", "--json", "--local"}, []string{"env", "GANTRY_ENV=development", "go", "run", "./cmd/shop", "routes", "--json"}},
-		{[]string{"verify", "--local"}, []string{"env", "GANTRY_ENV=test", "GANTRY_VERIFY_FEATURES=", "go", "test", "-count=1", "-v", "-run", "^TestFeatures$", "./app/"}},
+		{[]string{"routes", "--json", "--local"}, slices.Concat(localPrefix, []string{"GANTRY_ENV=development", "go", "run", "./cmd/shop", "routes", "--json"})},
+		{[]string{"verify", "--local"}, slices.Concat(localPrefix, []string{"GANTRY_ENV=test", "GANTRY_VERIFY_FEATURES=", "go", "test", "-count=1", "-v", "-run", "^TestFeatures$", "./app/"})},
 		{[]string{"dev", "--as", "login"}, []string{"houston", "dev", "--as", "login"}},
 		{[]string{"test"}, []string{"houston", "test"}},
 		{[]string{"deploy", "--server"}, []string{"houston", "deploy", "--server"}},
@@ -736,7 +754,7 @@ func TestNewAppProductionBuild(t *testing.T) {
 	if out, err := run("templ", "generate"); err != nil {
 		t.Fatalf("templ generate: %v\n%s", err, out)
 	}
-	if out, err := run("go", "build", "-tags", "nodynamic,nodevcheck", "./..."); err != nil {
+	if out, err := run("go", "build", "-tags", pins.SQLiteTags+",nodevcheck", "./..."); err != nil {
 		t.Fatalf("a new app's production build: %v\n%s", err, out)
 	}
 	os.MkdirAll(filepath.Join(dir, "internal", "devrules"), 0o755)
@@ -753,7 +771,7 @@ func Wrap(h http.Handler) http.Handler { return web.DevelopmentWithRules(h, ".",
 	if out, err := run("go", "vet", "./internal/devrules"); err != nil {
 		t.Fatalf("the development build should compile the call: %v\n%s", err, out)
 	}
-	if out, err := run("go", "build", "-tags", "nodynamic,nodevcheck", "./..."); err == nil || !strings.Contains(out, "undefined: web.DevelopmentWithRules") {
+	if out, err := run("go", "build", "-tags", pins.SQLiteTags+",nodevcheck", "./..."); err == nil || !strings.Contains(out, "undefined: web.DevelopmentWithRules") {
 		t.Fatalf("the production build should fail naming web.DevelopmentWithRules: %v\n%s", err, out)
 	}
 }

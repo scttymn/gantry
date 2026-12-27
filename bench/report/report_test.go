@@ -107,29 +107,24 @@ func stacks(samples map[*[]string]int64) *profile.Profile {
 	return p
 }
 
-// A sample is the layer's whose frame is innermost, the Go runtime's and
-// the standard library's helpers aside: compiling SQL apart from running
-// it, a syscall the network's or SQLite's by who made it, garbage made by
-// JSON JSON's. A stack no layer has a frame in is "other", not left out:
-// the shares are the whole profile.
 func TestLayers(t *testing.T) {
 	handler := []string{"feed/app/posts.Controller.Index", "github.com/scttymn/gantry/web.(*Router).Wrap.func1", "net/http.(*conn).serve"}
 	on := func(frames ...string) *[]string { s := append(frames, handler...); return &s }
 	got := Layers(stacks(map[*[]string]int64{
-		on("modernc.org/sqlite/lib._sqlite3VdbeExec", "modernc.org/sqlite/lib.Xsqlite3_step", "modernc.org/sqlite.(*stmt).query", "database/sql.(*DB).queryDC", "feed/app/models.(*Queries).Feed"):                                   30,
-		on("internal/runtime/syscall/linux.Syscall6", "modernc.org/libc.Xpread", "modernc.org/sqlite/lib._unixRead", "modernc.org/sqlite.(*rows).Next", "database/sql.(*Rows).Next"):                                                 5,
-		on("modernc.org/sqlite/lib._yy_reduce", "modernc.org/sqlite/lib.Xsqlite3_prepare_v3", "modernc.org/sqlite.(*conn).prepareV3", "modernc.org/sqlite.newStmt", "database/sql.(*DB).queryDC", "feed/app/models.(*Queries).Feed"): 20,
-		on("runtime.mapaccess1_faststr", "database/sql.(*DB).conn", "feed/app/models.(*Queries).Feed"):                                                                                                                               4,
-		on("sync.(*Mutex).Lock", "github.com/scttymn/gantry/db.(*cachingConn).stmt", "database/sql.(*DB).queryDC"):                                                                                                                   1,
-		{"internal/runtime/syscall/linux.Syscall6", "syscall.write", "internal/poll.(*FD).Write", "net.(*conn).Write", "bufio.(*Writer).Flush", "net/http.(*response).finishRequest", "net/http.(*conn).serve"}:                      12,
-		{"runtime.memmove", "bufio.(*Reader).fill", "net/http.(*conn).readRequest", "net/http.(*conn).serve"}:                                                                                                                        3,
-		on("runtime.mallocgc", "runtime.growslice", "encoding/json/v2.marshalEncode", "encoding/json.Marshal", "github.com/scttymn/gantry/web.JSON"):                                                                                 8,
-		on("strings.EqualFold", "github.com/scttymn/gantry/web.BearerToken", "feed/app/shared/bearer.Tokens.Require"):                                                                                                                2,
-		{"compress/flate.(*compressor).deflate", "github.com/scttymn/gantry/compress.(*writer).Write", "net/http.(*conn).serve"}:                                                                                                     1,
-		{"time.Now", "github.com/scttymn/gantry/jobs.(*Queue).Run"}:                                                                                                                                                                  3,
-		on("crypto/internal/fips140/sha256.blockSHA2", "crypto/hmac.(*hmac).Sum", "feed/app/shared/bearer.Tokens.verify", "feed/app/shared/bearer.Tokens.Require"):                                                                   4,
-		{"runtime.scanobject", "runtime.gcDrain", "runtime.gcBgMarkWorker"}:                                                                                                                                                          5,
-		{"runtime.futex", "runtime.notesleep", "runtime.schedule", "runtime.mcall"}:                                                                                                                                                  1,
+		on("runtime.cgocall", "github.com/scttymn/gantry/db._Cfunc_gantry_step", "github.com/scttymn/gantry/db.(*cRows).step", "database/sql.(*DB).queryDC", "feed/app/models.(*Queries).Feed"):                 30,
+		on("runtime.cgocall", "github.com/scttymn/gantry/db._Cfunc_sqlite3_reset", "github.com/scttymn/gantry/db.(*cStmt).reset", "database/sql.(*Rows).Next"):                                                  5,
+		on("runtime.cgocall", "github.com/scttymn/gantry/db._Cfunc_gantry_prepare", "github.com/scttymn/gantry/db.(*cConn).compile", "database/sql.(*DB).queryDC", "feed/app/models.(*Queries).Feed"):           20,
+		on("runtime.mapaccess1_faststr", "database/sql.(*DB).conn", "feed/app/models.(*Queries).Feed"):                                                                                                          4,
+		on("sync.(*Mutex).Lock", "github.com/scttymn/gantry/db.(*cachingConn).stmt", "database/sql.(*DB).queryDC"):                                                                                              1,
+		{"internal/runtime/syscall/linux.Syscall6", "syscall.write", "internal/poll.(*FD).Write", "net.(*conn).Write", "bufio.(*Writer).Flush", "net/http.(*response).finishRequest", "net/http.(*conn).serve"}: 12,
+		{"runtime.memmove", "bufio.(*Reader).fill", "net/http.(*conn).readRequest", "net/http.(*conn).serve"}:                                                                                                   3,
+		on("runtime.mallocgc", "runtime.growslice", "encoding/json/v2.marshalEncode", "encoding/json.Marshal", "github.com/scttymn/gantry/web.JSON"):                                                            8,
+		on("strings.EqualFold", "github.com/scttymn/gantry/web.BearerToken", "feed/app/shared/bearer.Tokens.Require"):                                                                                           2,
+		{"compress/flate.(*compressor).deflate", "github.com/scttymn/gantry/compress.(*writer).Write", "net/http.(*conn).serve"}:                                                                                1,
+		{"time.Now", "github.com/scttymn/gantry/jobs.(*Queue).Run"}:                                                                                                                                             3,
+		on("crypto/internal/fips140/sha256.blockSHA2", "crypto/hmac.(*hmac).Sum", "feed/app/shared/bearer.Tokens.verify", "feed/app/shared/bearer.Tokens.Require"):                                              4,
+		{"runtime.scanobject", "runtime.gcDrain", "runtime.gcBgMarkWorker"}:                                                                                                                                     5,
+		{"runtime.futex", "runtime.notesleep", "runtime.schedule", "runtime.mcall"}:                                                                                                                             1,
 		{"strings.Index", "main.main", "runtime.main"}: 1,
 	}), "feed")
 	want := map[string]float64{
@@ -152,9 +147,6 @@ func TestLayers(t *testing.T) {
 	}
 }
 
-// With SQLite compiled from C, its time is in the calls from gantry's db
-// into it: compiling when the call is the one that compiles, running for
-// any other. The Go around those calls is gantry's db, as before.
 func TestLayersCompiledSQLite(t *testing.T) {
 	db := func(frames ...string) *[]string {
 		s := append(frames, "database/sql.(*DB).queryDC", "feed/app/models.(*Queries).Feed", "net/http.(*conn).serve")

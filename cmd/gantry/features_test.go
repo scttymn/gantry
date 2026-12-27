@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -69,13 +70,14 @@ var shopRoutes = []web.Route{
 }
 
 func TestGenerateFeaturesCreatesTheMap(t *testing.T) {
+	unsetLocalGoEnv(t)
 	root := shopRoot(t, "")
 	ran := listedRoutes(t, shopRoutes, nil)
 	code, out, stderr := gantry(t, root, "g", "features", "--local")
 	if code != 0 {
 		t.Fatalf("exit %d: %s", code, stderr)
 	}
-	if want := [][]string{{"env", "GANTRY_ENV=development", "go", "run", "./cmd/shop", "routes", "--json"}}; !reflect.DeepEqual(*ran, want) {
+	if want := [][]string{slices.Concat([]string{"env"}, expectedDefaultLocalGoEnv(), []string{"GANTRY_ENV=development", "go", "run", "./cmd/shop", "routes", "--json"})}; !reflect.DeepEqual(*ran, want) {
 		t.Errorf("ran %q, want %q", *ran, want)
 	}
 	path := filepath.Join(root, "test", "features.yaml")

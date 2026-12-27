@@ -29,7 +29,6 @@ func sampleInputs() Inputs {
 		return p
 	}
 	db := pkg("db", "internal/pins", "internal/env", "test:internal/testenv")
-	db.DiffersWithCGO = true
 	return Inputs{
 		Module: testMod,
 		Packages: []Package{
@@ -50,7 +49,7 @@ func sampleInputs() Inputs {
 			pkg("jobs", "db", "test:internal/testenv"),
 			pkg("auth", "db", "sign", "token", "web", "test:internal/testenv"),
 			pkg("testkit", "db", "web", "internal/featuremap", "test:internal/testenv"),
-			pkg("cmd/gantry", "devcheck", "internal/pins", "testkit", "test:internal/testenv"),
+			pkg("cmd/gantry", "devcheck", "internal/featuremap", "internal/pins", "test:testkit", "test:internal/testenv"),
 			pkg("assets"),
 			pkg("ws"),
 			pkg("ws/internal/autobahn", "ws"),
@@ -101,7 +100,7 @@ func TestPlanDocs(t *testing.T) {
 	if !slices.Equal(got.Runs, []Run{docsRun}) {
 		t.Errorf("Runs = %v, want the docs' commands", got.Runs)
 	}
-	if got.NeedCGO || got.NeedPostgres || got.NeedRace || got.NeedLint || got.NeedVet || got.NeedFmt || got.NeedTidy || got.NeedVuln || got.NeedRelease {
+	if got.NeedPostgres || got.NeedRace || got.NeedLint || got.NeedVet || got.NeedFmt || got.NeedTidy || got.NeedVuln || got.NeedRelease {
 		t.Errorf("heavy checks for a doc: %+v", got)
 	}
 	if len(got.TLASpecs) != 0 || len(got.FuzzTargets) != 0 || len(got.ShellScripts) != 0 || len(got.BenchModules) != 0 {
@@ -147,9 +146,6 @@ func TestPlanLeafPackageClosure(t *testing.T) {
 	if !got.NeedRelease {
 		t.Errorf("a generated app imports auth, which imports token, so the release build runs: %+v", got)
 	}
-	if got.NeedCGO || got.NeedLintCGO {
-		t.Errorf("token edit needs no cgo pass: %+v", got)
-	}
 }
 
 func TestPlanGeneratedAppsImports(t *testing.T) {
@@ -174,15 +170,12 @@ func TestPlanWebTargetsFuzzAndBenchFeed(t *testing.T) {
 	}
 }
 
-func TestPlanCGO(t *testing.T) {
+func TestPlanDBClosure(t *testing.T) {
 	for _, f := range []string{"db/sqlite_c.go", "internal/pins/pins.go", "internal/env/env.go"} {
 		got := Plan([]string{f}, sampleInputs())
-		if !got.NeedCGO || !got.NeedLintCGO || !got.NeedPostgres || !got.NeedRace || !slices.Contains(got.Packages, "./db") {
-			t.Errorf("%s reaches ./db, which an app's cgo build builds differently, and doesn't test it with cgo, on Postgres, with the race detector: %+v", f, got)
+		if !got.NeedPostgres || !got.NeedRace || !got.NeedVet || !got.NeedLint || !slices.Contains(got.Packages, "./db") {
+			t.Errorf("%s reaches ./db and doesn't plan db's checks: %+v", f, got)
 		}
-	}
-	if got := Plan([]string{"token/token.go"}, sampleInputs()); got.NeedCGO || got.NeedLintCGO {
-		t.Errorf("token/token.go reaches nothing cgo builds differently: %+v", got)
 	}
 }
 
@@ -243,7 +236,7 @@ func TestPlanShellScript(t *testing.T) {
 	if !slices.Equal(got.ShellScripts, []string{".githooks/pre-push"}) {
 		t.Errorf("ShellScripts = %v", got.ShellScripts)
 	}
-	if got.Full || got.NeedCGO || got.NeedRace || got.NeedLint || got.NeedRelease {
+	if got.Full || got.NeedRace || got.NeedLint || got.NeedRelease {
 		t.Errorf("the hook's change needs no Go checks but its test's: %+v", got)
 	}
 }
