@@ -25,15 +25,11 @@ import (
 	"golang.org/x/net/websocket"
 
 	"github.com/scttymn/gantry/internal/env"
+	"github.com/scttymn/gantry/internal/featuremap"
 )
 
 // Viewport is a browser window size used by VerifyBrowser.
-type Viewport struct {
-	Name   string `json:"name"`
-	Width  int    `json:"width"`
-	Height int    `json:"height"`
-	Mobile bool   `json:"mobile"`
-}
+type Viewport = featuremap.Viewport
 
 // DefaultViewports are the desktop and mobile sizes VerifyBrowser checks when
 // BrowserOptions.Viewports is empty.
@@ -56,28 +52,11 @@ type BrowserOptions struct {
 // BrowserManifest is the manifest VerifyBrowser writes to
 // <artifacts>/manifest.json and attaches to VerifyReport when
 // GANTRY_VERIFY_BROWSER=1.
-type BrowserManifest struct {
-	Passed    bool                 `json:"passed"`
-	Failures  int                  `json:"failures"`
-	Viewports []Viewport           `json:"viewports"`
-	Checks    []BrowserCheckResult `json:"checks"`
-}
+type BrowserManifest = featuremap.BrowserManifest
 
 // BrowserCheckResult is one feature visit rendered in headless Chrome at one
 // viewport for one role.
-type BrowserCheckResult struct {
-	Feature        string   `json:"feature"`
-	Role           Role     `json:"role"`
-	Path           string   `json:"path"`
-	Viewport       string   `json:"viewport"`
-	Status         int      `json:"status"`
-	Passed         bool     `json:"passed"`
-	Screenshot     string   `json:"screenshot,omitempty"`
-	JSErrors       []string `json:"js_errors"`
-	ConsoleErrors  []string `json:"console_errors"`
-	FailedRequests []string `json:"failed_requests"`
-	Errors         []string `json:"errors"`
-}
+type BrowserCheckResult = featuremap.BrowserCheckResult
 
 // VerifyBrowser renders each permitted feature visit in test/features.yaml
 // through headless Chrome via CDP at each viewport, failing on uncaught JS

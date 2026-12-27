@@ -2,15 +2,10 @@
 # request whole: what it bumps in one module it bumps in every module that has
 # it, so none arrives failing for want of a change elsewhere. ci.yml checks
 # every module listed here is tidy (TestModulesAreAllChecked).
-#
-# Not bumped here: what's also copied by hand, where Dependabot can't change
-# every copy. That's templ, Go's, sqlc's and Postgres's images (internal/pins,
-# and the copies its test checks), and modernc.org/libc. CONTRIBUTING.md says
-# how to bump them, each in one pull request.
 version: 2
 updates:
   - package-ecosystem: gomod
-    directories: ["/", "/bench", "/bench/sqlite3way", "/bench/feed"]
+    directories: ["/", "/bench", "/bench/feed"]
     schedule:
       interval: weekly
     # Indirect requirements too: bench/feed builds against the gantry it's in
@@ -24,14 +19,7 @@ updates:
       # internal/pins.Templ, the Dockerfiles and every generated _templ.go
       # say which templ.
       - dependency-name: github.com/a-h/templ
-      # modernc.org/sqlite runs on the libc its go.mod requires and no other,
-      # and brings it (TestModulesHaveGantrysSQLite).
-      - dependency-name: modernc.org/libc
     groups:
-      # The translated SQLite and the C one are one SQLite release, so they
-      # move together (TestSQLiteCVersionMatchesTranslated).
-      sqlite:
-        patterns: ["modernc.org/sqlite", "github.com/mattn/go-sqlite3"]
       # Any other: a pull request each, in every module that has it.
       each:
         patterns: ["*"]

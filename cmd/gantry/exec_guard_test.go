@@ -27,6 +27,7 @@ func defaultExecGuardConfig() execGuardConfig {
 			"hooks.go:git":            "git",
 			"houston.go:execCommand":  "",
 			"houston.go:outputIn":     "",
+			"houston.go:readGoEnv":    "go",
 			"new.go:runQuietlyIn":     "",
 			"new.go:houstonVersion":   "houston",
 			"new.go:pinnedHouston":    "",

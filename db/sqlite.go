@@ -2,28 +2,12 @@ package db
 
 import (
 	"database/sql"
-	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 )
 
 var sqlitePragmas = []string{"busy_timeout(5000)", "journal_mode(WAL)", "foreign_keys(1)", "synchronous(NORMAL)", "temp_store(MEMORY)"}
-
-func sqliteDSN(path string, readOnly bool) string {
-	q := url.Values{}
-	for _, p := range sqlitePragmas {
-		q.Add("_pragma", p)
-	}
-	if readOnly {
-		q.Add("_pragma", "query_only(1)")
-	} else {
-		q.Set("_txlock", "immediate")
-	}
-	q.Set("_time_format", "sqlite")
-	q.Set("_timezone", "UTC")
-	return "file:" + path + "?" + q.Encode()
-}
 
 func sqlitePool(path string, readOnly bool) (*sql.DB, error) {
 	c, err := sqliteConnector(path, readOnly)

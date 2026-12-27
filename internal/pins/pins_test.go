@@ -42,8 +42,7 @@ func find(t *testing.T, file, re string) string {
 }
 
 func TestCopiesMatchTheirPin(t *testing.T) {
-	workflows := []string{".github/workflows/ci.yml", ".github/workflows/release.yml"}
-	scripts := []string{workflows[0], workflows[1], "bin/bench", "bin/ci", "CONTRIBUTING.md"}
+	sqliteCopies := []string{"Dockerfile", "bin/bench"}
 	postgres := regexp.MustCompile(`\Apostgres:(\d+)\b`).FindStringSubmatch(PostgresImage)
 	if postgres == nil {
 		t.Fatalf("PostgresImage %q has no major version", PostgresImage)
@@ -58,7 +57,6 @@ func TestCopiesMatchTheirPin(t *testing.T) {
 		{"Go", find(t, "go.mod", `(?m)^go (\S+)$`), "go.mod's go line", []handCopy{
 			{"internal/pins/pins.go", `\bGo\s*=\s*"([^"]*)"`},
 			{"bench/go.mod", `(?m)^go (\S+)$`},
-			{"bench/sqlite3way/go.mod", `(?m)^go (\S+)$`},
 		}},
 		{"templ", find(t, "go.mod", `(?m)^\s*github\.com/a-h/templ (\S+)`), "go.mod's templ requirement", []handCopy{
 			{"internal/pins/pins.go", `\bTempl\s*=\s*"([^"]*)"`},
@@ -81,8 +79,8 @@ func TestCopiesMatchTheirPin(t *testing.T) {
 			{".github/workflows/ci.yml", `\b(postgres:\d+@sha256:[0-9a-f]+)`},
 			{"bin/ci", `\b(postgres:\d+@sha256:[0-9a-f]+)`},
 		}},
-		{"SQLite's C flags", SQLiteCFlags, "internal/pins/pins.go (SQLiteCFlags)", all(scripts, `CGO_CFLAGS="([^"]+)"`)},
-		{"SQLite's build tags", SQLiteTags, "internal/pins/pins.go (SQLiteTags)", all(scripts, `-tags[ =](?:bench,)?([\w,]+)`)},
+		{"SQLite's C flags", SQLiteCFlags, "internal/pins/pins.go (SQLiteCFlags)", all(sqliteCopies, `CGO_CFLAGS="([^"]+)"`)},
+		{"SQLite's build tags", SQLiteTags, "internal/pins/pins.go (SQLiteTags)", all(sqliteCopies, `-tags[ =](?:bench,)?([\w,]+)`)},
 		{"Temurin's image", TemurinImage, "internal/pins/pins.go (TemurinImage)", []handCopy{{"bin/tlc", `\b(eclipse-temurin:\S+)`}}},
 		{"TLA+ version", TLAVersion, "internal/pins/pins.go (TLAVersion)", []handCopy{{"bin/tlc", `tla_version=(v[\d.]+)`}}},
 		{"TLA+ jar digest", TLASHA256, "internal/pins/pins.go (TLASHA256)", []handCopy{{"bin/tlc", `tla_sha256=([0-9a-f]{64})`}}},
@@ -130,7 +128,7 @@ func TestSQLiteTagsSelectTheCBuild(t *testing.T) {
 	tags := strings.Split(SQLiteTags, ",")
 	for _, tag := range regexp.MustCompile(`\bsqlite_\w+`).FindAllString(build, -1) {
 		if !slices.Contains(tags, tag) {
-			t.Errorf("db/sqlite_c.go is built with %s, and SQLiteTags (internal/pins/pins.go) hasn't it: an app's build would have the translated SQLite", tag)
+			t.Errorf("db/sqlite_c.go is built with %s, and SQLiteTags (internal/pins/pins.go) hasn't it: a build using SQLiteTags would fail to compile db", tag)
 		}
 	}
 }

@@ -6,6 +6,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/scttymn/gantry/internal/pins"
 )
 
 func goCommand(t *testing.T, args ...string) string {
@@ -26,7 +28,7 @@ func TestProductionBuildLeavesOutDevcheck(t *testing.T) {
 		t.Skip("-short")
 	}
 	const devcheck = "github.com/scttymn/gantry/devcheck"
-	list := goCommand(t, "list", "-tags", "nodevcheck", "-f", `{{.ImportPath}} {{join .Deps " "}}`, "github.com/scttymn/gantry/...")
+	list := goCommand(t, "list", "-tags", pins.SQLiteTags+",nodevcheck", "-f", `{{.ImportPath}} {{join .Deps " "}}`, "github.com/scttymn/gantry/...")
 	var offenders []string
 	for _, line := range strings.Split(strings.TrimSpace(list), "\n") {
 		pkg, deps, _ := strings.Cut(line, " ")
@@ -46,7 +48,7 @@ func TestProductionBuildDevelopmentStub(t *testing.T) {
 	if testing.Short() {
 		t.Skip("-short")
 	}
-	out := goCommand(t, "test", "-count=1", "-v", "-tags", "nodevcheck", "-run", "^TestDevelopmentWithoutChecks$", "github.com/scttymn/gantry/web")
+	out := goCommand(t, "test", "-count=1", "-v", "-tags", pins.SQLiteTags+",nodevcheck", "-run", "^TestDevelopmentWithoutChecks$", "github.com/scttymn/gantry/web")
 	if !strings.Contains(out, "--- PASS: TestDevelopmentWithoutChecks") {
 		t.Fatalf("the nodevcheck build's development test didn't run:\n%s", out)
 	}

@@ -189,7 +189,7 @@ func TestBinCIRunsCIPlansPlan(t *testing.T) {
 			if len(called(calls, c.plans)) != 1 {
 				t.Errorf("bin/ci didn't plan with %q: %q", c.plans, calls)
 			}
-			for _, want := range []string{"go test ./a", "go test -run ^Bee$ ./b", "go test -fuzz=^FuzzA$ -fuzztime=1s ./a", "go vet ./a"} {
+			for _, want := range []string{"go test -ldflags -linkmode external -extldflags -static ./a", "go test -run ^Bee$ ./b", "go test -fuzz=^FuzzA$ -fuzztime=1s ./a", "go vet ./a"} {
 				if len(called(calls, want)) == 0 {
 					t.Errorf("bin/ci didn't run the plan's %q:\n%s", want, out)
 				}

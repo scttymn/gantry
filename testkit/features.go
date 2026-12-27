@@ -55,12 +55,12 @@ type Visit struct {
 
 // Role is who a feature is for. Each can do what the one before it can: a
 // public page is for everyone, an admin's only for admins.
-type Role string
+type Role = featuremap.Role
 
 const (
-	Public   Role = "public"
-	SignedIn Role = "signed-in"
-	Admin    Role = "admin"
+	Public   = featuremap.Public
+	SignedIn = featuremap.SignedIn
+	Admin    = featuremap.Admin
 )
 
 var allRoles = []Role{Public, SignedIn, Admin}
@@ -119,62 +119,23 @@ func rank(r Role) int { return slices.Index(allRoles, r) }
 // VerifyReport is the structured result of Verify, also written as one JSON
 // line prefixed with VerifyJSONPrefix when GANTRY_VERIFY_JSON=1 (for
 // `bin/gantry verify --json`).
-type VerifyReport struct {
-	Passed         bool            `json:"passed"`
-	Failures       int             `json:"failures"`
-	Routes         int             `json:"routes"`
-	UnmappedRoutes []string        `json:"unmapped_routes"`
-	Features       []FeatureResult `json:"features"`
-	// the features GANTRY_VERIFY_FEATURES chose; empty when it verified
-	// every one
-	Selected []string `json:"selected"`
-	// failures of features GANTRY_VERIFY_FEATURES left out, which have no
-	// entry in Features
-	Errors  []string         `json:"errors"`
-	Browser *BrowserManifest `json:"browser,omitempty"`
-}
+type VerifyReport = featuremap.VerifyReport
 
 // FeatureResult is one feature's verification outcome in VerifyReport.
-type FeatureResult struct {
-	Name      string        `json:"name"`
-	Role      Role          `json:"role"`
-	Cacheable bool          `json:"cacheable"`
-	Passed    bool          `json:"passed"`
-	Routes    []string      `json:"routes"`
-	Visits    []VisitResult `json:"visits"`
-	Cache     []CacheResult `json:"cache"`
-	Leaks     []LeakResult  `json:"leaks"`
-	Errors    []string      `json:"errors"`
-}
+type FeatureResult = featuremap.FeatureResult
 
 // VisitResult is one visit check for a feature as a specific role.
-type VisitResult struct {
-	Path    string `json:"path"`
-	Role    Role   `json:"role"`
-	Status  int    `json:"status"`
-	Allowed bool   `json:"allowed"`
-	Passed  bool   `json:"passed"`
-	Error   string `json:"error,omitempty"`
-}
+type VisitResult = featuremap.VisitResult
 
 // CacheResult is one page-cache header and 304 check for a cacheable visit.
-type CacheResult struct {
-	Path   string `json:"path"`
-	Passed bool   `json:"passed"`
-	Error  string `json:"error,omitempty"`
-}
+type CacheResult = featuremap.CacheResult
 
 // LeakResult is one cross-user cache-leak check for a cacheable visit and role.
-type LeakResult struct {
-	Path   string `json:"path"`
-	Role   Role   `json:"role"`
-	Passed bool   `json:"passed"`
-	Error  string `json:"error,omitempty"`
-}
+type LeakResult = featuremap.LeakResult
 
 // VerifyJSONPrefix marks the compact JSON line Verify prints when
 // GANTRY_VERIFY_JSON=1 so `bin/gantry verify --json` can extract it from test output.
-const VerifyJSONPrefix = "GANTRY_VERIFY_JSON:"
+const VerifyJSONPrefix = featuremap.VerifyJSONPrefix
 
 var verifyJSONOut io.Writer = os.Stdout
 

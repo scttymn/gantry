@@ -7,18 +7,13 @@
 // are the same pool. Queries say which they need: models.New(d.Read) for a
 // page, d.Tx for a change.
 //
-// A build with cgo, as an app's is, has SQLite compiled from C through
-// gantry's own small binding, made to answer as the translated build's
-// driver (modernc.org/sqlite) does: its arguments, scripts, times, values
-// and errors are that driver's, and the tests that pin them run on both
-// builds. It opens a connection without SQLite's own lock (database/sql
-// lets one goroutine at a time use a connection), has SQLite count no
-// allocations under a lock all connections share, and reads a row in one
-// call from Go to C. It needs SQLite compiled with the options an app's
-// Dockerfile sets (the build tags and CGO_CFLAGS in internal/pins), so an
-// app's SQL means the same in both builds; without them it doesn't start.
-// Any other build (the gantry CLI, a cgo build without the options) has
-// SQLite translated from C to Go, which has them all.
+// On SQLite, gantry compiles SQLite from C through its own small binding
+// (db/sqlite_c.go). It opens each connection without SQLite's own lock
+// (database/sql lets one goroutine at a time use a connection), disables
+// SQLite's shared-lock allocation counter, and reads a row in one call
+// from Go to C. It requires cgo and the build tags and CGO_CFLAGS in
+// internal/pins; without the build tags it fails to compile, and without
+// the C flags it panics at startup.
 //
 // On SQLite, every connection has WAL (readers never wait for the writer),
 // a busy timeout (a connection waits for a lock instead of failing, until

@@ -11,12 +11,7 @@
 // Dockerfile runs every check. Each spec/*.tla models a package's code, and
 // a change to that code runs it (TestEverySpecHasAnOwner); a spec/ config
 // runs the spec named by its name up to its first dot, as bin/tlc pairs
-// them, and one with no spec runs every spec, so bin/tlc fails on it. A file
-// another package's test reads runs that package's tests
-// (TestCrossPackageReadsArePlanned), and a change reaching a package an app's
-// cgo build builds differently runs the cgo passes. A change reaching ws, or
-// its Autobahn server, runs ws's checks no Linux container can: its tests on
-// macOS (kqueue), its builds for other systems, and the Autobahn suite.
+// them, and one with no spec runs every spec, so bin/tlc fails on it.
 package ciplan
 
 import (
@@ -26,18 +21,12 @@ import (
 	"strings"
 )
 
-// Package is one Go package of the module: `go list -json`'s fields, its
-// imports from every build CI tests. DiffersWithCGO is whether an app's
-// build, with cgo and SQLite's tags, builds other files of the package
-// (db/sqlite_c.go), or builds only it: a change reaching it runs the cgo pass
-// and the cgo vet and lint.
 type Package struct {
-	ImportPath     string
-	Dir            string
-	Imports        []string
-	UnitImports    []string
-	XUnitImports   []string
-	DiffersWithCGO bool
+	ImportPath   string
+	Dir          string
+	Imports      []string
+	UnitImports  []string
+	XUnitImports []string
 }
 
 // FuzzTarget identifies one Go fuzz test to smoke-run.
@@ -103,12 +92,10 @@ type Result struct {
 	Full         bool         `json:"full"`
 	NeedTidy     bool         `json:"need_tidy"`
 	NeedPostgres bool         `json:"need_postgres"`
-	NeedCGO      bool         `json:"need_cgo"`
 	NeedRace     bool         `json:"need_race"`
 	NeedVet      bool         `json:"need_vet"`
 	NeedFmt      bool         `json:"need_fmt"`
 	NeedLint     bool         `json:"need_lint"`
-	NeedLintCGO  bool         `json:"need_lint_cgo"`
 	NeedVuln     bool         `json:"need_vuln"`
 	NeedRelease  bool         `json:"need_release"`
 	NeedWS       bool         `json:"need_ws"`
@@ -124,8 +111,8 @@ type Result struct {
 
 // Any reports whether the plan includes any work to run.
 func (r Result) Any() bool {
-	return r.Full || r.NeedTidy || r.NeedCGO || r.NeedRace || r.NeedVet ||
-		r.NeedFmt || r.NeedLint || r.NeedLintCGO || r.NeedVuln || r.NeedRelease || r.NeedWS || r.NeedJS ||
+	return r.Full || r.NeedTidy || r.NeedRace || r.NeedVet ||
+		r.NeedFmt || r.NeedLint || r.NeedVuln || r.NeedRelease || r.NeedWS || r.NeedJS ||
 		len(r.Packages) > 0 || len(r.Runs) > 0 || len(r.BenchModules) > 0 ||
 		len(r.ShellScripts) > 0 || len(r.TLASpecs) > 0 || len(r.FuzzTargets) > 0
 }
@@ -136,12 +123,10 @@ func FullPlan(allSpecs, allScripts []string) Result {
 		Full:         true,
 		NeedTidy:     true,
 		NeedPostgres: true,
-		NeedCGO:      true,
 		NeedRace:     true,
 		NeedVet:      true,
 		NeedFmt:      true,
 		NeedLint:     true,
-		NeedLintCGO:  true,
 		NeedVuln:     true,
 		NeedRelease:  true,
 		NeedWS:       true,
@@ -203,7 +188,6 @@ func Plan(changed []string, in Inputs) Result {
 		case f == ".golangci.yml" || f == "staticcheck.conf":
 			lintAll = true
 			res.NeedLint = true
-			res.NeedLintCGO = true
 			bench["bench"] = true
 			bench["bench/feed"] = true
 
@@ -245,18 +229,10 @@ func Plan(changed []string, in Inputs) Result {
 			bench["bench/feed"] = true
 			runs[benchFeedRun] = true
 
-		case f == "bench/sqlite3way/go.mod" || f == "bench/sqlite3way/go.sum":
-			res.NeedTidy = true
-
 		case strings.HasPrefix(f, "bench/feed/"):
 			bench["bench/feed"] = true
 			runs[benchFeedRun] = true
 			res.NeedLint = res.NeedLint || linted
-			if goFile {
-				res.NeedFmt, res.NeedTidy = true, true
-			}
-
-		case strings.HasPrefix(f, "bench/sqlite3way/"):
 			if goFile {
 				res.NeedFmt, res.NeedTidy = true, true
 			}
@@ -288,9 +264,6 @@ func Plan(changed []string, in Inputs) Result {
 	for imp := range closure {
 		if benchFeedSet[imp] {
 			bench["bench/feed"] = true
-		}
-		if g.differsWithCGO[imp] {
-			res.NeedCGO, res.NeedLintCGO = true, true
 		}
 		tested[imp] = true
 	}
@@ -334,27 +307,24 @@ func Plan(changed []string, in Inputs) Result {
 }
 
 type graph struct {
-	dirToImport    map[string]string
-	importToDir    map[string]string
-	revDeps        map[string][]string
-	usesPostgres   map[string]bool
-	differsWithCGO map[string]bool
+	dirToImport  map[string]string
+	importToDir  map[string]string
+	revDeps      map[string][]string
+	usesPostgres map[string]bool
 }
 
 func newGraph(in Inputs) graph {
 	g := graph{
-		dirToImport:    map[string]string{},
-		importToDir:    map[string]string{},
-		revDeps:        map[string][]string{},
-		usesPostgres:   map[string]bool{},
-		differsWithCGO: map[string]bool{},
+		dirToImport:  map[string]string{},
+		importToDir:  map[string]string{},
+		revDeps:      map[string][]string{},
+		usesPostgres: map[string]bool{},
 	}
 	testenv := in.Module + "/internal/testenv"
 	for _, p := range in.Packages {
 		d := normalizeDir(p.Dir)
 		g.dirToImport[d] = p.ImportPath
 		g.importToDir[p.ImportPath] = d
-		g.differsWithCGO[p.ImportPath] = p.DiffersWithCGO
 		for _, imp := range slices.Concat(p.Imports, p.UnitImports, p.XUnitImports) {
 			if imp == testenv {
 				g.usesPostgres[p.ImportPath] = true

@@ -106,9 +106,6 @@ var LayerOrder = []string{RunningSQL, CompilingSQL, Database, Network, JSON, Web
 // (the runtime, syscalls, strings, crypto and the rest of the standard
 // library) is whoever called it.
 var packages = []struct{ pkg, layer string }{
-	{"modernc.org/sqlite", RunningSQL},
-	{"modernc.org/libc", RunningSQL},
-	{"modernc.org/memory", RunningSQL},
 	{"database/sql", Database},
 	{"github.com/scttymn/gantry/db", Database},
 	{"encoding/json", JSON},
@@ -124,8 +121,6 @@ var packages = []struct{ pkg, layer string }{
 // C (db/sqlite_c.go): the time in C is the call's.
 const cSQLite = "github.com/scttymn/gantry/db._Cfunc_"
 
-const moderncPrepare = "modernc.org/sqlite.(*conn).prepareV3"
-
 // in reports whether a function ("net/http.(*conn).serve") is in a package
 // or under it.
 func in(function, pkg string) bool {
@@ -135,12 +130,11 @@ func in(function, pkg string) bool {
 // Layers is each layer's share of a CPU profile, 0 to 1; app is the app's
 // module ("feed"). A sample is the layer's whose frame is innermost in its
 // stack: a syscall under net/http is the network's, one under SQLite is
-// SQLite's, and garbage made encoding JSON is JSON's. SQLite's time is
-// compiling when the driver's prepare is in the stack, and running
-// otherwise; compiled from C, it's the calls from gantry's db into it. A
-// stack that's the runtime's alone (the collector, the
-// scheduler) is the runtime's, and one no layer has a frame in is other:
-// the shares are the whole profile.
+// SQLite's, and garbage made encoding JSON is JSON's. SQLite's time is the
+// calls from gantry's db into C SQLite: compiling when gantry_prepare is in
+// the stack, and running otherwise. A stack that's the runtime's alone (the
+// collector, the scheduler) is the runtime's, and one no layer has a frame in
+// is other: the shares are the whole profile.
 func Layers(p *profile.Profile, app string) map[string]float64 {
 	sums := map[string]int64{}
 	var total int64
@@ -164,7 +158,7 @@ func layerOf(s *profile.Sample, app string) string {
 	for _, loc := range s.Location {
 		for _, line := range loc.Line {
 			name := line.Function.Name
-			if name == moderncPrepare || name == cSQLite+"gantry_prepare" {
+			if name == cSQLite+"gantry_prepare" {
 				compiling = true
 			}
 			if !in(name, "runtime") && !in(name, "internal/runtime") {
