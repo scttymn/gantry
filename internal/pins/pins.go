@@ -10,16 +10,16 @@ const (
 	// Templ is go.mod's templ, so an app generates with the one gantry builds with.
 	Templ = "v0.3.1118"
 	// GolangciLint is the golangci-lint release CI and generated apps' CI run.
-	GolangciLint = "v2.15.0"
+	GolangciLint = "v2.16.0"
 	// GolangImage is the toolchain stage's base: gantry's (bin/go) and an app's.
 	// The images are tag@digest, the multi-arch index's: the digest is what's
 	// pulled. They're bumped by hand, with their copies (CONTRIBUTING.md).
-	GolangImage = "golang:1.27-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f"
+	GolangImage = "golang:1.27-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e"
 	// SqlcImage is where the toolchain stage copies sqlc from.
-	SqlcImage = "sqlc/sqlc:1.31.1@sha256:70f53171d27b2424e9358869975455a6e955a5aa8e58a998a270a6e34e525537"
+	SqlcImage = "sqlc/sqlc:1.32.0@sha256:49581261b60f244c19f4f60396036fa3f488b6c859ef3a1c07015fe4f1b08ca0"
 	// PostgresImage is a Postgres app's database, and the workflows' for
 	// gantry's tests; psql and pg_dump are its major's.
-	PostgresImage = "postgres:17@sha256:223efeb196329b55b3b9a13db144956411dbc18e727e59f681c3e0aede6475cf"
+	PostgresImage = "postgres:17@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57"
 	// TemurinImage is the multi-arch JRE image bin/tlc runs TLC in.
 	TemurinImage = "eclipse-temurin:21-jre-alpine@sha256:5d7689f47d670aca766b9503a70bccc2d73b4eb9221ae8f714ae958313c4ce70"
 	// TLAVersion is the TLA+ tools release (tla2tools.jar) bin/tlc checks specs with.
