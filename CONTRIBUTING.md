@@ -95,8 +95,8 @@ boundaries (#33) alongside `errcheck`, `bodyclose`, `rowserrcheck`,
 `sqlclosecheck` and `staticcheck`. An exception names the
 file, the linter and why, in `.golangci.yml` or a `//nolint:<linter> // why`.
 
-Each of the workflow's jobs plans its checks first, with `internal/ciplan`: a
-push to `main` plans every one, and a pull request those its diff from its base
+The workflow starts with a Linux `plan` job (`internal/ciplan`). A push to
+`main` plans every check, and a pull request plans those its diff from its base
 (`git diff --no-renames`) needs. That's the tests of each changed package and of
 every package that imports it, `cmd/gantry`'s too when a generated app imports
 it (`TestGeneratorMatrix`), with both builds' imports (cgo's `db/sqlite_c.go`
@@ -111,8 +111,18 @@ checks of the whole repo (the root package, `internal/hygiene`,
 `TestGantryPassesStrict`, under a second together). A change to CI itself
 (`ci.yml`, `bin/ci`, `bin/go`, `bin/shellcheck`, `internal/ciplan`), to
 `go.mod`, `go.sum` or the `Dockerfile` runs every check, and so does one git
-can't say the diff of. A planning failure fails the job, and no job waits on
-another's plan: a skipped job would pass.
+can't say the diff of. Optional `ws` jobs (`ws-macos` and `autobahn`) depend on
+`plan` and run only when `plan` outputs `need_ws` as `true`. A pull request
+whose plan does not need `ws` skips both jobs and does not claim a macOS runner.
+A change that plans every check, such as a `go.mod` bump or a CI edit, still
+sets `need_ws` to `true` and runs them. Required checks (`test`, `check`, and
+`release-build`) also wait on `plan` with
+`if: ${{ !cancelled() || needs.plan.result != 'success' }}` and still run their
+own `Plan` step. When `plan` succeeds, `cancel-in-progress` still cancels a
+superseded run's required jobs. When `plan` fails, times out, or is cancelled,
+each required job starts and its guard step exits 1 unless
+`needs.plan.result == 'success'`. GitHub branch protection treats a skipped
+required check as passing, so those jobs must fail instead of skipping.
 
 `bin/ci` runs those checks here, step by step under the workflow's names, as
 `ciplan` plans them, and stops at the first that fails: every check, or with

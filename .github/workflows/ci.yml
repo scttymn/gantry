@@ -1,12 +1,17 @@
-# Every pull request and every push to main. Each job plans its own checks
-# first (internal/ciplan): a push to main plans every check, and a pull request
-# those its diff from its base needs: the Go packages it can break, their
-# importers and the generated apps', the cgo and race passes, TLA+ specs, fuzz
-# targets, shell scripts, linters, bench modules and release build. A planning
-# failure fails the job, and a change to CI itself plans every check. Each
-# job reports on every pull request; no path is ignored. CI reaches the tests,
-# so a missing Postgres fails them rather than skipping (internal/testenv).
-# Actions are pinned by commit, and no checkout keeps the token in .git/config.
+# Every pull request and every push to main. The Linux plan job runs
+# internal/ciplan first so optional ws jobs (ws-macos, autobahn) only claim a
+# runner when the plan sets need_ws to true, including changes that plan every
+# check (pushes to main, CI files, go.mod, go.sum, and Dockerfile). Required
+# checks (test, check, release-build) wait on plan with
+# if: ${{ !cancelled() || needs.plan.result != 'success' }} and plan their own
+# checks. Once plan succeeds, a cancelled run cancels those jobs. If plan
+# fails, times out, or is cancelled, each job runs its guard step and exits 1
+# because a skipped required check would pass. A pull request plans the Go
+# packages its diff can break, their importers and the generated apps', the cgo
+# and race passes, TLA+ specs, fuzz targets, shell scripts, linters, bench
+# modules and release build. CI reaches the tests, so a missing Postgres fails
+# them rather than skipping (internal/testenv). Actions are pinned by commit,
+# and no checkout keeps the token in .git/config.
 name: ci
 
 on:
@@ -25,10 +30,45 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      need_ws: ${{ steps.plan.outputs.need_ws }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Plan
+        id: plan
+        shell: bash
+        env:
+          BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || '' }}
+        run: |
+          if [ -n "$BASE" ]; then
+            go run ./internal/ciplan/cmd/ciplan -base "$BASE" -format github >"$RUNNER_TEMP/plan"
+          else
+            go run ./internal/ciplan/cmd/ciplan -full -format github >"$RUNNER_TEMP/plan"
+          fi
+          cat "$RUNNER_TEMP/plan" >>"$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/plan"
+
   test:
+    needs: plan
+    if: ${{ !cancelled() || needs.plan.result != 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
+      - if: needs.plan.result != 'success'
+        env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+        run: |
+          echo "plan job did not succeed ($PLAN_RESULT)" >&2
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -100,9 +140,17 @@ jobs:
             gantry-toolchain sh -c 'CGO_ENABLED=1 CGO_CFLAGS="-O2 -g -DSQLITE_SOUNDEX -DSQLITE_LIKE_DOESNT_MATCH_BLOBS -DSQLITE_ENABLE_OFFSET_SQL_FUNC -DSQLITE_ENABLE_DBPAGE_VTAB -DSQLITE_ENABLE_GEOPOLY" go test -race -tags nodynamic,timetzdata,netgo,osusergo,sqlite_omit_load_extension,sqlite_fts5,sqlite_math_functions,sqlite_dbstat,sqlite_stat4 -ldflags "-linkmode external -extldflags -static" $PLAN_PACKAGES'
 
   check:
+    needs: plan
+    if: ${{ !cancelled() || needs.plan.result != 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
+      - if: needs.plan.result != 'success'
+        env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+        run: |
+          echo "plan job did not succeed ($PLAN_RESULT)" >&2
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -231,63 +279,38 @@ jobs:
           esac
 
   ws-macos:
+    needs: plan
+    if: needs.plan.outputs.need_ws == 'true'
+    # Pinned to macOS 26 on arm64. macos-latest is the same image, and arm64
+    # macOS labels share GitHub's capacity pool, so another label would not
+    # avoid the queue. Gating on need_ws avoids claiming a runner when ws is
+    # not needed.
     runs-on: macos-26
-    timeout-minutes: 15
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 0
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      - name: Plan
-        id: plan
-        shell: bash
-        env:
-          BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || '' }}
-        run: |
-          if [ -n "$BASE" ]; then
-            go run ./internal/ciplan/cmd/ciplan -base "$BASE" -format github >"$RUNNER_TEMP/plan"
-          else
-            go run ./internal/ciplan/cmd/ciplan -full -format github >"$RUNNER_TEMP/plan"
-          fi
-          cat "$RUNNER_TEMP/plan" >>"$GITHUB_OUTPUT"
-          cat "$RUNNER_TEMP/plan"
       - name: ws on macOS (kqueue)
-        if: steps.plan.outputs.need_ws == 'true'
         run: go test -race ./ws/...
 
   autobahn:
+    needs: plan
+    if: needs.plan.outputs.need_ws == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 0
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-      - name: Plan
-        id: plan
-        shell: bash
-        env:
-          BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || '' }}
-        run: |
-          if [ -n "$BASE" ]; then
-            go run ./internal/ciplan/cmd/ciplan -base "$BASE" -format github >"$RUNNER_TEMP/plan"
-          else
-            go run ./internal/ciplan/cmd/ciplan -full -format github >"$RUNNER_TEMP/plan"
-          fi
-          cat "$RUNNER_TEMP/plan" >>"$GITHUB_OUTPUT"
-          cat "$RUNNER_TEMP/plan"
       - name: Autobahn test suite
-        if: steps.plan.outputs.need_ws == 'true'
         env:
           AUTOBAHN_REPORTS: ${{ runner.temp }}/autobahn
         run: ws/internal/autobahn/run.sh
-      - if: failure() && steps.plan.outputs.need_ws == 'true'
+      - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: autobahn-reports
@@ -299,11 +322,19 @@ jobs:
   # main.releaseVersion, which no test reaches. That a new app builds and
   # passes its tests against the checkout is TestGeneratorMatrix's.
   release-build:
+    needs: plan
+    if: ${{ !cancelled() || needs.plan.result != 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
       VERSION: v99.99.99
     steps:
+      - if: needs.plan.result != 'success'
+        env:
+          PLAN_RESULT: ${{ needs.plan.result }}
+        run: |
+          echo "plan job did not succeed ($PLAN_RESULT)" >&2
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
