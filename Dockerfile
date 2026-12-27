@@ -2,8 +2,8 @@
 # An app's Dockerfile has the same stage, then its dev, test and production.
 # Images are pinned by digest; internal/pins has them, and its test holds
 # these copies to it.
-FROM golang:1.27-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f AS toolchain
-COPY --from=sqlc/sqlc:1.31.1@sha256:70f53171d27b2424e9358869975455a6e955a5aa8e58a998a270a6e34e525537 /workspace/sqlc /usr/local/bin/sqlc
+FROM golang:1.27-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e AS toolchain
+COPY --from=sqlc/sqlc:1.32.0@sha256:49581261b60f244c19f4f60396036fa3f488b6c859ef3a1c07015fe4f1b08ca0 /workspace/sqlc /usr/local/bin/sqlc
 # Match generated Postgres apps: integration tests dump and compare schemas.
 RUN apt-get update && apt-get install -y --no-install-recommends postgresql-common \
  && /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y \
@@ -15,7 +15,7 @@ WORKDIR /src
 
 # Release CLIs. bin/gantry downloads gantry-$os-$arch from the GitHub Release
 # and checks it against SHA256SUMS. The workflow exports this stage.
-FROM golang:1.27-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f AS release-build
+FROM golang:1.27-bookworm@sha256:d545147393d9f53226bb60624f0f53a6173493c9d3eb456ec800e15b9152036e AS release-build
 # The release's tag, which the binaries say they are (main.releaseVersion): gantry
 # new writes it into an app's go.mod, and bin/gantry downloads that release.
 ARG VERSION

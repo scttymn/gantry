@@ -93,7 +93,7 @@ jobs:
         # Only when a planned test reaches one (internal/testenv).
         if: steps.plan.outputs.need_postgres == 'true'
         run: |
-          docker run -d --name postgres -p 5432:5432 -e POSTGRES_PASSWORD=gantry-tests postgres:17@sha256:223efeb196329b55b3b9a13db144956411dbc18e727e59f681c3e0aede6475cf
+          docker run -d --name postgres -p 5432:5432 -e POSTGRES_PASSWORD=gantry-tests postgres:17@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57
           for _ in $(seq 60); do
             docker exec postgres pg_isready -q -U postgres -h 127.0.0.1 && exit 0
             sleep 1
@@ -238,13 +238,13 @@ jobs:
           PLAN_BENCH_MODULES: ${{ steps.plan.outputs.bench_modules }}
         run: |
           if [ -n "$PLAN_LINT_PACKAGES" ]; then
-            bin/go sh -c "go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run $PLAN_LINT_PACKAGES"
+            bin/go sh -c "go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0 run $PLAN_LINT_PACKAGES"
           fi
           case " $PLAN_BENCH_MODULES " in
-            *" bench "*) GANTRY_DIR=bench bin/go go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run ./... ;;
+            *" bench "*) GANTRY_DIR=bench bin/go go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0 run ./... ;;
           esac
           case " $PLAN_BENCH_MODULES " in
-            *" bench/feed "*) GANTRY_DIR=bench/feed bin/go go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run ./... ;;
+            *" bench/feed "*) GANTRY_DIR=bench/feed bin/go go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0 run ./... ;;
           esac
       - name: go vet and golangci-lint, on the app's build
         # bin/go builds without cgo, which leaves out db/sqlite_c.go, the
@@ -255,7 +255,7 @@ jobs:
         run: |
           # shellcheck disable=SC2086
           bin/go sh -c 'export CGO_ENABLED=1 CGO_CFLAGS="-O2 -g -DSQLITE_SOUNDEX -DSQLITE_LIKE_DOESNT_MATCH_BLOBS -DSQLITE_ENABLE_OFFSET_SQL_FUNC -DSQLITE_ENABLE_DBPAGE_VTAB -DSQLITE_ENABLE_GEOPOLY" GOFLAGS="-buildvcs=false -tags=nodynamic,timetzdata,netgo,osusergo,sqlite_omit_load_extension,sqlite_fts5,sqlite_math_functions,sqlite_dbstat,sqlite_stat4" &&
-            go vet "$@" && go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.15.0 run "$@"' _ $PLAN_LINT_PACKAGES
+            go vet "$@" && go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0 run "$@"' _ $PLAN_LINT_PACKAGES
       - name: govulncheck
         # Both builds: the CLI's (bin/go's, without cgo) and an app's. Any
         # vulnerability gantry's code reaches fails the job.
