@@ -89,6 +89,13 @@ boundaries (#33) alongside `errcheck`, `bodyclose`, `rowserrcheck`,
 `sqlclosecheck` and `staticcheck`. An exception names the
 file, the linter and why, in `.golangci.yml` or a `//nolint:<linter> // why`.
 
+The owner's pull requests come through the pre-push hook (below), so the
+workflow doesn't repeat on them what `bin/ci --fast` ran before the push: it
+runs the race detector (every planned test, with `-race`), Autobahn and the
+release's build. `main`, and anyone else's pull request, Dependabot's among
+them, get every step their plan has. So push with the hook on: what it would
+have caught shows on `main` otherwise.
+
 The workflow starts with a Linux `plan` job (`internal/ciplan`). A push to
 `main` plans every check, and a pull request plans those its diff from its base
 (`git diff --no-renames`) needs. That's the tests of each changed package and of
