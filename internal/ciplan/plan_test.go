@@ -249,7 +249,7 @@ func TestPlanDropsARunOfAPackageTestedWhole(t *testing.T) {
 }
 
 func TestPlanWS(t *testing.T) {
-	for _, f := range []string{"ws/ws.go", "ws/poller_kqueue.go", "ws/internal/autobahn/main.go", "ws/internal/autobahn/run.sh", "ws/internal/autobahn/pypy/sitecustomize.py"} {
+	for _, f := range []string{"ws/ws.go", "ws/poller_linux.go", "ws/internal/autobahn/main.go", "ws/internal/autobahn/run.sh", "ws/internal/autobahn/pypy/sitecustomize.py"} {
 		if got := Plan([]string{f}, sampleInputs()); !got.NeedWS || !slices.Contains(got.Packages, "./ws/internal/autobahn") {
 			t.Errorf("%s: want ws's checks and the Autobahn server's build: %+v", f, got)
 		}

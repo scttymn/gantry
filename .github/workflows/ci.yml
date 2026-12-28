@@ -1,5 +1,5 @@
 # Every pull request and every push to main. The Linux plan job runs
-# internal/ciplan first so optional ws jobs (ws-macos, autobahn) only claim a
+# internal/ciplan first so the optional ws job (autobahn) only claims a
 # runner when the plan sets need_ws to true, including changes that plan every
 # check (pushes to main, CI files, go.mod, go.sum, and Dockerfile). Required
 # checks (test, check, release-build) wait on plan with
@@ -180,7 +180,7 @@ jobs:
         run: bin/go sh -c "go vet $PLAN_LINT_PACKAGES"
       - name: ws for other systems
         if: steps.plan.outputs.need_ws == 'true'
-        run: for goos in darwin freebsd windows; do bin/go env CGO_ENABLED=0 GOFLAGS="-buildvcs=false" GOOS=$goos go vet ./ws/...; done
+        run: for goos in darwin windows; do bin/go env CGO_ENABLED=0 GOFLAGS="-buildvcs=false" GOOS=$goos go vet ./ws/...; done
       - name: gofmt
         if: steps.plan.outputs.need_fmt == 'true'
         run: |
@@ -255,25 +255,6 @@ jobs:
           case " $PLAN_BENCH_MODULES " in
             *" bench/feed "*) GANTRY_DIR=bench/feed bin/go go test ./... ;;
           esac
-
-  ws-macos:
-    needs: plan
-    if: needs.plan.outputs.need_ws == 'true'
-    # Pinned to macOS 26 on arm64. macos-latest is the same image, and arm64
-    # macOS labels share GitHub's capacity pool, so another label would not
-    # avoid the queue. Gating on need_ws avoids claiming a runner when ws is
-    # not needed.
-    runs-on: macos-26
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-      - name: ws on macOS (kqueue)
-        run: go test -race ./ws/...
 
   autobahn:
     needs: plan
