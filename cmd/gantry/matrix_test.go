@@ -92,6 +92,10 @@ func TestGeneratorMatrix(t *testing.T) {
 	if url := os.Getenv("GANTRY_TEST_POSTGRES_URL"); url != "" {
 		t.Setenv("TEST_DATABASE_URL", url)
 	}
+	t.Setenv("GOFLAGS", os.Getenv("GOFLAGS")+" -trimpath")
+	if build {
+		runSteps(t, repo, []string{"go", "build", "./..."})
+	}
 	fakeGoogle(t)
 
 	var generating sync.Mutex
@@ -114,20 +118,20 @@ func TestGeneratorMatrix(t *testing.T) {
 		for i, a := range matrixApps {
 			t.Run(engine+"/"+a.name, func(t *testing.T) {
 				t.Parallel()
-				var dir string
+				var root, dir string
 				if a.inModule {
-					root := big(t, repo)
+					root = big(t, repo)
 					gantryAt(t, filepath.Join(root, "apps"), start, "new", "control", "--db", engine, "--in-module", "--skip-houston")
 					dir = filepath.Join(root, "apps", "control")
 				} else {
-					root := t.TempDir()
+					root = t.TempDir()
 					gantryAt(t, root, start, "new", "shop", "--db", engine, "--module", "example.com/shop", "--skip-houston", "--gantry", repo)
 					dir = filepath.Join(root, "shop")
 					mod, _ := os.ReadFile(filepath.Join(dir, "go.mod"))
 					os.WriteFile(filepath.Join(dir, "go.mod"), append(mod, "\nreplace github.com/scttymn/gantry => "+repo+"\n"...), 0o644)
 				}
 
-				cell := func(name string, generate, after func(t *testing.T)) bool {
+				cell := func(name string, generate func(t *testing.T), after func(t *testing.T, dir string)) bool {
 					return t.Run(name, func(t *testing.T) {
 						generate(t)
 						warnings, err := devcheck.Scan(dir)
@@ -143,23 +147,35 @@ func TestGeneratorMatrix(t *testing.T) {
 						if engine == "postgres" {
 							testenv.Postgres(t)
 						}
-						buildApp(t, dir, engine)
+						generateApp(t, dir, engine)
+						was := t.TempDir()
+						if err := os.CopyFS(was, os.DirFS(root)); err != nil {
+							t.Fatal(err)
+						}
+						rel, err := filepath.Rel(root, dir)
+						if err != nil {
+							t.Fatal(err)
+						}
+						built := filepath.Join(was, rel)
+
+						t.Parallel()
+						checkApp(t, built)
 						if engine == "sqlite" {
-							seedsNothing(t, dir)
+							seedsNothing(t, built)
 						}
 						if after != nil {
-							after(t)
+							after(t, built)
 						}
 					})
 				}
-				if i == 0 && !cell("new", func(*testing.T) {}, func(t *testing.T) { pictureChild(t, dir) }) {
+				if i == 0 && !cell("new", func(*testing.T) {}, pictureChild) {
 					return
 				}
 				for n, row := range a.rows {
 					name := rowName(row.args)
-					var after func(t *testing.T)
+					var after func(t *testing.T, dir string)
 					if engine == "sqlite" && i == 0 && n == len(a.rows)-1 {
-						after = func(t *testing.T) { lintApp(t, dir) }
+						after = lintApp
 					}
 					ok := cell(name, func(t *testing.T) {
 						out := gantryAt(t, dir, start.Add(time.Duration(n+1)*time.Minute), row.args...)
@@ -185,7 +201,7 @@ func rowName(args []string) string {
 	return strings.Join(args, " ")
 }
 
-func buildApp(t *testing.T, dir, engine string) {
+func generateApp(t *testing.T, dir, engine string) {
 	t.Helper()
 	migrate := func(ctx context.Context, d *db.DB) error {
 		return d.Migrate(ctx, os.DirFS(filepath.Join(dir, "db", "migrations")), "app_migrations")
@@ -207,7 +223,20 @@ func buildApp(t *testing.T, dir, engine string) {
 	if hasQueries(dir) {
 		steps = append(steps, []string{"sqlc", "generate"})
 	}
-	steps = append(steps, []string{"templ", "generate"}, []string{"go", "mod", "tidy"}, []string{"go", "vet", "./..."}, []string{"go", "test", "./..."})
+	runSteps(t, dir, append(steps, []string{"templ", "generate"}, []string{"go", "mod", "tidy"})...)
+}
+
+func checkApp(t *testing.T, dir string) {
+	t.Helper()
+	runSteps(t, dir, []string{"go", "vet", "./..."}, []string{"go", "test", "./..."})
+	var out strings.Builder
+	if err := generatedCheck(dir, true, &out); err != nil {
+		t.Errorf("check --generated --local: %v\n%s", err, out.String())
+	}
+}
+
+func runSteps(t *testing.T, dir string, steps ...[]string) {
+	t.Helper()
 	for _, step := range steps {
 		cmd := exec.Command(step[0], step[1:]...)
 		cmd.Dir = dir
@@ -215,19 +244,11 @@ func buildApp(t *testing.T, dir, engine string) {
 			t.Fatalf("%s: %v\n%s", strings.Join(step, " "), err, out)
 		}
 	}
-	var out strings.Builder
-	if err := generatedCheck(dir, true, &out); err != nil {
-		t.Errorf("check --generated --local: %v\n%s", err, out.String())
-	}
 }
 
 func lintApp(t *testing.T, dir string) {
 	t.Helper()
-	cmd := exec.Command("go", "run", "github.com/golangci/golangci-lint/v2/cmd/golangci-lint@"+pins.GolangciLint, "run", "./...")
-	cmd.Dir = dir
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("golangci-lint: %v\n%s", err, out)
-	}
+	runSteps(t, dir, []string{"go", "run", "github.com/golangci/golangci-lint/v2/cmd/golangci-lint@" + pins.GolangciLint, "run", "./..."})
 }
 
 func seedsNothing(t *testing.T, dir string) {
@@ -255,14 +276,7 @@ func seedsNothing(t *testing.T, dir string) {
 
 func pictureChild(t *testing.T, dir string) {
 	t.Helper()
-	for _, step := range [][]string{{"go", "run", "./cmd/shop", "assets"}, {"go", "build", "-o", "shop", "./cmd/shop"}} {
-		cmd := exec.Command(step[0], step[1:]...)
-		cmd.Dir = dir
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("%s: %v\n%s", strings.Join(step, " "), err, out)
-		}
-	}
-	defer os.Remove(filepath.Join(dir, "shop"))
+	runSteps(t, dir, []string{"go", "run", "./cmd/shop", "assets"}, []string{"go", "build", "-o", "shop", "./cmd/shop"})
 	var jpg bytes.Buffer
 	jpeg.Encode(&jpg, image.NewRGBA(image.Rect(0, 0, 400, 200)), nil)
 	scratch := t.TempDir()

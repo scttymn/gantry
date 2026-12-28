@@ -151,7 +151,7 @@ for spec in "${specs[@]}"; do
 	[ "${#cfgs[@]}" -gt 0 ] || { echo "bin/tlc: missing spec/$base.cfg for $spec" >&2; exit 1; }
 	echo "== TLC $spec (${#cfgs[@]} configs)"
 	status=0
-	timeout 300 docker run --rm --init --name "$container" \
+	timeout 300 docker run --rm --init --name "$container" --cpu-shares 256 \
 		-v "$PWD/spec:/spec:ro" \
 		-v "$cache:/cache:ro" \
 		-w /tmp \

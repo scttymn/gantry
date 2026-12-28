@@ -90,7 +90,7 @@ jobs:
         # Only when a planned test reaches one (internal/testenv).
         if: steps.plan.outputs.need_postgres == 'true'
         run: |
-          docker run -d --name postgres -p 5432:5432 -e POSTGRES_PASSWORD=gantry-tests postgres:17@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57
+          docker run -d --name postgres -p 5432:5432 -e POSTGRES_PASSWORD=gantry-tests postgres:17@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57 -c fsync=off -c synchronous_commit=off -c full_page_writes=off
           for _ in $(seq 60); do
             docker exec postgres pg_isready -q -U postgres -h 127.0.0.1 && exit 0
             sleep 1

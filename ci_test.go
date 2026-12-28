@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -82,7 +83,9 @@ func TestBinCIRunsTheCIWorkflow(t *testing.T) {
 
 const fakeDocker = `#!/bin/sh
 echo "$*" >>"$FAKE_DOCKER_LOG"
-case "$*" in *"${FAKE_FAIL:-no such call}"*) exit 1 ;; esac
+case "$*" in *"${FAKE_FAIL:-no such call}"*) echo "=== RUN   TestBinCIStopsTheRest"; exit 1 ;; esac
+case "$*" in *"${FAKE_HANG:-no such call}"*) exec sleep 60 ;; esac
+case "$*" in *"${FAKE_STOP:-no such call}"*) for run in "$HOME"/.cache/gantry/runs/*; do kill -TERM "${run##*/}"; done; exec sleep 60 ;; esac
 case "$*" in *internal/ciplan/cmd/ciplan*) cat "$FAKE_PLAN"; exit 0 ;; esac
 case "$*" in *tlc2.TLC*)
 	while [ "$1" != tlc ]; do shift; done
@@ -100,6 +103,7 @@ case "$*" in *tlc2.TLC*)
 	exit 0 ;;
 esac
 case "$1 $2" in
+"ps -aq") echo "$FAKE_LEFT" ;;
 "ps "*) exit "${FAKE_DOCKER_PS:-0}" ;;
 "network create") exit "${FAKE_POSTGRES:-1}" ;;
 "build "*) echo "built sha256:fake$$" >>"$FAKE_DOCKER_LOG"; echo "sha256:fake$$" ;;
@@ -188,7 +192,7 @@ func TestBinCIRunsCIPlansPlan(t *testing.T) {
 			if len(called(calls, c.plans)) != 1 {
 				t.Errorf("bin/ci didn't plan with %q: %q", c.plans, calls)
 			}
-			for _, want := range []string{"go test -ldflags -linkmode external -extldflags -static ./a", "go test -run ^Bee$ ./b", "go test -fuzz=^FuzzA$ -fuzztime=1s ./a", "go vet ./a"} {
+			for _, want := range []string{"go test -ldflags -linkmode external -extldflags -static ./a", "go test -run ^Bee$ ./b", "go test -run=^$ -fuzz=^FuzzA$ -fuzztime=1s ./a", "go vet ./a"} {
 				if len(called(calls, want)) == 0 {
 					t.Errorf("bin/ci didn't run the plan's %q:\n%s", want, out)
 				}
@@ -567,11 +571,11 @@ func called(calls []string, part string) (found []string) {
 
 func TestBinCIPostgres(t *testing.T) {
 	t.Run("a throwaway one, removed after a failure too", func(t *testing.T) {
-		out, calls, err := binCI(t, []string{"FAKE_POSTGRES=0", "FAKE_FAIL=go vet"})
+		out, calls, err := binCI(t, []string{"FAKE_POSTGRES=0", "FAKE_FAIL=go test -ldflags"})
 		if err == nil {
-			t.Fatalf("bin/ci passed with go vet failing:\n%s", out)
+			t.Fatalf("bin/ci passed with its tests failing:\n%s", out)
 		}
-		tests := called(calls, "go test")
+		tests := called(calls, "go test -ldflags")
 		if len(tests) == 0 {
 			t.Fatalf("bin/ci ran no tests:\n%s", out)
 		}
@@ -579,9 +583,6 @@ func TestBinCIPostgres(t *testing.T) {
 			if !strings.Contains(c, "GANTRY_TEST_POSTGRES_URL=postgres://") {
 				t.Errorf("a test ran without the throwaway Postgres: docker %s", c)
 			}
-		}
-		if len(called(calls, "golangci-lint")) > 0 {
-			t.Errorf("bin/ci went on after go vet failed:\n%s", out)
 		}
 		if len(called(calls, "rm -f gantry-ci-pg-")) == 0 || len(called(calls, "network rm gantry-ci-")) == 0 {
 			t.Errorf("bin/ci left its Postgres or its network: %q", calls)
@@ -607,6 +608,38 @@ func TestBinCIPostgres(t *testing.T) {
 			t.Errorf("bin/ci in GitHub Actions without a Postgres: err %v, tests %q\n%s", err, called(calls, "go test"), out)
 		}
 	})
+}
+
+func TestBinCIStopsTheRest(t *testing.T) {
+	full := "FAKE_PLAN=" + writePlan(t, ciplan.FullPlan(nil, nil))
+	for name, c := range map[string]struct {
+		env  []string
+		says string
+	}{
+		"a step fails":      {[]string{"FAKE_FAIL=go vet ./...", "FAKE_HANG=golangci-lint"}, "s: go vet\n"},
+		"bin/ci is stopped": {[]string{"FAKE_STOP=golangci-lint"}, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			began := time.Now()
+			out, calls, err := binCIWith(t, nil, append([]string{full, "FAKE_POSTGRES=0", "FAKE_LEFT=left behind"}, c.env...))
+			if err == nil || !strings.Contains(out, c.says) || strings.Contains(out, "passed") {
+				t.Errorf("bin/ci: err %v, want a failure that says %q:\n%s", err, c.says, out)
+			}
+			if took := time.Since(began); took > 30*time.Second {
+				t.Errorf("bin/ci waited %s for a step that hangs", took)
+			}
+			for _, never := range []string{"go test -race", "--target release"} {
+				if got := called(calls, never); len(got) > 0 {
+					t.Errorf("bin/ci went on to %q", got)
+				}
+			}
+			for _, want := range []string{"rm -f left behind", "rm -f gantry-ci-pg-", "network rm gantry-ci-"} {
+				if len(called(calls, want)) == 0 {
+					t.Errorf("bin/ci didn't %q: %q", want, calls)
+				}
+			}
+		})
+	}
 }
 
 func TestBinCICleansTheCacheAlone(t *testing.T) {
