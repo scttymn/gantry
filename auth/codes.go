@@ -209,7 +209,7 @@ RETURNING email_address, code_digest`, digest, now.Unix(), CodeAttempts).Scan(&e
 		if !hmac.Equal([]byte(expected), []byte(actual)) {
 			return nil
 		}
-		found, err := a.accountByEmail(ctx, tx, email)
+		found, err := lockedByEmail(ctx, tx, email)
 		user = found.User
 		if errors.Is(err, ErrNoUser) && a.EmailCodes.Signup {
 			var insert func() (int64, error)
@@ -218,7 +218,7 @@ RETURNING email_address, code_digest`, digest, now.Unix(), CodeAttempts).Scan(&e
 			}
 			user, err = a.newUser(ctx, tx, account{User: User{EmailAddress: email}, verifiedAt: now.Unix()}, insert)
 			if errors.Is(err, ErrEmailTaken) {
-				found, err = a.accountByEmail(ctx, tx, email)
+				found, err = lockedByEmail(ctx, tx, email)
 				user = found.User
 			}
 		}

@@ -460,7 +460,7 @@ func fingerprint(u account) string {
 // ResetToken is a password reset token for the user, good for
 // ResetValidity and until their password or email changes.
 func (a *Auth) ResetToken(ctx context.Context, userID int64) (string, error) {
-	u, err := a.accountByID(ctx, a.DB.Read, userID)
+	u, err := a.accountByID(ctx, userID)
 	if err != nil {
 		return "", err
 	}
@@ -489,7 +489,7 @@ func (a *Auth) UserByResetToken(ctx context.Context, token string) (User, error)
 	if err1 != nil || err2 != nil || a.now().Unix() > expires {
 		return User{}, ErrBadToken
 	}
-	u, err := a.accountByID(ctx, a.DB.Read, id)
+	u, err := a.accountByID(ctx, id)
 	if err != nil || fingerprint(u) != parts[2] {
 		return User{}, ErrBadToken
 	}
@@ -585,7 +585,7 @@ func (a *Auth) mailReset(ctx context.Context, email string) {
 		a.logger().Error("auth: password reset emails need Auth.URL")
 		return
 	}
-	u, err := a.accountByEmail(ctx, a.DB.Read, Normalize(email))
+	u, err := a.accountByEmail(ctx, Normalize(email))
 	if err != nil {
 		if !errors.Is(err, ErrNoUser) {
 			a.logger().Error("auth: password reset lookup", "err", err)

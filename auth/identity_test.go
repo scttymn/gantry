@@ -121,7 +121,7 @@ func TestEmailIdentities(t *testing.T) {
 				me := users[0]
 				verifiedAt := func() int64 {
 					t.Helper()
-					u, err := a.accountByID(t.Context(), a.DB.Read, me.ID)
+					u, err := a.accountByID(t.Context(), me.ID)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -276,6 +276,127 @@ func TestEmailIdentities(t *testing.T) {
 	}
 }
 
+func TestOverlappingRequestsOnPostgres(t *testing.T) {
+	const engine = "postgres"
+	meanwhile := func(t *testing.T, a *Auth, other func() error, locked func(tx *db.Tx) error, then func(tx *db.Tx) error) error {
+		t.Helper()
+		result := make(chan error, 1)
+		err := a.DB.Tx(t.Context(), func(tx *db.Tx) error {
+			if err := locked(tx); err != nil {
+				return err
+			}
+			go func() { result <- other() }()
+			for waiting := false; !waiting; {
+				select {
+				case err := <-result:
+					t.Fatalf("didn't wait for the transaction before it: %v", err)
+				case <-t.Context().Done():
+					t.Fatal("never waited")
+				case <-time.After(5 * time.Millisecond):
+				}
+				if err := a.DB.Read.QueryRow(`SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock')`).Scan(&waiting); err != nil {
+					return err
+				}
+			}
+			return then(tx)
+		})
+		if err != nil {
+			t.Fatalf("the transaction before it: %v", err)
+		}
+		return <-result
+	}
+	nothing := func(*db.Tx) error { return nil }
+
+	t.Run("a code for an address that is moving away", func(t *testing.T) {
+		a, m, now, users := newChangeApp(t, engine, "old@example.com")
+		a.EmailCodes.Signup = false
+		c, err := a.RequestLoginCode(t.Context(), "old@example.com", "ip")
+		if err != nil {
+			t.Fatal(err)
+		}
+		code := m.code(t)
+		err = meanwhile(t, a, func() error {
+			_, err := a.VerifyLoginCode(t.Context(), c, code, "ip")
+			return err
+		}, func(tx *db.Tx) error { return moveEmail(t.Context(), tx, users[0].ID, "new@example.com", now.Unix()) }, nothing)
+		if !errors.Is(err, ErrBadCode) {
+			t.Fatalf("the old address's code signed in as whoever left it: %v", err)
+		}
+	})
+	t.Run("a Google sign-in for an address that is moving away", func(t *testing.T) {
+		f := newSocialFixture(t, engine, "google")
+		u, err := f.a.CreateUser(t.Context(), "person@example.com", password)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.a.Social.Signup = false
+		who := SocialIdentity{Provider: "google", Subject: "g-1", Email: "person@example.com", EmailVerified: true, AuthoritativeEmail: true}
+		err = meanwhile(t, f.a, func() error {
+			_, err := f.a.socialUser(httptest.NewRequest("GET", "https://example.com/", nil), who, 0)
+			return err
+		}, func(tx *db.Tx) error { return moveEmail(t.Context(), tx, u.ID, "new@example.com", f.a.now().Unix()) }, nothing)
+		if !errors.Is(err, ErrNoUser) {
+			t.Fatalf("linked to the account that left the address: %v", err)
+		}
+	})
+	t.Run("changing an email while signing out everywhere", func(t *testing.T) {
+		a, _, now, users := newChangeApp(t, engine, "me@example.com")
+		_, _ = startSession(t, a, users[0])
+		mine, _ := startSession(t, a, users[0])
+		err := meanwhile(t, a, func() error {
+			return a.EndOtherSessions(t.Context(), Session{UserID: users[0].ID})
+		}, func(tx *db.Tx) error {
+			if err := moveEmail(t.Context(), tx, users[0].ID, "new@example.com", now.Unix()); err != nil {
+				return err
+			}
+			_, err := a.lockSession(t.Context(), tx, mine)
+			return err
+		}, func(tx *db.Tx) error { return a.endOthers(t.Context(), tx, mine) })
+		if err != nil {
+			t.Fatalf("signing out everywhere: %v", err)
+		}
+		if n := countOf(t, a, "sessions"); n != 0 {
+			t.Fatalf("%d sessions left", n)
+		}
+	})
+	t.Run("asking for a change waits for the sending limits first", func(t *testing.T) {
+		a, _, _, users := newChangeApp(t, engine, "me@example.com")
+		me := users[0].ID
+		err := meanwhile(t, a, func() error {
+			_, err := a.RequestEmailChange(t.Context(), me, "one@example.com", "ip")
+			return err
+		}, func(tx *db.Tx) error {
+			return a.throttle(t.Context(), tx, a.sendLimits("other@example.com", "ip")...)
+		}, func(tx *db.Tx) error {
+			_, err := lockedByID(t.Context(), tx, me)
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("asking for a change while confirming one", func(t *testing.T) {
+		a, _, _, users := newChangeApp(t, engine, "me@example.com")
+		me := users[0].ID
+		if _, err := a.RequestEmailChange(t.Context(), me, "one@example.com", "ip"); err != nil {
+			t.Fatal(err)
+		}
+		err := meanwhile(t, a, func() error {
+			_, err := a.ConfirmEmailChange(t.Context(), Session{UserID: me}, "none", "000000", "other ip")
+			return err
+		}, func(tx *db.Tx) error {
+			_, err := lockedByID(t.Context(), tx, me)
+			return err
+		}, func(tx *db.Tx) error {
+			_, err := tx.Exec(`DELETE FROM auth_email_changes WHERE user_id = $1`, me)
+			return err
+		})
+		if !errors.Is(err, ErrBadCode) {
+			t.Fatal(err)
+		}
+	})
+}
+
 func unverify(t *testing.T, a *Auth, u User) {
 	t.Helper()
 	if _, err := a.DB.Write.Exec(`UPDATE auth_identities SET verified_at = 0 WHERE provider = 'email' AND user_id = $1`, u.ID); err != nil {
@@ -406,7 +527,7 @@ func TestDocumentedMoveToIdentities(t *testing.T) {
 				}
 				wantVerified := map[int64]bool{1: !hadSocial, 2: true, 3: !hadSocial}
 				for id, want := range wantVerified {
-					if u, err := a.accountByID(t.Context(), a.DB.Read, id); err != nil || (u.verifiedAt > 0) != want {
+					if u, err := a.accountByID(t.Context(), id); err != nil || (u.verifiedAt > 0) != want {
 						t.Fatalf("user %d: %+v %v, want verified %v", id, u, err, want)
 					}
 				}
@@ -430,10 +551,11 @@ func TestDocumentedMoveToIdentities(t *testing.T) {
 				if _, err := a.CreateUser(t.Context(), "after@example.com", password); err != nil {
 					t.Fatalf("a new user: %v", err)
 				}
-				wantEmails, wantDigests := 4, 2
+				run(`INSERT INTO users (created_at, updated_at) VALUES ($1, $1)`, *now)
+				wantEmails, wantDigests := 5, 2
 				if !hadSocial {
 					oldVersionWrites(t, a, digest, *now)
-					wantEmails, wantDigests = 5, 4
+					wantEmails, wantDigests = 7, 4
 				}
 
 				if _, err := a.DB.Rollback(t.Context(), after, "app_migrations", 1); err != nil {
@@ -460,6 +582,10 @@ func TestDocumentedMoveToIdentities(t *testing.T) {
 
 				if err := a.DB.Migrate(t.Context(), after, "app_migrations"); err != nil {
 					t.Fatal(err)
+				}
+				var invented int
+				if err := a.DB.Read.QueryRow(`SELECT COUNT(*) FROM auth_identities WHERE email_address LIKE 'no-email-%'`).Scan(&invented); err != nil || invented != 0 {
+					t.Fatalf("%d users without an email got one, %v", invented, err)
 				}
 				after["00006_drop_old_emails.sql"] = &fstest.MapFile{Data: []byte(dropOld[engine])}
 				if err := a.DB.Migrate(t.Context(), after, "app_migrations"); err != nil {
@@ -491,6 +617,7 @@ func oldVersionWrites(t *testing.T, a *Auth, digest string, now time.Time) {
 		{`INSERT INTO users (email_address, password_digest, created_at, updated_at) VALUES ('signedup@example.com', $1, $2, $2)`, []any{digest, now}},
 		{`UPDATE users SET email_address = 'renamed@example.com', updated_at = $1 WHERE id = 1`, []any{now}},
 		{`UPDATE users SET password_digest = $1, updated_at = $2 WHERE id = 2`, []any{digest, now}},
+		{`INSERT INTO users (email_address, created_at, updated_at) VALUES ('nopassword@example.com', $1, $1)`, []any{now}},
 	} {
 		if _, err := a.DB.Write.Exec(write.query, write.args...); err != nil {
 			t.Fatalf("an old instance can't run %s: %v", write.query, err)
@@ -500,6 +627,27 @@ func oldVersionWrites(t *testing.T, a *Auth, digest string, now time.Time) {
 		if _, ok := a.Authenticate(t.Context(), email, password); !ok {
 			t.Errorf("%s signed up or changed on an old instance and can't sign in on a new one", email)
 		}
+	}
+	if err := a.SetPassword(t.Context(), 1, "set on a new instance"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.DB.Write.Exec(`UPDATE users SET email_address = 'again@example.com' WHERE id = 1`); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := a.Authenticate(t.Context(), "again@example.com", "set on a new instance"); !ok {
+		t.Error("an old instance's change of address undid a password set on a new one")
+	}
+	if err := a.SetEmail(t.Context(), 1, "renamed@example.com"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.DB.Write.Exec(`UPDATE users SET password_digest = $1 WHERE id = 1`, digest+" "); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.DB.Write.Exec(`UPDATE users SET password_digest = $1 WHERE id = 1`, digest); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := a.Authenticate(t.Context(), "renamed@example.com", password); !ok {
+		t.Error("an old instance's password undid an address set on a new one")
 	}
 	if _, err := a.FindByEmail(t.Context(), "password@example.com"); !errors.Is(err, ErrNoUser) {
 		t.Errorf("an address given up on an old instance still signs in: %v", err)

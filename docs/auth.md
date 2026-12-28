@@ -523,17 +523,21 @@ CREATE TABLE auth_identities (
   CHECK (provider = 'email' OR password_digest = '')
 );
 INSERT INTO auth_identities (provider, subject, user_id, email_address, password_digest, verified_at)
-SELECT 'email', email_address, id, email_address, password_digest, unixepoch() FROM users;
+SELECT 'email', email_address, id, email_address, COALESCE(password_digest, ''), unixepoch() FROM users
+WHERE email_address <> 'no-email-' || id;
 ALTER TABLE users ALTER COLUMN email_address DROP NOT NULL;
 ALTER TABLE users ALTER COLUMN password_digest DROP NOT NULL;
 CREATE TRIGGER users_email_added_by_old_version AFTER INSERT ON users WHEN NEW.email_address IS NOT NULL
 BEGIN
   INSERT INTO auth_identities (provider, subject, user_id, email_address, password_digest, verified_at)
-  VALUES ('email', NEW.email_address, NEW.id, NEW.email_address, NEW.password_digest, unixepoch());
+  VALUES ('email', NEW.email_address, NEW.id, NEW.email_address, COALESCE(NEW.password_digest, ''), unixepoch());
 END;
 CREATE TRIGGER users_email_changed_by_old_version AFTER UPDATE OF email_address, password_digest ON users WHEN NEW.email_address IS NOT NULL
 BEGIN
-  UPDATE auth_identities SET subject = NEW.email_address, email_address = NEW.email_address, password_digest = NEW.password_digest
+  UPDATE auth_identities SET
+    subject = CASE WHEN NEW.email_address IS NOT OLD.email_address THEN NEW.email_address ELSE subject END,
+    email_address = CASE WHEN NEW.email_address IS NOT OLD.email_address THEN NEW.email_address ELSE email_address END,
+    password_digest = CASE WHEN NEW.password_digest IS NOT OLD.password_digest THEN COALESCE(NEW.password_digest, '') ELSE password_digest END
   WHERE provider = 'email' AND user_id = NEW.id;
 END;
 
@@ -566,16 +570,20 @@ CREATE TABLE auth_identities (
   CHECK (provider = 'email' OR password_digest = '')
 );
 INSERT INTO auth_identities (provider, subject, user_id, email_address, password_digest, verified_at)
-SELECT 'email', email_address, id, email_address, password_digest, EXTRACT(EPOCH FROM now())::bigint FROM users;
+SELECT 'email', email_address, id, email_address, COALESCE(password_digest, ''), EXTRACT(EPOCH FROM now())::bigint FROM users
+WHERE email_address <> 'no-email-' || id;
 ALTER TABLE users ALTER COLUMN email_address DROP NOT NULL;
 ALTER TABLE users ALTER COLUMN password_digest DROP NOT NULL;
 CREATE FUNCTION copy_email_of_old_version() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   IF TG_OP = 'INSERT' THEN
   INSERT INTO auth_identities (provider, subject, user_id, email_address, password_digest, verified_at)
-  VALUES ('email', NEW.email_address, NEW.id, NEW.email_address, NEW.password_digest, EXTRACT(EPOCH FROM now())::bigint);
+  VALUES ('email', NEW.email_address, NEW.id, NEW.email_address, COALESCE(NEW.password_digest, ''), EXTRACT(EPOCH FROM now())::bigint);
   ELSE
-  UPDATE auth_identities SET subject = NEW.email_address, email_address = NEW.email_address, password_digest = NEW.password_digest
+  UPDATE auth_identities SET
+    subject = CASE WHEN NEW.email_address IS DISTINCT FROM OLD.email_address THEN NEW.email_address ELSE subject END,
+    email_address = CASE WHEN NEW.email_address IS DISTINCT FROM OLD.email_address THEN NEW.email_address ELSE email_address END,
+    password_digest = CASE WHEN NEW.password_digest IS DISTINCT FROM OLD.password_digest THEN COALESCE(NEW.password_digest, '') ELSE password_digest END
   WHERE provider = 'email' AND user_id = NEW.id;
   END IF;
   RETURN NEW;
@@ -622,9 +630,10 @@ CREATE TABLE auth_identities (
 INSERT INTO auth_identities (provider, subject, user_id, email_address, verified_at)
 SELECT provider, subject, user_id, email_address, verified_at FROM old_auth_identities WHERE provider <> 'email';
 INSERT INTO auth_identities (provider, subject, user_id, email_address, password_digest, verified_at)
-SELECT 'email', u.email_address, u.id, u.email_address, u.password_digest,
+SELECT 'email', u.email_address, u.id, u.email_address, COALESCE(u.password_digest, ''),
   COALESCE((SELECT o.verified_at FROM old_auth_identities o WHERE o.provider = 'email' AND o.user_id = u.id AND o.subject = u.email_address), 0)
-FROM users u;
+FROM users u
+WHERE u.email_address <> 'no-email-' || u.id;
 DROP TABLE old_auth_identities;
 ALTER TABLE users ALTER COLUMN email_address DROP NOT NULL;
 ALTER TABLE users ALTER COLUMN password_digest DROP NOT NULL;

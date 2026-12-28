@@ -225,6 +225,16 @@ func (a *Auth) socialUser(r *http.Request, i SocialIdentity, linkSession int64) 
 		ctx := r.Context()
 		var linkedUser int64
 		if linkSession != 0 {
+			err := tx.QueryRowContext(ctx, `SELECT user_id FROM sessions WHERE id=$1`, linkSession).Scan(&linkedUser)
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrSocialLinkRequired
+			}
+			if err != nil {
+				return err
+			}
+			if _, err := lockedByID(ctx, tx, linkedUser); err != nil {
+				return err
+			}
 			var created, seen time.Time
 			var boundTo string
 			bound := "''"
@@ -235,7 +245,7 @@ func (a *Auth) socialUser(r *http.Request, i SocialIdentity, linkSession int64) 
 			if a.DB.Engine == db.Postgres {
 				query += ` FOR UPDATE`
 			}
-			err := tx.QueryRowContext(ctx, query, linkSession).Scan(&linkedUser, &created, &seen, &boundTo)
+			err = tx.QueryRowContext(ctx, query, linkSession).Scan(&linkedUser, &created, &seen, &boundTo)
 			if errors.Is(err, sql.ErrNoRows) {
 				return ErrSocialLinkRequired
 			}
@@ -252,7 +262,7 @@ func (a *Auth) socialUser(r *http.Request, i SocialIdentity, linkSession int64) 
 			if linkedUser != 0 && linkedUser != owner {
 				return ErrSocialLinkRequired
 			}
-			found, err := a.accountByID(ctx, tx, owner)
+			found, err := lockedByID(ctx, tx, owner)
 			user = found.User
 			return err
 		}
@@ -260,7 +270,7 @@ func (a *Auth) socialUser(r *http.Request, i SocialIdentity, linkSession int64) 
 			return err
 		}
 		if linkedUser != 0 {
-			found, err := a.accountByID(ctx, tx, linkedUser)
+			found, err := lockedByID(ctx, tx, linkedUser)
 			if err != nil {
 				return err
 			}
@@ -269,7 +279,7 @@ func (a *Auth) socialUser(r *http.Request, i SocialIdentity, linkSession int64) 
 			if !validIdentityEmail(i) {
 				return ErrSocialProof
 			}
-			found, err := a.accountByEmail(ctx, tx, i.Email)
+			found, err := lockedByEmail(ctx, tx, i.Email)
 			if err == nil {
 				if found.verifiedAt == 0 || !i.AuthoritativeEmail {
 					return ErrSocialLinkRequired

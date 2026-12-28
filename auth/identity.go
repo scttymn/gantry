@@ -29,10 +29,8 @@ func (u account) proved() User {
 var ErrSignInChanged = errors.New("auth: the password or email address has just changed")
 
 func (a *Auth) lockEmail(ctx context.Context, tx *db.Tx, checked User) error {
-	now := account{User: checked}
-	err := tx.QueryRowContext(ctx, `UPDATE auth_identities SET user_id = user_id WHERE provider = 'email' AND user_id = $1 RETURNING email_address, password_digest`, checked.ID).
-		Scan(&now.EmailAddress, &now.passwordDigest)
-	if errors.Is(err, sql.ErrNoRows) || err == nil && fingerprint(now) != checked.provedWith {
+	now, err := lockedByID(ctx, tx, checked.ID)
+	if errors.Is(err, ErrNoUser) || err == nil && fingerprint(now) != checked.provedWith {
 		return ErrSignInChanged
 	}
 	return err
@@ -50,31 +48,50 @@ func scanAccount(row *sql.Row) (account, error) {
 	return u, err
 }
 
-func (a *Auth) accountByID(ctx context.Context, q db.Querier, id int64) (account, error) {
-	return scanAccount(q.QueryRowContext(ctx, selectAccount+`u.id = $1`, id))
+func (a *Auth) accountByID(ctx context.Context, id int64) (account, error) {
+	return scanAccount(a.DB.Read.QueryRowContext(ctx, selectAccount+`u.id = $1`, id))
 }
 
-func (a *Auth) accountByEmail(ctx context.Context, q db.Querier, email string) (account, error) {
-	return scanAccount(q.QueryRowContext(ctx, selectAccount+`i.subject = $1`, email))
+func (a *Auth) accountByEmail(ctx context.Context, email string) (account, error) {
+	return scanAccount(a.DB.Read.QueryRowContext(ctx, selectAccount+`i.subject = $1`, email))
+}
+
+func lockedByID(ctx context.Context, tx *db.Tx, id int64) (account, error) {
+	if _, err := tx.ExecContext(ctx, `UPDATE auth_identities SET user_id = user_id WHERE provider = 'email' AND user_id = $1`, id); err != nil {
+		return account{}, err
+	}
+	return scanAccount(tx.QueryRowContext(ctx, selectAccount+`u.id = $1`, id))
+}
+
+func lockedByEmail(ctx context.Context, tx *db.Tx, email string) (account, error) {
+	var id int64
+	err := tx.QueryRowContext(ctx, `UPDATE auth_identities SET user_id = user_id WHERE provider = 'email' AND subject = $1 RETURNING user_id`, email).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return account{}, ErrNoUser
+	}
+	if err != nil {
+		return account{}, err
+	}
+	return scanAccount(tx.QueryRowContext(ctx, selectAccount+`u.id = $1`, id))
 }
 
 // FindByEmail is the user whose email identity this is.
 func (a *Auth) FindByEmail(ctx context.Context, email string) (User, error) {
-	u, err := a.accountByEmail(ctx, a.DB.Read, Normalize(email))
+	u, err := a.accountByEmail(ctx, Normalize(email))
 	return u.User, err
 }
 
 // Find is the user with this id. Their EmailAddress is empty when they have
 // no email identity.
 func (a *Auth) Find(ctx context.Context, id int64) (User, error) {
-	u, err := a.accountByID(ctx, a.DB.Read, id)
+	u, err := a.accountByID(ctx, id)
 	return u.User, err
 }
 
 // Authenticate is the user with this email and password, if the email is
 // verified.
 func (a *Auth) Authenticate(ctx context.Context, email, password string) (User, bool) {
-	u, err := a.accountByEmail(ctx, a.DB.Read, Normalize(email))
+	u, err := a.accountByEmail(ctx, Normalize(email))
 	if err != nil || u.passwordDigest == "" {
 		_ = bcrypt.CompareHashAndPassword(dummy(), []byte(password))
 		return User{}, false
@@ -200,7 +217,7 @@ func (a *Auth) AddEmail(ctx context.Context, tx *db.Tx, userID int64, email, pas
 func (a *Auth) SetEmail(ctx context.Context, userID int64, email string) error {
 	email = Normalize(email)
 	return a.DB.Tx(ctx, func(tx *db.Tx) error {
-		u, err := a.accountByID(ctx, tx, userID)
+		u, err := lockedByID(ctx, tx, userID)
 		if err != nil || u.EmailAddress == email && u.verifiedAt != 0 {
 			return err
 		}
@@ -233,7 +250,7 @@ func (a *Auth) proveEmail(ctx context.Context, tx *db.Tx, userID int64) (User, e
 	if _, err := tx.ExecContext(ctx, `UPDATE auth_identities SET verified_at = $1 WHERE provider = 'email' AND user_id = $2`, a.now().Unix(), userID); err != nil {
 		return User{}, err
 	}
-	u, err := a.accountByID(ctx, tx, userID)
+	u, err := lockedByID(ctx, tx, userID)
 	return u.proved(), err
 }
 

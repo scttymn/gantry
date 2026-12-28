@@ -235,7 +235,7 @@ func TestSocialRoundTrip(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if found, err := f.a.accountByID(t.Context(), f.a.DB.Read, u.ID); err != nil || found.passwordDigest != "" || found.verifiedAt == 0 {
+				if found, err := f.a.accountByID(t.Context(), u.ID); err != nil || found.passwordDigest != "" || found.verifiedAt == 0 {
 					t.Fatal("social signup created a password")
 				}
 				if f.request("GET", "/account", nil, session).Code != 200 {

@@ -57,15 +57,15 @@ func (a *Auth) RequestEmailChange(ctx context.Context, userID int64, email, ip s
 	}
 	now := a.now()
 	err = a.DB.Tx(ctx, func(tx *db.Tx) error {
-		u, err := a.accountByID(ctx, tx, userID)
+		if err := a.throttle(ctx, tx, a.sendLimits(email, ip, quota{"change-user:" + strconv.FormatInt(userID, 10), changePerUser})...); err != nil {
+			return err
+		}
+		u, err := lockedByID(ctx, tx, userID)
 		if err != nil {
 			return err
 		}
 		if u.EmailAddress == email {
 			return ErrEmailUnchanged
-		}
-		if err := a.throttle(ctx, tx, a.sendLimits(email, ip, quota{"change-user:" + strconv.FormatInt(userID, 10), changePerUser})...); err != nil {
-			return err
 		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO auth_email_changes (user_id, challenge_digest, email_address, code_digest, expires_at, attempts)
 VALUES ($1, $2, $3, $4, $5, 0) ON CONFLICT (user_id) DO UPDATE SET
@@ -115,9 +115,13 @@ func (a *Auth) ConfirmEmailChange(ctx context.Context, s Session, challenge, cod
 		if err := a.throttle(ctx, tx, quota{"verify-ip:" + ip, verifyPerIP}); err != nil {
 			return err
 		}
+		old, err := lockedByID(ctx, tx, userID)
+		if err != nil {
+			return err
+		}
 		digest := token.Digest(challenge)
 		var email, expected string
-		err := tx.QueryRowContext(ctx, `UPDATE auth_email_changes SET attempts = attempts + 1
+		err = tx.QueryRowContext(ctx, `UPDATE auth_email_changes SET attempts = attempts + 1
 WHERE user_id = $1 AND challenge_digest = $2 AND expires_at > $3 AND attempts < $4
 RETURNING email_address, code_digest`, userID, digest, now.Unix(), CodeAttempts).Scan(&email, &expected)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -130,10 +134,6 @@ RETURNING email_address, code_digest`, userID, digest, now.Unix(), CodeAttempts)
 			return nil
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM auth_email_changes WHERE user_id = $1`, userID); err != nil {
-			return err
-		}
-		old, err := a.accountByID(ctx, tx, userID)
-		if err != nil {
 			return err
 		}
 		if old.EmailAddress == email {

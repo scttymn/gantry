@@ -190,6 +190,9 @@ func (a *Auth) EndOtherSessions(ctx context.Context, keep Session) error {
 }
 
 func (a *Auth) endOthers(ctx context.Context, tx *db.Tx, keep Session) error {
+	if _, err := lockedByID(ctx, tx, keep.UserID); err != nil && !errors.Is(err, ErrNoUser) {
+		return err
+	}
 	return a.endWhere(ctx, tx, `user_id = $1 AND id <> $2`, keep.UserID, keep.ID)
 }
 
