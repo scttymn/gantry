@@ -487,10 +487,11 @@ again: users keep their ids, passwords and sessions. Addresses move over as not
 yet proved, unless social sign-in had proved them, and count as proved at the
 next code sign-in.
 
-The migration removes the old columns, so instances still on the old version
-can't sign anyone in, or recognise a signed-in user, from the moment it runs
-until they are replaced. Deploy when that gap is fine. To go back to the old
-version, roll the migration back first.
+The move takes two releases, so nobody is signed out while the first one
+deploys. The first copies the emails and passwords and leaves the old columns,
+which instances still on the old version go on reading. To go back to the old
+version, roll that migration back first: it returns every address and password
+to `users`. The second drops the old columns.
 
 1. Run `bin/gantry g migration move_emails_to_identities`.
 2. Replace the new file's contents. Without social sign-in, use:
@@ -511,17 +512,16 @@ CREATE TABLE auth_identities (
 );
 INSERT INTO auth_identities (provider, subject, user_id, email_address, password_digest)
 SELECT 'email', email_address, id, email_address, password_digest FROM users;
-DROP INDEX index_users_on_email_address;
-ALTER TABLE users DROP COLUMN email_address;
-ALTER TABLE users DROP COLUMN password_digest;
+ALTER TABLE users ALTER COLUMN email_address DROP NOT NULL;
+ALTER TABLE users ALTER COLUMN password_digest DROP NOT NULL;
 
 -- migrate:down
-ALTER TABLE users ADD COLUMN email_address text NOT NULL DEFAULT '';
-ALTER TABLE users ADD COLUMN password_digest text NOT NULL DEFAULT '';
+UPDATE users SET email_address = NULL;
 UPDATE users SET
-  email_address = COALESCE((SELECT i.email_address FROM auth_identities i WHERE i.provider = 'email' AND i.user_id = users.id), ''),
+  email_address = COALESCE((SELECT i.email_address FROM auth_identities i WHERE i.provider = 'email' AND i.user_id = users.id), 'no-email-' || users.id),
   password_digest = COALESCE((SELECT i.password_digest FROM auth_identities i WHERE i.provider = 'email' AND i.user_id = users.id), '');
-CREATE UNIQUE INDEX index_users_on_email_address ON users (email_address);
+ALTER TABLE users ALTER COLUMN email_address SET NOT NULL;
+ALTER TABLE users ALTER COLUMN password_digest SET NOT NULL;
 DROP TABLE auth_identities;
 ```
 
@@ -550,35 +550,32 @@ SELECT 'email', u.email_address, u.id, u.email_address, u.password_digest,
   COALESCE((SELECT o.verified_at FROM old_auth_identities o WHERE o.provider = 'email' AND o.user_id = u.id AND o.subject = u.email_address), 0)
 FROM users u;
 DROP TABLE old_auth_identities;
-DROP INDEX index_users_on_email_address;
-ALTER TABLE users DROP COLUMN email_address;
-ALTER TABLE users DROP COLUMN password_digest;
+ALTER TABLE users ALTER COLUMN email_address DROP NOT NULL;
+ALTER TABLE users ALTER COLUMN password_digest DROP NOT NULL;
 
 -- migrate:down
-ALTER TABLE users ADD COLUMN email_address text NOT NULL DEFAULT '';
-ALTER TABLE users ADD COLUMN password_digest text NOT NULL DEFAULT '';
+UPDATE users SET email_address = NULL;
 UPDATE users SET
-  email_address = COALESCE((SELECT i.email_address FROM auth_identities i WHERE i.provider = 'email' AND i.user_id = users.id), ''),
+  email_address = COALESCE((SELECT i.email_address FROM auth_identities i WHERE i.provider = 'email' AND i.user_id = users.id), 'no-email-' || users.id),
   password_digest = COALESCE((SELECT i.password_digest FROM auth_identities i WHERE i.provider = 'email' AND i.user_id = users.id), '');
-CREATE UNIQUE INDEX index_users_on_email_address ON users (email_address);
+ALTER TABLE users ALTER COLUMN email_address SET NOT NULL;
+ALTER TABLE users ALTER COLUMN password_digest SET NOT NULL;
 DELETE FROM auth_identities WHERE provider = 'email' AND verified_at = 0;
 ALTER TABLE auth_identities RENAME TO new_auth_identities;
 CREATE TABLE auth_identities (
-  provider text NOT NULL,
-  subject text NOT NULL,
-  user_id bigint NOT NULL REFERENCES users (id) ON DELETE CASCADE,
-  email_address text NOT NULL DEFAULT '',
-  verified_at bigint NOT NULL,
-  PRIMARY KEY (provider, subject),
-  UNIQUE (provider, user_id)
+ provider text NOT NULL,
+ subject text NOT NULL,
+ user_id bigint NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ email_address text NOT NULL DEFAULT '',
+ verified_at bigint NOT NULL,
+ PRIMARY KEY (provider, subject),
+ UNIQUE (provider, user_id)
 );
 INSERT INTO auth_identities (provider, subject, user_id, email_address, verified_at)
 SELECT provider, subject, user_id, email_address, verified_at FROM new_auth_identities;
 DROP TABLE new_auth_identities;
 ```
 
-   An index on `users.email_address` with another name needs that name in the
-   `DROP INDEX` line.
 3. Update the app's code:
    - Queries that read `users.email_address` join `auth_identities`, as
      [above](#users-identities-and-sessions).
@@ -591,6 +588,23 @@ DROP TABLE new_auth_identities;
      it. Replace the `StartSession` after it with `RenewSession(w, r, session)`.
 4. Run `bin/gantry exec sqlc generate`, the tests and `bin/gantry check --strict`,
    then deploy.
+5. Once no instance runs the old version and you won't go back to it, drop the
+   old columns in the next release. This first copies anyone who signed up on
+   the old version while step 4 deployed. An index on `users.email_address`
+   with another name needs that name here:
+
+```sql
+-- migrate:up
+INSERT INTO auth_identities (provider, subject, user_id, email_address, password_digest)
+SELECT 'email', u.email_address, u.id, u.email_address, u.password_digest FROM users u
+WHERE u.email_address IS NOT NULL
+  AND NOT EXISTS (SELECT 1 FROM auth_identities i WHERE i.provider = 'email' AND (i.user_id = u.id OR i.subject = u.email_address));
+DROP INDEX index_users_on_email_address;
+ALTER TABLE users DROP COLUMN email_address;
+ALTER TABLE users DROP COLUMN password_digest;
+
+-- migrate:down
+```
 
 ## Verification and Gantry Strict
 

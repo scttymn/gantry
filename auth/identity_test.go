@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"maps"
 	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -170,7 +171,7 @@ CREATE TABLE auth_identities (
 );
 `
 
-func documentedMoves(t *testing.T) (plain, social string) {
+func documentedMoves(t *testing.T) (plain, social, dropOld string) {
 	t.Helper()
 	doc, err := os.ReadFile("../docs/auth.md")
 	if err != nil {
@@ -185,14 +186,14 @@ func documentedMoves(t *testing.T) (plain, social string) {
 			blocks = append(blocks, block)
 		}
 	}
-	if len(blocks) != 2 {
-		t.Fatalf("docs/auth.md has %d migrations under ## Moving emails to identities, want one for apps without social sign-in and one for apps with it", len(blocks))
+	if len(blocks) != 3 {
+		t.Fatalf("docs/auth.md has %d migrations under ## Moving emails to identities, want one for apps without social sign-in, one for apps with it, and one that drops the old columns", len(blocks))
 	}
-	return blocks[0], blocks[1]
+	return blocks[0], blocks[1], blocks[2]
 }
 
 func TestDocumentedMoveToIdentities(t *testing.T) {
-	plain, social := documentedMoves(t)
+	plain, social, dropOld := documentedMoves(t)
 	digest, err := Hash(password)
 	if err != nil {
 		t.Fatal(err)
@@ -217,18 +218,18 @@ func TestDocumentedMoveToIdentities(t *testing.T) {
 					before["00004_social.sql"] = &fstest.MapFile{Data: []byte(identitiesBeforePasswords)}
 				}
 				a, m, now := bareCodeApp(t, engine, before)
-				exec := func(query string, args ...any) {
+				run := func(query string, args ...any) {
 					t.Helper()
 					if _, err := a.DB.Write.Exec(query, args...); err != nil {
 						t.Fatalf("%s: %v", query, err)
 					}
 				}
 				for _, u := range [][2]string{{"password@example.com", digest}, {"code@example.com", ""}, {"moved@example.com", ""}} {
-					exec(`INSERT INTO users (email_address, password_digest, created_at, updated_at) VALUES ($1, $2, $3, $3)`, u[0], u[1], *now)
+					run(`INSERT INTO users (email_address, password_digest, created_at, updated_at) VALUES ($1, $2, $3, $3)`, u[0], u[1], *now)
 				}
-				exec(`INSERT INTO sessions (user_id, token_digest, created_at, last_seen_at) VALUES (1, 'kept', $1, $1)`, *now)
+				run(`INSERT INTO sessions (user_id, token_digest, created_at, last_seen_at) VALUES (1, 'kept', $1, $1)`, *now)
 				if hadSocial {
-					exec(`INSERT INTO auth_identities VALUES ('google', 'g-1', 2, 'other@example.net', 7), ('email', 'code@example.com', 2, 'code@example.com', 8), ('email', 'stale@example.com', 3, 'stale@example.com', 9)`)
+					run(`INSERT INTO auth_identities VALUES ('google', 'g-1', 2, 'other@example.net', 7), ('email', 'code@example.com', 2, 'code@example.com', 8), ('email', 'stale@example.com', 3, 'stale@example.com', 9)`)
 				}
 				func() {
 					defer func() {
@@ -239,6 +240,20 @@ func TestDocumentedMoveToIdentities(t *testing.T) {
 					a.Routes(web.NewRouter(slog.New(slog.DiscardHandler), nil))
 				}()
 
+				schema := func() string {
+					t.Helper()
+					if engine == "postgres" {
+						if _, err := exec.LookPath("pg_dump"); err != nil {
+							return ""
+						}
+					}
+					made, err := a.DB.Schema(t.Context(), "app_migrations")
+					if err != nil {
+						t.Fatal(err)
+					}
+					return made
+				}
+				schemaBefore := schema()
 				after := maps.Clone(before)
 				after["00005_move_emails.sql"] = &fstest.MapFile{Data: []byte(move)}
 				if err := a.DB.Migrate(t.Context(), after, "app_migrations"); err != nil {
@@ -250,6 +265,10 @@ func TestDocumentedMoveToIdentities(t *testing.T) {
 				}
 				if n := countOf(t, a, "sessions"); n != 1 {
 					t.Fatalf("%d sessions kept", n)
+				}
+				var oldVersionReads string
+				if err := a.DB.Read.QueryRow(`SELECT u.email_address FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_digest = 'kept'`).Scan(&oldVersionReads); err != nil || oldVersionReads != "password@example.com" {
+					t.Fatalf("an instance of the old version finds %q signed in, %v", oldVersionReads, err)
 				}
 				wantProof := map[int64]int64{1: 0, 2: 0, 3: 0}
 				if hadSocial {
@@ -298,6 +317,26 @@ func TestDocumentedMoveToIdentities(t *testing.T) {
 				}
 				if !hadSocial && err == nil {
 					t.Fatal("rolled back, yet auth_identities is there")
+				}
+				if now := schema(); now != schemaBefore {
+					t.Fatalf("rolled back, the schema is\n%s\nwant\n%s", now, schemaBefore)
+				}
+
+				if err := a.DB.Migrate(t.Context(), after, "app_migrations"); err != nil {
+					t.Fatal(err)
+				}
+				run(`INSERT INTO users (email_address, password_digest, created_at, updated_at) VALUES ('late@example.com', $1, $2, $2)`, digest, *now)
+				after["00006_drop_old_emails.sql"] = &fstest.MapFile{Data: []byte(dropOld)}
+				if err := a.DB.Migrate(t.Context(), after, "app_migrations"); err != nil {
+					t.Fatal(err)
+				}
+				for _, email := range []string{"password@example.com", "after@example.com", "late@example.com"} {
+					if _, ok := a.Authenticate(t.Context(), email, password); !ok {
+						t.Errorf("%s can't sign in once the old columns are gone", email)
+					}
+				}
+				if _, err := a.CreateUser(t.Context(), "last@example.com", password); err != nil {
+					t.Errorf("a new user once the old columns are gone: %v", err)
 				}
 			})
 		}
