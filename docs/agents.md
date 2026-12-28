@@ -70,7 +70,9 @@ self-registration an explicit app choice. Do not copy an OTP implementation
 from another app or add a shared development bypass. To let a user change their
 email, set `EmailCodes.ChangeEmail` and link the pages Auth mounts at
 `/login/email`, or call `RequestEmailChange` and `ConfirmEmailChange`. Never
-write `users.email_address` from a form. Limit the app's own sends with
+write `auth_identities` or `sessions` from the app: a user's email and password
+are [identities](auth.md#users-identities-and-sessions), which Auth keeps. Close
+a session's WebSockets from `Auth.SessionsEnded`. Limit the app's own sends with
 `Auth.Throttle`.
 
 For Apple and Google, use `gantry g auth --social` with existing shared Auth,

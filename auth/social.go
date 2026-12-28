@@ -28,9 +28,10 @@ const socialValidity = 10 * time.Minute
 type Social struct {
 	Providers []*SocialProvider
 	Signup    bool
-	// CreateUser inserts and returns a new user using tx. It is called only
-	// after verified, authoritative email proof and only when Signup is enabled.
-	CreateUser func(context.Context, *db.Tx, SocialIdentity) (User, error)
+	// CreateUser inserts a user's row using tx and returns its id; auth adds
+	// their identities. It is called only after verified, authoritative email
+	// proof and only when Signup is enabled.
+	CreateUser func(context.Context, *db.Tx, SocialIdentity) (int64, error)
 }
 
 type SocialButton struct {
@@ -78,7 +79,7 @@ func (a *Auth) socialRoutes(rt web.Routes) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	for _, query := range []string{`SELECT provider,subject,user_id,email_address,verified_at FROM auth_identities LIMIT 0`, `SELECT state_digest,provider,browser_digest,nonce,verifier,link_session_id,expires_at FROM auth_oauth_states LIMIT 0`} {
+	for _, query := range []string{`SELECT state_digest,provider,browser_digest,nonce,verifier,link_session_id,expires_at FROM auth_oauth_states LIMIT 0`} {
 		if _, err := a.DB.Read.ExecContext(ctx, query); err != nil {
 			panic("auth: apply the social identities migration before enabling Social")
 		}
@@ -251,31 +252,29 @@ func (a *Auth) socialUser(r *http.Request, i SocialIdentity, linkSession int64) 
 			if linkedUser != 0 && linkedUser != owner {
 				return ErrSocialLinkRequired
 			}
-			user, err = a.findBy(ctx, tx, "id", owner)
+			found, err := a.accountByID(ctx, tx, owner)
+			user = found.User
 			return err
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
 		if linkedUser != 0 {
-			user, err = a.findBy(ctx, tx, "id", linkedUser)
+			found, err := a.accountByID(ctx, tx, linkedUser)
 			if err != nil {
 				return err
 			}
+			user = found.User
 		} else {
 			if !validIdentityEmail(i) {
 				return ErrSocialProof
 			}
-			user, err = a.findBy(ctx, tx, "email_address", i.Email)
+			found, err := a.accountByEmail(ctx, tx, i.Email)
 			if err == nil {
-				var proof bool
-				err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM auth_identities WHERE provider='email' AND subject=$1 AND user_id=$2)`, i.Email, user.ID).Scan(&proof)
-				if err != nil {
-					return err
-				}
-				if !proof || !i.AuthoritativeEmail {
+				if found.verifiedAt == 0 || !i.AuthoritativeEmail {
 					return ErrSocialLinkRequired
 				}
+				user = found.User
 			} else if errors.Is(err, ErrNoUser) {
 				if !a.Social.Signup {
 					return ErrNoUser
@@ -292,28 +291,15 @@ func (a *Auth) socialUser(r *http.Request, i SocialIdentity, linkSession int64) 
 						return ErrSetupClosed
 					}
 				}
+				var insert func() (int64, error)
 				if a.Social.CreateUser != nil {
-					user, err = a.Social.CreateUser(ctx, tx, i)
-					if err != nil {
-						return err
-					}
-					stored, err := a.findBy(ctx, tx, "id", user.ID)
-					if err != nil || stored.EmailAddress != i.Email {
-						return errors.New("auth: social signup must insert and return the verified user")
-					}
-					user = stored
-				} else {
-					now := a.now()
-					err = tx.QueryRowContext(ctx, `INSERT INTO users (email_address,password_digest,created_at,updated_at) VALUES ($1,'',$2,$2) ON CONFLICT(email_address) DO NOTHING RETURNING id`, i.Email, now).Scan(&user.ID)
-					if errors.Is(err, sql.ErrNoRows) {
-						return ErrSocialLinkRequired
-					}
-					if err != nil {
-						return err
-					}
-					user.EmailAddress = i.Email
+					insert = func() (int64, error) { return a.Social.CreateUser(ctx, tx, i) }
 				}
-				if err := a.recordVerifiedEmail(ctx, tx, user); err != nil {
+				user, err = a.newUser(ctx, tx, account{User: User{EmailAddress: i.Email}, verifiedAt: a.now().Unix()}, insert)
+				if errors.Is(err, ErrEmailTaken) {
+					return ErrSocialLinkRequired
+				}
+				if err != nil {
 					return err
 				}
 			} else {
@@ -334,17 +320,6 @@ func (a *Auth) socialUser(r *http.Request, i SocialIdentity, linkSession int64) 
 		return nil
 	})
 	return user, err
-}
-
-func (a *Auth) recordVerifiedEmail(ctx context.Context, tx *db.Tx, u User) error {
-	if a.Social == nil {
-		return nil
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM auth_identities WHERE provider='email' AND user_id=$1 AND subject<>$2`, u.ID, u.EmailAddress); err != nil {
-		return err
-	}
-	_, err := tx.ExecContext(ctx, `INSERT INTO auth_identities (provider,subject,user_id,email_address,verified_at) VALUES ('email',$1,$2,$1,$3) ON CONFLICT(provider,subject) DO UPDATE SET verified_at=excluded.verified_at WHERE auth_identities.user_id=excluded.user_id`, u.EmailAddress, u.ID, a.now().Unix())
-	return err
 }
 
 // PruneSocialFlows removes expired browser handshakes; schedule with Gantry jobs.

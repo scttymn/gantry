@@ -87,8 +87,8 @@ Google permits HTTP loopback development redirects; register the exact
 2. For a new provider identity, an exact normalized email match automatically
    links **only when both sides establish email ownership**. The existing user
    must have a verified `email` identity, and the provider must supply verified,
-   authoritative email proof. Successful OTP verification records the email
-   identity when Social is enabled. Social signup records it too.
+   authoritative email proof. A code sent to the address and entered proves it.
+   Social signup does too.
 3. A password hash, an entered email, or a provider's display profile is not
    email-ownership proof. Unverified matches ask the user to sign in with their
    existing method and connect the provider on the Sign-in methods screen.
@@ -96,8 +96,8 @@ Google permits HTTP loopback development redirects; register the exact
    fresh provider authentication. Another user's identity cannot be reassigned.
 4. New users require `Signup: true` and verified, authoritative email. Signup and
    both identity records are one transaction. `Social.CreateUser` supports
-   app-specific profile fields/roles; insert using the supplied transaction and
-   return the matching user. Errors roll back the entire operation.
+   app-specific profile fields/roles; insert the `users` row using the supplied
+   transaction and return its id. Errors roll back the entire operation.
 
 Google establishes current mailbox ownership for verified Gmail and Workspace
 accounts. A third-party address can have `email_verified=true` even when Google
@@ -108,12 +108,12 @@ separate identities; never guess that a relay belongs to an existing real email.
 Users can connect Apple after signing in with their existing method. Register
 sending domains with Apple's relay service if the app sends mail to relay users.
 
-Existing apps can backfill `auth_identities` with `provider='email'`,
-`subject=normalized_email`, `user_id`, `email_address=normalized_email` and the
-actual verification timestamp **only for emails they independently verified**.
-Do not mark all users verified merely because a password or user row exists.
-OTP performed before this migration has no new proof record; re-verification or
-a trustworthy historical verification record is required. Changing an email
+Every user's email is in `auth_identities`, with `verified_at` 0 until it is
+proved. Existing apps can set the actual verification timestamp **only for
+emails they independently verified**. Do not mark all users verified merely
+because a password or user row exists. Codes entered before the app
+[moved its emails to identities](auth.md#moving-emails-to-identities) left no
+proof; the next code sign-in does. Changing an email
 requires new proof; old proof does not automatically transfer to the new address.
 
 First-install password setup remains gated by the operator code. Social signup

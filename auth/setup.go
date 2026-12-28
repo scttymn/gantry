@@ -22,9 +22,9 @@ type FirstUser struct {
 	// CodeFile is an absolute path on a private persistent volume. Only its
 	// digest is in the database. Do not put the code in URLs, logs or source.
 	CodeFile string
-	// CreateUser can populate app-specific fields/roles. It receives an already
-	// hashed password and must insert using tx, returning the inserted user.
-	CreateUser func(ctx context.Context, tx *db.Tx, email, passwordDigest string) (User, error)
+	// CreateUser inserts the user's row, with app-specific fields or roles,
+	// using tx, and returns its id. Auth adds the email and password.
+	CreateUser func(ctx context.Context, tx *db.Tx, email string) (int64, error)
 }
 
 var (
@@ -251,23 +251,13 @@ func (a *Auth) setupUser(w http.ResponseWriter, r *http.Request) error {
 		if currentDigest == "" || !token.Equal(token.Digest(code), currentDigest) {
 			return ErrSetupCode
 		}
+		var insert func() (int64, error)
 		if a.FirstUser.CreateUser != nil {
-			user, err = a.FirstUser.CreateUser(r.Context(), tx, email, passwordDigest)
-			if err != nil {
-				return err
-			}
-			stored, err := a.findBy(r.Context(), tx, "id", user.ID)
-			if err != nil || stored.EmailAddress != email || stored.PasswordDigest != passwordDigest {
-				return errors.New("auth: first-user hook must insert and return the account for this email and password digest")
-			}
-			user = stored
-		} else {
-			user = User{EmailAddress: email, PasswordDigest: passwordDigest}
-			now := a.now()
-			err = tx.QueryRowContext(r.Context(), `INSERT INTO users(email_address,password_digest,created_at,updated_at) VALUES($1,$2,$3,$3) RETURNING id`, email, passwordDigest, now).Scan(&user.ID)
-			if err != nil {
-				return err
-			}
+			insert = func() (int64, error) { return a.FirstUser.CreateUser(r.Context(), tx, email) }
+		}
+		user, err = a.newUser(r.Context(), tx, account{User: User{EmailAddress: email}, passwordDigest: passwordDigest}, insert)
+		if err != nil {
+			return err
 		}
 		if err := a.completeSetup(r.Context(), tx); err != nil {
 			return err

@@ -34,11 +34,12 @@ type EmailCodes struct {
 	// False accepts existing accounts only. Both modes send identical emails
 	// to valid addresses, without looking up accounts on the request path.
 	Signup bool
-	// CreateUser optionally fills app-specific fields, within the same
-	// transaction that consumes the code. Only called for a new, verified
-	// address when Signup is true. It must use tx, not another connection,
-	// and return the inserted user. Returning an error rolls everything back.
-	CreateUser func(ctx context.Context, tx *db.Tx, email string) (User, error)
+	// CreateUser inserts the user's row, with app-specific fields, within the
+	// same transaction that consumes the code, and returns its id; auth adds
+	// the email. Only called for a new, verified address when Signup is true.
+	// It must use tx, not another connection. Returning an error rolls
+	// everything back.
+	CreateUser func(ctx context.Context, tx *db.Tx, email string) (int64, error)
 	// ChangeEmail mounts the pages where a signed-in user moves their account
 	// to another address, under Paths.Login + "/email", once that address
 	// proves itself with a code. Leave it off when the app assigns addresses
@@ -208,19 +209,17 @@ RETURNING email_address, code_digest`, digest, now.Unix(), CodeAttempts).Scan(&e
 		if !hmac.Equal([]byte(expected), []byte(actual)) {
 			return nil
 		}
-		user, err = a.findBy(ctx, tx, "email_address", email)
+		found, err := a.accountByEmail(ctx, tx, email)
+		user = found.User
 		if errors.Is(err, ErrNoUser) && a.EmailCodes.Signup {
+			var insert func() (int64, error)
 			if a.EmailCodes.CreateUser != nil {
-				user, err = a.EmailCodes.CreateUser(ctx, tx, email)
-				if err == nil && (user.ID == 0 || user.EmailAddress != email) {
-					return errors.New("auth: signup must return the user for the verified email")
-				}
-			} else {
-				_, err = tx.ExecContext(ctx, `INSERT INTO users (email_address, password_digest, created_at, updated_at)
-VALUES ($1, '', $2, $2) ON CONFLICT (email_address) DO NOTHING`, email, now)
-				if err == nil {
-					user, err = a.findBy(ctx, tx, "email_address", email)
-				}
+				insert = func() (int64, error) { return a.EmailCodes.CreateUser(ctx, tx, email) }
+			}
+			user, err = a.newUser(ctx, tx, account{User: User{EmailAddress: email}, verifiedAt: now.Unix()}, insert)
+			if errors.Is(err, ErrEmailTaken) {
+				found, err = a.accountByEmail(ctx, tx, email)
+				user = found.User
 			}
 		}
 		if err != nil && !errors.Is(err, ErrNoUser) {
@@ -230,7 +229,7 @@ VALUES ($1, '', $2, $2) ON CONFLICT (email_address) DO NOTHING`, email, now)
 			return deleteErr
 		}
 		if err == nil {
-			if proofErr := a.recordVerifiedEmail(ctx, tx, user); proofErr != nil {
+			if proofErr := a.proveEmail(ctx, tx, user.ID); proofErr != nil {
 				return proofErr
 			}
 			result = nil

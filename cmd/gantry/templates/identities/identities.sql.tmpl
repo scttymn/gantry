@@ -1,0 +1,16 @@
+-- migrate:up
+CREATE TABLE auth_identities (
+  provider text NOT NULL,
+  subject text NOT NULL,
+  user_id bigint NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  email_address text NOT NULL DEFAULT '',
+  password_digest text NOT NULL DEFAULT '',
+  verified_at bigint NOT NULL DEFAULT 0,
+  PRIMARY KEY (provider, subject),
+  UNIQUE (provider, user_id),
+  CHECK (provider <> 'email' OR subject = email_address),
+  CHECK (provider = 'email' OR password_digest = '')
+);
+
+-- migrate:down
+DROP TABLE auth_identities;

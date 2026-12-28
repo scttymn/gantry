@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -73,25 +74,21 @@ Next:
 }
 
 func writeRecipe(root, dir string, files map[string]string, data any, out io.Writer) error {
-	for path := range files {
-		if _, err := os.Stat(filepath.Join(root, path)); err == nil {
-			return fmt.Errorf("%s is there already: move it aside to apply the recipe", path)
+	for file := range files {
+		if _, err := os.Stat(filepath.Join(root, file)); err == nil {
+			return fmt.Errorf("%s is there already: move it aside to apply the recipe", file)
 		}
 	}
-	var names []string
-	for _, name := range files {
-		names = append(names, "templates/"+dir+"/"+name)
-	}
-	t := template.Must(template.ParseFS(templates, names...))
-	for path, name := range files {
+	for file, name := range files {
+		t := template.Must(template.ParseFS(templates, path.Join("templates", dir, name)))
 		var b bytes.Buffer
-		if err := t.ExecuteTemplate(&b, name, data); err != nil {
+		if err := t.Execute(&b, data); err != nil {
 			return err
 		}
-		if err := write(filepath.Join(root, path), b.Bytes()); err != nil {
+		if err := write(filepath.Join(root, file), b.Bytes()); err != nil {
 			return err
 		}
-		fmt.Fprintln(out, "  wrote", filepath.ToSlash(path))
+		fmt.Fprintln(out, "  wrote", filepath.ToSlash(file))
 	}
 	return nil
 }
@@ -111,6 +108,13 @@ func relTo(root, path string) string {
 		return filepath.ToSlash(rel)
 	}
 	return path
+}
+
+const identitiesMigration = "../identities/identities.sql.tmpl"
+
+func migrationFile(after int, name string) string {
+	stamp := now().UTC().Add(time.Duration(after) * time.Second).Format("20060102150405")
+	return filepath.Join("db", "migrations", stamp+"_"+name+".sql")
 }
 
 func authFlags() (fs *flag.FlagSet, emailCode, social, signup *bool) {
@@ -150,13 +154,13 @@ func generateAuth(root string, args []string, out io.Writer) error {
 	}
 	rc := Recipe{Module: mod, Postgres: sqlcEngine(root) == "postgresql"}
 	files := map[string]string{
-		filepath.Join("db", "migrations", now().UTC().Format("20060102150405")+"_create_users_and_sessions.sql"): "migration.sql.tmpl",
-		filepath.Join("app", "models", "users.sql"):                                                              "users.sql.tmpl",
-		filepath.Join("app", "models", "sessions.sql"):                                                           "sessions.sql.tmpl",
-		filepath.Join("app", "auth", "auth.go"):                                                                  "auth.go.tmpl",
-		filepath.Join("app", "auth_setup.go"):                                                                    "setup_task.go.tmpl",
-		filepath.Join("app", "auth", "pages.templ"):                                                              "pages.templ.tmpl",
-		filepath.Join("app", "auth", "auth_test.go"):                                                             "auth_test.go.tmpl",
+		migrationFile(0, "create_users_and_sessions"): "migration.sql.tmpl",
+		migrationFile(1, "create_auth_identities"):    identitiesMigration,
+		filepath.Join("app", "models", "users.sql"):   "users.sql.tmpl",
+		filepath.Join("app", "auth", "auth.go"):       "auth.go.tmpl",
+		filepath.Join("app", "auth_setup.go"):         "setup_task.go.tmpl",
+		filepath.Join("app", "auth", "pages.templ"):   "pages.templ.tmpl",
+		filepath.Join("app", "auth", "auth_test.go"):  "auth_test.go.tmpl",
 	}
 	if err := writeRecipe(root, "auth", files, rc, out); err != nil {
 		return err
@@ -238,13 +242,13 @@ func generateEmailCodeAuth(root string, signup bool, out io.Writer) error {
 	if existing, _ := filepath.Glob(filepath.Join(root, "db", "migrations", "*_create_users_and_sessions.sql")); len(existing) > 0 {
 		return fmt.Errorf("%s is there already: the recipe was applied; see docs/auth.md to add email codes to existing auth", relTo(root, existing[0]))
 	}
-	stamp := now().UTC().Format("20060102150405")
 	files := map[string]string{
-		filepath.Join("db", "migrations", stamp+"_create_users_and_sessions.sql"):                                          "users.sql.tmpl",
-		filepath.Join("db", "migrations", now().UTC().Add(time.Second).Format("20060102150405")+"_create_login_codes.sql"): "codes.sql.tmpl",
-		filepath.Join("app", "auth", "auth.go"):                                                                            "auth.go.tmpl",
-		filepath.Join("app", "auth", "pages.templ"):                                                                        "pages.templ.tmpl",
-		filepath.Join("app", "auth", "auth_test.go"):                                                                       "auth_test.go.tmpl",
+		migrationFile(0, "create_users_and_sessions"): "users.sql.tmpl",
+		migrationFile(1, "create_auth_identities"):    identitiesMigration,
+		migrationFile(2, "create_login_codes"):        "codes.sql.tmpl",
+		filepath.Join("app", "auth", "auth.go"):       "auth.go.tmpl",
+		filepath.Join("app", "auth", "pages.templ"):   "pages.templ.tmpl",
+		filepath.Join("app", "auth", "auth_test.go"):  "auth_test.go.tmpl",
 	}
 	if err := writeRecipe(root, "emailcodes", files, Recipe{Module: mod, Postgres: sqlcEngine(root) == "postgresql", Signup: signup}, out); err != nil {
 		return err
@@ -281,22 +285,31 @@ func generateSocialAuth(root string, out io.Writer) error {
 	if _, err := os.Stat(filepath.Join(root, "app", "auth", "auth.go")); err != nil {
 		return errors.New("apply g auth or g auth --email-code before adding --social")
 	}
-	if existing, _ := filepath.Glob(filepath.Join(root, "db", "migrations", "*_create_auth_identities.sql")); len(existing) > 0 {
-		return errors.New("social identities recipe was applied already")
-	}
 	stamp := now().UTC()
 	existing, _ := filepath.Glob(filepath.Join(root, "db", "migrations", "*.sql"))
+	hasIdentities := false
 	for _, file := range existing {
+		migration, err := os.ReadFile(file)
+		if err != nil {
+			return err
+		}
+		if bytes.Contains(migration, []byte("CREATE TABLE auth_oauth_states")) {
+			return fmt.Errorf("%s is there already: the social recipe was applied", relTo(root, file))
+		}
+		hasIdentities = hasIdentities || bytes.Contains(migration, []byte("CREATE TABLE auth_identities"))
 		prefix, _, _ := strings.Cut(filepath.Base(file), "_")
 		if parsed, err := time.Parse("20060102150405", prefix); err == nil && !stamp.After(parsed) {
 			stamp = parsed.Add(time.Second)
 		}
 	}
+	if !hasIdentities {
+		return errors.New("this app keeps emails on users: move them to auth_identities first (docs/auth.md, Moving emails to identities)")
+	}
 	files := map[string]string{
-		filepath.Join("db", "migrations", stamp.Format("20060102150405")+"_create_auth_identities.sql"): "migration.sql.tmpl",
-		filepath.Join("app", "auth", "social.go"):                                                       "social.go.tmpl",
-		filepath.Join("app", "auth", "social_pages.templ"):                                              "social_pages.templ.tmpl",
-		filepath.Join("app", "auth", "social_test.go"):                                                  "social_test.go.tmpl",
+		filepath.Join("db", "migrations", stamp.Format("20060102150405")+"_create_oauth_states.sql"): "migration.sql.tmpl",
+		filepath.Join("app", "auth", "social.go"):                                                    "social.go.tmpl",
+		filepath.Join("app", "auth", "social_pages.templ"):                                           "social_pages.templ.tmpl",
+		filepath.Join("app", "auth", "social_test.go"):                                               "social_test.go.tmpl",
 	}
 	if err := writeRecipe(root, "social", files, Recipe{Module: mod}, out); err != nil {
 		return err

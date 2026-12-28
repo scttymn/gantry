@@ -182,13 +182,13 @@ func TestSocialRecipe(t *testing.T) {
 				if code, _, _ := gantry(t, dir, "g", "auth", "--social"); code != 1 {
 					t.Fatal("reapplied social recipe")
 				}
-				files, _ := filepath.Glob(filepath.Join(dir, "db", "migrations", "*_create_auth_identities.sql"))
+				files, _ := filepath.Glob(filepath.Join(dir, "db", "migrations", "*_create_oauth_states.sql"))
 				if len(files) != 1 {
 					t.Fatal("no migration")
 				}
-				stamp := "20261012120001"
+				stamp := "20261012120002"
 				if mode == "email-code" {
-					stamp = "20261012120002"
+					stamp = "20261012120003"
 				}
 				if !strings.HasPrefix(filepath.Base(files[0]), stamp) {
 					t.Fatal("migration does not follow auth", files)

@@ -13,6 +13,7 @@ import (
 	"sync"
 	"testing"
 	"testing/fstest"
+	"text/template"
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
@@ -25,13 +26,18 @@ import (
 	"github.com/scttymn/gantry/web"
 )
 
-var schema = fstest.MapFS{"00001_auth.sql": {Data: []byte(`-- migrate:up
-CREATE TABLE users (id integer PRIMARY KEY, email_address text NOT NULL UNIQUE, password_digest text NOT NULL,
-  created_at datetime NOT NULL, updated_at datetime NOT NULL);
-CREATE TABLE sessions (id integer PRIMARY KEY, user_id integer NOT NULL REFERENCES users (id), token_digest text NOT NULL UNIQUE,
-  ip_address text NOT NULL DEFAULT '', user_agent text NOT NULL DEFAULT '', created_at datetime NOT NULL, last_seen_at datetime NOT NULL,
-  bound_to text NOT NULL DEFAULT '');
-`)}}
+func recipe(t *testing.T, engine, path string) *fstest.MapFile {
+	t.Helper()
+	var sql bytes.Buffer
+	tmpl, err := template.ParseFiles(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tmpl.Execute(&sql, struct{ Postgres bool }{engine == "postgres"}); err != nil {
+		t.Fatal(err)
+	}
+	return &fstest.MapFile{Data: sql.Bytes()}
+}
 
 type fakeMail struct {
 	mu   sync.Mutex
@@ -61,6 +67,11 @@ func init() { bcryptCost = bcrypt.MinCost }
 
 func newApp(t *testing.T) *app {
 	t.Helper()
+	schema := fstest.MapFS{
+		"00001_users.sql":      recipe(t, "sqlite", "../cmd/gantry/templates/auth/migration.sql.tmpl"),
+		"00002_identities.sql": recipe(t, "sqlite", "../cmd/gantry/templates/identities/identities.sql.tmpl"),
+		"00003_bound_to.sql":   {Data: []byte("-- migrate:up\nALTER TABLE sessions ADD COLUMN bound_to text NOT NULL DEFAULT '';\n")},
+	}
 	d := testkit.DB(t, func(ctx context.Context, d *db.DB) error { return d.Migrate(ctx, schema, "app_migrations") })
 	a := &app{t: t, mail: &fakeMail{}, now: time.Date(2026, 9, 28, 12, 0, 0, 0, time.UTC)}
 	a.auth = &Auth{DB: d, Signer: sign.Signer{Key: []byte(strings.Repeat("test key", 4))}, Mail: a.mail, From: "Site <no-reply@example.com>",

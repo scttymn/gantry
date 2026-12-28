@@ -1,13 +1,24 @@
 // Package auth signs people in: email and password, sessions, and password
 // reset by emailed link, or passwordless email codes (EmailCodes). It works
-// on tables the app owns, as Rails 8's
-// authentication generator leaves them (so a Rails app's users carry over,
-// bcrypt hashes and all):
+// on tables the app's migrations make (a Rails 8 app's users carry over,
+// bcrypt hashes and all: docs/auth.md, Moving emails to identities):
 //
-//	users:    id, email_address (unique, lowercased), password_digest,
-//	          created_at, updated_at
-//	sessions: id, user_id, token_digest (unique), ip_address, user_agent,
-//	          created_at, last_seen_at (and bound_to, with Bind)
+//	users:           id, created_at, updated_at, and the app's own columns
+//	auth_identities: provider, subject (unique with provider), user_id
+//	                 (unique with provider), email_address,
+//	                 password_digest, verified_at
+//	sessions:        id, user_id, token_digest (unique), ip_address,
+//	                 user_agent, created_at, last_seen_at (and bound_to,
+//	                 with Bind)
+//
+// Who someone is, how they prove it and where they're signed in are three
+// things. A user is the app's: auth adds rows and reads ids. An identity is
+// one way to sign in as a user: the 'email' one's subject is the address,
+// lowercased, with the password if there is one; Google's and Apple's
+// subject is the id the provider gave. A session is one signed-in browser.
+// So changing an email or a password changes an identity, and which sessions
+// end with it is a decision of its own. Auth alone writes auth_identities
+// and sessions; an app reads an address by joining auth_identities.
 //
 // A session's cookie holds a random token and the table holds its SHA-256,
 // so a copy of the database signs nobody in, and ending a session is
@@ -33,7 +44,6 @@ package auth
 import (
 	"context"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -50,23 +60,14 @@ import (
 	"github.com/scttymn/gantry/db"
 	"github.com/scttymn/gantry/mail"
 	"github.com/scttymn/gantry/sign"
-	"github.com/scttymn/gantry/token"
 	"github.com/scttymn/gantry/web"
 )
 
 // User is someone who can sign in.
 type User struct {
-	ID             int64
-	EmailAddress   string
-	PasswordDigest string
-}
-
-// Session is a signed-in browser.
-type Session struct {
-	ID         int64
-	UserID     int64
-	CreatedAt  time.Time
-	LastSeenAt time.Time
+	ID int64
+	// their email identity's address; empty when they have none
+	EmailAddress string
 }
 
 // Page is what gantry gives a view: the flash message for it, and where
@@ -161,6 +162,14 @@ type Auth struct {
 	// on failures from every address, a lockout, an audit log.
 	Attempt func(r *http.Request) bool
 	Failed  func(r *http.Request, email string)
+
+	// SessionsEnded, when set, is told of the sessions this Auth has just
+	// ended, once that's saved: signed out, run out, or ended with a new
+	// password or email. It's where an app closes the connections it opened
+	// for them. It runs before the request that ended them is answered, so
+	// it shouldn't wait on anything. LiveSessions finds the ones another
+	// process ended.
+	SessionsEnded func([]Session)
 
 	inFlight *sends
 }
@@ -300,259 +309,19 @@ var dummy = sync.OnceValue(func() []byte {
 	return h
 })
 
-// ErrNoUser is an email or id with no user behind it.
-var ErrNoUser = errors.New("auth: no such user")
-
-func (a *Auth) findBy(ctx context.Context, q db.Querier, column string, v any) (User, error) {
-	var u User
-	err := q.QueryRowContext(ctx, `SELECT id, email_address, password_digest FROM users WHERE `+column+` = $1`, v).
-		Scan(&u.ID, &u.EmailAddress, &u.PasswordDigest)
-	if errors.Is(err, sql.ErrNoRows) {
-		return u, ErrNoUser
-	}
-	return u, err
-}
-
-// FindByEmail is the user with this email.
-func (a *Auth) FindByEmail(ctx context.Context, email string) (User, error) {
-	return a.findBy(ctx, a.DB.Read, "email_address", Normalize(email))
-}
-
-// Find is the user with this id.
-func (a *Auth) Find(ctx context.Context, id int64) (User, error) {
-	return a.findBy(ctx, a.DB.Read, "id", id)
-}
-
-// Authenticate is the user with this email and password.
-func (a *Auth) Authenticate(ctx context.Context, email, password string) (User, bool) {
-	u, err := a.FindByEmail(ctx, email)
-	if err != nil {
-		_ = bcrypt.CompareHashAndPassword(dummy(), []byte(password))
-		return User{}, false
-	}
-	if bcrypt.CompareHashAndPassword([]byte(u.PasswordDigest), []byte(password)) != nil {
-		return User{}, false
-	}
-	return u, true
-}
-
-// CreateUser adds a user with this email and password (the rules aren't
-// checked: that's the caller's form).
-func (a *Auth) CreateUser(ctx context.Context, email, password string) (User, error) {
-	digest, err := Hash(password)
-	if err != nil {
-		return User{}, err
-	}
-	finishSetup := false
-	if a.setupEnabled() {
-		if err := a.DB.Read.QueryRowContext(ctx, `SELECT NOT completed FROM auth_setup WHERE id=1`).Scan(&finishSetup); err != nil {
-			return User{}, err
-		}
-	}
-	now := a.now()
-	u := User{EmailAddress: Normalize(email), PasswordDigest: digest}
-	err = a.DB.Tx(ctx, func(tx *db.Tx) error {
-		if finishSetup {
-			if _, _, err := a.setupLock(ctx, tx); err != nil {
-				return err
-			}
-		}
-		if err := tx.QueryRowContext(ctx, `INSERT INTO users (email_address, password_digest, created_at, updated_at) VALUES ($1, $2, $3, $3) RETURNING id`, u.EmailAddress, u.PasswordDigest, now).Scan(&u.ID); err != nil {
-			return err
-		}
-		if finishSetup {
-			if err := a.completeSetup(ctx, tx); err != nil {
-				return err
-			}
-			tx.AfterCommit(a.removeSetupCode)
-		}
-		return nil
-	})
-	return u, err
-}
-
-// SetPassword saves a new password and ends every session the user had, so
-// a reset locks out whoever else was signed in.
-func (a *Auth) SetPassword(ctx context.Context, userID int64, password string) error {
-	digest, err := Hash(password)
-	if err != nil {
-		return err
-	}
-	return a.DB.Tx(ctx, func(tx *db.Tx) error {
-		if _, err := tx.ExecContext(ctx, `UPDATE users SET password_digest = $1, updated_at = $2 WHERE id = $3`, digest, a.now(), userID); err != nil {
-			return err
-		}
-		_, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = $1`, userID)
-		return err
-	})
-}
-
-// StartSession records a new session for the user and sets its cookie,
-// lasting for Lifetime, or until sign-out (Rails 8's permanent cookie) when
-// Lifetime is NoLimit. It drops an email change that an earlier sign-in in
-// this browser left pending.
-func (a *Auth) StartSession(w http.ResponseWriter, r *http.Request, u User) (Session, error) {
-	key, digest := token.New("")
-	now := a.now()
-	s := Session{UserID: u.ID, CreatedAt: now, LastSeenAt: now}
-	query, args := `INSERT INTO sessions (user_id, token_digest, ip_address, user_agent, created_at, last_seen_at) VALUES ($1, $2, $3, $4, $5, $5) RETURNING id`,
-		[]any{u.ID, digest, web.ClientIP(r), r.UserAgent(), now}
-	if a.Bind != nil {
-		query = `INSERT INTO sessions (user_id, token_digest, ip_address, user_agent, created_at, last_seen_at, bound_to) VALUES ($1, $2, $3, $4, $5, $5, $6) RETURNING id`
-		args = append(args, a.Bind(r))
-	}
-	if err := a.DB.Write.QueryRowContext(r.Context(), query, args...).Scan(&s.ID); err != nil {
-		return Session{}, err
-	}
-	lasts := limit(a.Lifetime, defaultLifetime)
-	if lasts == 0 {
-		lasts = 20 * 365 * 24 * time.Hour
-	}
-	web.SetCookie(w, r, a.cookie(), key, lasts)
-	web.ClearCookie(w, changeCookie)
-	return s, nil
-}
-
-func (a *Auth) ended(created, seen, now time.Time) bool {
-	lifetime, idle := limit(a.Lifetime, defaultLifetime), limit(a.Idle, defaultIdle)
-	return (lifetime > 0 && !now.Before(created.Add(lifetime))) || (idle > 0 && !now.Before(seen.Add(idle)))
-}
-
-const touchEvery = time.Hour
-
-func (a *Auth) sessionOf(r *http.Request) (User, Session, bool) {
-	c, err := r.Cookie(a.cookie())
-	if err != nil || c.Value == "" {
-		return User{}, Session{}, false
-	}
-	var u User
-	var s Session
-	bound := "''"
-	if a.Bind != nil {
-		bound = "s.bound_to"
-	}
-	var boundTo string
-	err = a.DB.Read.QueryRowContext(r.Context(), `SELECT s.id, s.user_id, s.created_at, s.last_seen_at, `+bound+`, u.email_address, u.password_digest
-		FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_digest = $1`, token.Digest(c.Value)).
-		Scan(&s.ID, &s.UserID, &s.CreatedAt, &s.LastSeenAt, &boundTo, &u.EmailAddress, &u.PasswordDigest)
-	if err != nil {
-		if !errors.Is(err, sql.ErrNoRows) && a.Log != nil {
-			a.Log.Error("auth: session lookup", "err", err)
-		}
-		return User{}, Session{}, false
-	}
-	u.ID = s.UserID
-	if a.Bind != nil && boundTo != a.Bind(r) {
-		return User{}, Session{}, false
-	}
-	now := a.now()
-	if a.ended(s.CreatedAt, s.LastSeenAt, now) {
-		if _, err := a.DB.Write.ExecContext(r.Context(), `DELETE FROM sessions WHERE id = $1`, s.ID); err != nil && a.Log != nil {
-			a.Log.Error("auth: an ended session", "err", err)
-		}
-		return User{}, Session{}, false
-	}
-	if now.Sub(s.LastSeenAt) >= touchEvery {
-		if _, err := a.DB.Write.ExecContext(r.Context(), `UPDATE sessions SET last_seen_at = $1 WHERE id = $2`, now, s.ID); err == nil {
-			s.LastSeenAt = now
-		}
-	}
-	return u, s, true
-}
-
-type userKey struct{}
-
-var currentUser = web.NewKey[User]("auth.user")
-
-// Current is the signed-in user of a request that went through Require,
-// Required or RequiredRecently.
-func Current(r *http.Request) (User, bool) {
-	if u, ok := r.Context().Value(userKey{}).(User); ok {
-		return u, true
-	}
-	return web.Get(r, currentUser)
-}
-
-// SignedIn reports whether the request carries a live session, for a page
-// that looks different to someone signed in but doesn't need them (the
-// sign-in page's own layout, say). It reads the sessions table.
-func (a *Auth) SignedIn(r *http.Request) bool {
-	if _, ok := Current(r); ok {
-		return true
-	}
-	_, _, ok := a.sessionOf(r)
-	return ok
-}
-
-// HasSessionCookie reports whether the request carries a session cookie,
-// live or not, without reading the database: cheap enough for every
-// request, as web.PageCache.Skip is asked.
-func (a *Auth) HasSessionCookie(r *http.Request) bool {
-	c, err := r.Cookie(a.cookie())
-	return err == nil && c.Value != ""
-}
-
-const returnToCookie = "return_to"
-
-// Require lets signed-in users through, with their user in the request
-// (Current). Anyone else goes to sign in, and comes back here after.
-func (a *Auth) Require(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		u, _, ok := a.sessionOf(r)
-		if !ok {
-			web.SetCookie(w, r, returnToCookie, a.Signer.Sign(returnToCookie, r.URL.RequestURI()), time.Hour)
-			http.Redirect(w, r, a.paths().Login, http.StatusFound)
-			return
-		}
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), userKey{}, u)))
-	})
-}
-
-// Required is Require as a filter, for a scope's pipeline (Rails'
-// before_action :require_authentication): signed-in users go on, their
-// user in Current; anyone else goes to sign in, and comes back after.
-//
-//	rt.Scope("/admin", web.Pipeline{a.Auth.Required}, func(s *web.Scope) { ... })
-func (a *Auth) Required(w http.ResponseWriter, r *http.Request) error {
-	u, _, ok := a.sessionOf(r)
-	if !ok {
-		web.SetCookie(w, r, returnToCookie, a.Signer.Sign(returnToCookie, r.URL.RequestURI()), time.Hour)
-		http.Redirect(w, r, a.paths().Login, http.StatusFound)
-		return nil
-	}
-	web.Set(r, currentUser, u)
-	return nil
-}
-
-// RequiredRecently is Required for a page that changes how its user signs
-// in, as the change-email pages do: the session must also have started in
-// the last ten minutes, so a stolen session cookie alone can't use the
-// page. Anyone else signs in (again), and comes back after.
-func (a *Auth) RequiredRecently(w http.ResponseWriter, r *http.Request) error {
-	u, s, ok := a.sessionOf(r)
-	if !ok || !a.recent(s.CreatedAt) {
-		a.signInAgain(w, r, r.URL.RequestURI(), "Sign in again to continue.", ok)
-		return nil
-	}
-	web.Set(r, currentUser, u)
-	return nil
-}
-
-func (a *Auth) signInAgain(w http.ResponseWriter, r *http.Request, back, alert string, signedIn bool) {
-	web.SetCookie(w, r, returnToCookie, a.Signer.Sign(returnToCookie, back), time.Hour)
-	if signedIn {
-		a.flash().Set(w, r, "alert", alert)
-	}
-	http.Redirect(w, r, a.paths().Login, http.StatusSeeOther)
-}
-
 // Routes mounts the sign-in pages on rt: the router, or a scope whose
 // filters run first.
 func (a *Auth) Routes(rt web.Routes) {
 	p := a.paths()
-	a.socialRoutes(rt)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	if a.DB == nil {
+		panic("auth: Routes needs a database")
+	}
+	if _, err := a.DB.Read.ExecContext(ctx, `SELECT provider, subject, user_id, email_address, password_digest, verified_at FROM auth_identities LIMIT 0`); err != nil {
+		panic(fmt.Sprintf("auth: emails and passwords are kept in the auth_identities table (docs/auth.md, Moving emails to identities): %v", err))
+	}
+	a.socialRoutes(rt)
 	if err := a.PrepareFirstUser(ctx); err != nil {
 		panic(err)
 	}
@@ -662,14 +431,9 @@ func (a *Auth) afterLogin(w http.ResponseWriter, r *http.Request, status int) {
 }
 
 func (a *Auth) logout(w http.ResponseWriter, r *http.Request) error {
-	if c, err := r.Cookie(a.cookie()); err == nil && c.Value != "" {
-		if _, err := a.DB.Write.ExecContext(r.Context(), `DELETE FROM sessions WHERE token_digest = $1`, token.Digest(c.Value)); err != nil {
-			return err
-		}
+	if err := a.SignOut(w, r); err != nil {
+		return err
 	}
-	web.ClearCookie(w, a.cookie())
-	web.ClearCookie(w, codeCookie)
-	web.ClearCookie(w, changeCookie)
 	http.Redirect(w, r, a.paths().Login, http.StatusSeeOther)
 	return nil
 }
@@ -679,14 +443,22 @@ func (a *Auth) forgotPassword(w http.ResponseWriter, r *http.Request) error {
 	return a.views().ForgotPassword(w, r, a.page(w, r))
 }
 
-func fingerprint(u User) string {
-	sum := sha256.Sum256([]byte(u.PasswordDigest))
+func fingerprint(u account) string {
+	sum := sha256.Sum256([]byte(u.EmailAddress + "\x00" + u.passwordDigest))
 	return hex.EncodeToString(sum[:])[:10]
 }
 
 // ResetToken is a password reset token for the user, good for
-// ResetValidity and until the password changes.
-func (a *Auth) ResetToken(u User) string {
+// ResetValidity and until their password or email changes.
+func (a *Auth) ResetToken(ctx context.Context, userID int64) (string, error) {
+	u, err := a.accountByID(ctx, a.DB.Read, userID)
+	if err != nil {
+		return "", err
+	}
+	return a.resetToken(u), nil
+}
+
+func (a *Auth) resetToken(u account) string {
 	return a.Signer.Sign("password_reset", fmt.Sprintf("%d|%d|%s", u.ID, a.now().Add(ResetValidity).Unix(), fingerprint(u)))
 }
 
@@ -708,11 +480,11 @@ func (a *Auth) UserByResetToken(ctx context.Context, token string) (User, error)
 	if err1 != nil || err2 != nil || a.now().Unix() > expires {
 		return User{}, ErrBadToken
 	}
-	u, err := a.Find(ctx, id)
+	u, err := a.accountByID(ctx, a.DB.Read, id)
 	if err != nil || fingerprint(u) != parts[2] {
 		return User{}, ErrBadToken
 	}
-	return u, nil
+	return u.User, nil
 }
 
 const maxResetSends = 100
@@ -804,14 +576,14 @@ func (a *Auth) mailReset(ctx context.Context, email string) {
 		a.logger().Error("auth: password reset emails need Auth.URL")
 		return
 	}
-	u, err := a.FindByEmail(ctx, email)
+	u, err := a.accountByEmail(ctx, a.DB.Read, Normalize(email))
 	if err != nil {
 		if !errors.Is(err, ErrNoUser) {
 			a.logger().Error("auth: password reset lookup", "err", err)
 		}
 		return
 	}
-	link := a.URL(a.paths().Passwords + "/" + url.PathEscape(a.ResetToken(u)) + "/edit")
+	link := a.URL(a.paths().Passwords + "/" + url.PathEscape(a.resetToken(u)) + "/edit")
 	msg := mail.Message{From: a.From, To: u.EmailAddress, Subject: "Reset your password",
 		Text: fmt.Sprintf("You can reset your password on\n%s\n\nThis link will expire in %d minutes.\n", link, int(ResetValidity/time.Minute))}
 	if err := a.Mail.Send(ctx, msg); err != nil {

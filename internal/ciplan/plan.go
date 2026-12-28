@@ -63,7 +63,10 @@ var (
 var dirsTestedOnEveryChange = []string{"", "internal/hygiene", "internal/pins", "internal/ciplan", "internal/ciplan/cmd/ciplan"}
 
 var readByTestsOf = map[string][]string{
+	"cmd/gantry/templates/auth/migration.sql.tmpl":                  {"auth"},
 	"cmd/gantry/templates/emailcodes/codes.sql.tmpl":                {"auth"},
+	"cmd/gantry/templates/emailcodes/users.sql.tmpl":                {"auth"},
+	"cmd/gantry/templates/identities/identities.sql.tmpl":           {"auth"},
 	"cmd/gantry/templates/social/migration.sql.tmpl":                {"auth"},
 	"cmd/gantry/templates/new/assets/js/vendor/@hotwired--turbo.js": {"web"},
 	"bench/feed/assets/js/vendor/@hotwired--turbo.js":               {"web"},
