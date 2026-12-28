@@ -105,6 +105,7 @@ as proof. Checks run at startup, not continuously during Houston's rebuilds.
 | `websocket-library` | Advice | Serve WebSockets with gantry's ws.Hub rather than rebuild its rooms, limits and coalesced pushes on another package | a third-party WebSocket package (gorilla/websocket, coder/websocket, nhooyr.io/websocket, golang.org/x/net/websocket, gobwas/ws, lxzan/gws) in app/; use ws.Hub (Accept, Broadcast, BroadcastLatest) and ws.Dial, or document why with an exception |
 | `http-client` | Violation | Bound every outbound request, so a slow server can't hold requests and jobs forever | http.DefaultClient, http.Get, Head, Post and PostForm have no timeout; send with an &http.Client{Timeout: ...} of your own |
 | `sql-outside-models` | Violation | Keep SQL in app/models, where sqlc checks it against the schema | raw SQL or a *sql.DB in app/ outside app/models; write the query in app/models/<table>.sql and call models.New(c.DB.Read).Name(ctx), or models.New(tx) in c.DB.Tx |
+| `auth-tables` | Advice | Keep sign-in in gantry's auth, which checks a session's age, tells the app when one ends and keeps an email its owner's | a query in app/models writes auth_identities or sessions, or looks a session up by its token, around gantry's auth; read the session with Auth.Session, end it with SignOut, EndSession or EndOtherSessions, check many with LiveSessions, and change an email or password with CreateUser, AddEmail, SetEmail or SetPassword, or document with an exception that this sessions table isn't gantry's |
 | `cross-origin-bypass` | Violation | Keep cross-site request protection on every state-changing route but the callbacks that prove themselves | web.CrossOrigin's bypass patterns exempt every method and request they match; route the one callback with rt.CrossOriginCallback("POST /path", h), and have it check its own proof (OAuth state, a signature) |
 | `tx-defer` | Violation | Never leave a transaction open, holding its connection (on SQLite, the one writer) | a transaction is begun and committed with no deferred Rollback, so an early return or a panic leaves it open; defer tx.Rollback() right after Begin (it does nothing once committed), or use db.DB.Tx |
 | `read-then-write` | Advice | Save edits without losing one made meanwhile | a Get on the Read pool, then an Update or Delete on the Write pool, in one function; read and write in one c.DB.Tx with models.New(tx) |
@@ -206,6 +207,12 @@ generators write code that passes them, so a new app, its resources and its
 recipes are clean. `comments` is new too, and has no exceptions: an app made
 before it fails `check --strict` until its comments are gone, each one's
 intent in a name, a type or a test.
+
+Upgrading: `auth-tables` is new in v0.21.0. It advises on a query in
+`app/models` that writes `auth_identities` or `sessions`, or looks a session up
+by its token. Call Auth instead
+([what replaces each](auth.md#users-identities-and-sessions)). An app whose
+`sessions` table isn't Gantry's adds an exception.
 
 `bin/gantry check --json` prints the same scan as one JSON object, for tools
 and agents. It does not run the generated-file check, so the object stays the

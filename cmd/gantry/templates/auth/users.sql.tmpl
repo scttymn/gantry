@@ -1,14 +1,7 @@
--- name: FindUserByEmail :one
-SELECT * FROM users WHERE email_address = sqlc.arg(email_address);
-
 -- name: FindUser :one
 SELECT * FROM users WHERE id = sqlc.arg(id);
 
--- name: CreateUser :one
-INSERT INTO users (email_address, password_digest, created_at, updated_at)
-VALUES (sqlc.arg(email_address), sqlc.arg(password_digest), sqlc.arg(now), sqlc.arg(now))
-RETURNING *;
-
--- name: UpdateUserPassword :exec
-UPDATE users SET password_digest = sqlc.arg(password_digest), updated_at = sqlc.arg(now)
-WHERE id = sqlc.arg(id);
+-- name: FindUserWithEmail :one
+SELECT sqlc.embed(users), COALESCE(auth_identities.email_address, '') AS email_address
+FROM users LEFT JOIN auth_identities ON auth_identities.user_id = users.id AND auth_identities.provider = 'email'
+WHERE users.id = sqlc.arg(id);

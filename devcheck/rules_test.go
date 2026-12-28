@@ -192,6 +192,36 @@ func (c Controller) Show(on sql.NullTime) error {
 			"app/models/search.go": "package models\n\nimport \"database/sql\"\n\nfunc search(d *sql.DB) { d.QueryContext(ctx, \"SELECT 1\") }\n",
 		}, nil},
 
+		{"sign-in's tables around gantry's auth", "auth-tables", map[string]string{"app/models/sessions.sql": `-- name: FindSession :one
+SELECT sqlc.embed(users) FROM sessions
+JOIN users ON users.id = sessions.user_id WHERE sessions.token_digest = sqlc.arg(digest);
+
+-- name: DeleteSession :exec
+DELETE FROM "sessions" WHERE id = sqlc.arg(id);
+
+-- name: TouchSession :exec
+update sessions SET last_seen_at = sqlc.arg(now) WHERE id = sqlc.arg(id);
+
+-- name: MoveEmail :exec
+INSERT INTO auth_identities (provider) VALUES ('email');
+`}, []string{"app/models/sessions.sql:2", "app/models/sessions.sql:6", "app/models/sessions.sql:9", "app/models/sessions.sql:12"}},
+		{"reading an address, counting sessions, another token's table", "auth-tables", map[string]string{
+			"app/models/users.sql": `-- name: FindUserWithEmail :one
+SELECT sqlc.embed(users), auth_identities.email_address FROM users
+JOIN auth_identities ON auth_identities.user_id = users.id AND auth_identities.provider = 'email' WHERE users.id = sqlc.arg(id);
+
+-- name: CountSessions :one
+SELECT COUNT(*) FROM sessions WHERE user_id = sqlc.arg(user_id);
+
+-- name: FindToken :one
+SELECT * FROM api_tokens WHERE token_digest = sqlc.arg(token_digest);
+
+-- name: EndTraining :exec
+UPDATE training_sessions SET ended_at = sqlc.arg(now) WHERE id = sqlc.arg(id);
+`,
+			"db/migrations/00001_move.sql": "-- migrate:up\nINSERT INTO auth_identities (provider) VALUES ('email');\n-- migrate:down\n",
+		}, nil},
+
 		{"a cross-origin bypass", "cross-origin-bypass", map[string]string{"app/routes.go": `package app
 
 import "github.com/scttymn/gantry/web"

@@ -57,15 +57,15 @@ func (a *Auth) RequestEmailChange(ctx context.Context, userID int64, email, ip s
 	}
 	now := a.now()
 	err = a.DB.Tx(ctx, func(tx *db.Tx) error {
-		u, err := a.findBy(ctx, tx, "id", userID)
+		if err := a.throttle(ctx, tx, a.sendLimits(email, ip, quota{"change-user:" + strconv.FormatInt(userID, 10), changePerUser})...); err != nil {
+			return err
+		}
+		u, err := lockedByID(ctx, tx, userID)
 		if err != nil {
 			return err
 		}
 		if u.EmailAddress == email {
 			return ErrEmailUnchanged
-		}
-		if err := a.throttle(ctx, tx, a.sendLimits(email, ip, quota{"change-user:" + strconv.FormatInt(userID, 10), changePerUser})...); err != nil {
-			return err
 		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO auth_email_changes (user_id, challenge_digest, email_address, code_digest, expires_at, attempts)
 VALUES ($1, $2, $3, $4, $5, 0) ON CONFLICT (user_id) DO UPDATE SET
@@ -89,32 +89,39 @@ func (a *Auth) changeDigest(challengeDigest string, userID int64, email, code st
 }
 
 // ConfirmEmailChange consumes a correct challenge and code exactly once and
-// makes their address the user's. The challenge works only for the user who
-// asked, and wrong guesses use up its attempts, as VerifyLoginCode's do.
-// ErrEmailTaken: another account has the address by now (the code is used
-// up). The change ends every session the user had, as a new password
-// would: start one for this client with StartSession. The old address is
-// then told of the change, without the new one, after ConfirmEmailChange
-// returns once Routes has run (Wait waits for it), or before it returns
-// otherwise. A failure to send it is logged.
-func (a *Auth) ConfirmEmailChange(ctx context.Context, userID int64, challenge, code, ip string) (User, error) {
+// makes their address the one the session's user signs in with. The
+// challenge works only for the user who asked, and wrong guesses use up its
+// attempts, as VerifyLoginCode's do. ErrEmailTaken: another account has the
+// address by now (the code is used up). ErrNoSession: s ended meanwhile, and
+// nothing changed. The change ends the user's other
+// sessions and keeps s; call RenewSession after it, so a copy of its old
+// cookie stops working too. With only a UserID in s, for an app that signs
+// in with tokens of its own, it ends them all. The old address is then told
+// of the change, without the new one, after ConfirmEmailChange returns once
+// Routes has run (Wait waits for it), or before it returns otherwise. A
+// failure to send it is logged.
+func (a *Auth) ConfirmEmailChange(ctx context.Context, s Session, challenge, code, ip string) (User, error) {
 	if err := a.ValidateEmailCodes(); err != nil {
 		return User{}, err
 	}
 	if strings.TrimSpace(ip) == "" {
 		return User{}, errors.New("auth: email change verification needs a client IP")
 	}
-	var user User
+	userID := s.UserID
 	var previous string
-	result := ErrBadCode
+	user, result := User{ID: userID}, ErrBadCode
 	now := a.now()
 	err := a.DB.Tx(ctx, func(tx *db.Tx) error {
 		if err := a.throttle(ctx, tx, quota{"verify-ip:" + ip, verifyPerIP}); err != nil {
 			return err
 		}
+		old, err := lockedByID(ctx, tx, userID)
+		if err != nil {
+			return err
+		}
 		digest := token.Digest(challenge)
 		var email, expected string
-		err := tx.QueryRowContext(ctx, `UPDATE auth_email_changes SET attempts = attempts + 1
+		err = tx.QueryRowContext(ctx, `UPDATE auth_email_changes SET attempts = attempts + 1
 WHERE user_id = $1 AND challenge_digest = $2 AND expires_at > $3 AND attempts < $4
 RETURNING email_address, code_digest`, userID, digest, now.Unix(), CodeAttempts).Scan(&email, &expected)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -129,45 +136,27 @@ RETURNING email_address, code_digest`, userID, digest, now.Unix(), CodeAttempts)
 		if _, err := tx.ExecContext(ctx, `DELETE FROM auth_email_changes WHERE user_id = $1`, userID); err != nil {
 			return err
 		}
-		old, err := a.findBy(ctx, tx, "id", userID)
+		if old.EmailAddress == email {
+			result = ErrEmailUnchanged
+			return nil
+		}
+		err = savepointUndoingTakenEmail(ctx, tx, func() error { return moveEmail(ctx, tx, userID, email, now.Unix()) })
+		if errors.Is(err, ErrEmailTaken) {
+			result = ErrEmailTaken
+			return nil
+		}
 		if err != nil {
 			return err
 		}
-		var taken bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM users WHERE email_address = $1)`, email).Scan(&taken); err != nil {
-			return err
-		}
-		switch {
-		case old.EmailAddress == email:
-			result = ErrEmailUnchanged
-			return nil
-		case taken:
-			result = ErrEmailTaken
-			return nil
-		}
-		if _, err := tx.ExecContext(ctx, `SAVEPOINT email_change`); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE users SET email_address = $1, updated_at = $2 WHERE id = $3`, email, now, userID); err != nil {
-			if !db.IsUnique(err) {
+		if s.ID != 0 {
+			if _, err := a.lockSession(ctx, tx, s); err != nil {
 				return err
 			}
-			if _, err := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT email_change`); err != nil {
-				return err
-			}
-			result = ErrEmailTaken
-			return nil
 		}
-		if _, err := tx.ExecContext(ctx, `RELEASE SAVEPOINT email_change`); err != nil {
+		if err := a.endOthers(ctx, tx, s); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = $1`, userID); err != nil {
-			return err
-		}
-		user = User{ID: userID, EmailAddress: email, PasswordDigest: old.PasswordDigest}
-		if err := a.recordVerifiedEmail(ctx, tx, user); err != nil {
-			return err
-		}
+		user.EmailAddress = email
 		previous, result = old.EmailAddress, nil
 		return nil
 	})
@@ -176,6 +165,9 @@ RETURNING email_address, code_digest`, userID, digest, now.Unix(), CodeAttempts)
 	}
 	if result != nil {
 		return User{}, result
+	}
+	if previous == "" {
+		return user, nil
 	}
 	a.tell(ctx, mail.Message{From: a.From, To: previous, Subject: "Your email address was changed",
 		Text: "The email address you sign in with was changed, and your account was signed out everywhere else.\n\nIf you didn't make this change, contact support right away: someone else may have taken over your account.\n"})
@@ -207,18 +199,18 @@ func (a *Auth) tell(ctx context.Context, msg mail.Message) {
 
 func (a *Auth) changePath() string { return a.paths().Login + "/email" }
 
-func (a *Auth) changer(w http.ResponseWriter, r *http.Request, recent bool) (User, bool) {
+func (a *Auth) changer(w http.ResponseWriter, r *http.Request, recent bool) (User, Session, bool) {
 	u, s, ok := a.sessionOf(r)
 	if ok && (!recent || a.recent(s.CreatedAt)) {
-		return u, true
+		return u, s, true
 	}
 	a.signInAgain(w, r, a.changePath(), "Sign in again to change your email address.", ok)
-	return User{}, false
+	return User{}, Session{}, false
 }
 
 func (a *Auth) changeEmailPage(w http.ResponseWriter, r *http.Request) error {
 	w.Header().Set("Cache-Control", "no-store")
-	u, ok := a.changer(w, r, true)
+	u, _, ok := a.changer(w, r, true)
 	if !ok {
 		return nil
 	}
@@ -229,7 +221,7 @@ func (a *Auth) changeEmailPage(w http.ResponseWriter, r *http.Request) error {
 
 func (a *Auth) requestChange(w http.ResponseWriter, r *http.Request) error {
 	w.Header().Set("Cache-Control", "no-store")
-	u, ok := a.changer(w, r, true)
+	u, _, ok := a.changer(w, r, true)
 	if !ok {
 		return nil
 	}
@@ -269,7 +261,7 @@ func (a *Auth) requestChange(w http.ResponseWriter, r *http.Request) error {
 
 func (a *Auth) verifyChangePage(w http.ResponseWriter, r *http.Request) error {
 	w.Header().Set("Cache-Control", "no-store")
-	if _, ok := a.changer(w, r, false); !ok {
+	if _, _, ok := a.changer(w, r, false); !ok {
 		return nil
 	}
 	_, email, ok := a.pendingCode(r, changeCookie)
@@ -282,9 +274,15 @@ func (a *Auth) verifyChangePage(w http.ResponseWriter, r *http.Request) error {
 	return a.views().VerifyEmailChange(w, r, p)
 }
 
+func (a *Auth) changeSignedOut(w http.ResponseWriter, r *http.Request) error {
+	web.ClearCookie(w, changeCookie)
+	http.Redirect(w, r, a.paths().Login, http.StatusSeeOther)
+	return nil
+}
+
 func (a *Auth) confirmChange(w http.ResponseWriter, r *http.Request) error {
 	w.Header().Set("Cache-Control", "no-store")
-	u, ok := a.changer(w, r, false)
+	_, s, ok := a.changer(w, r, false)
 	if !ok {
 		return nil
 	}
@@ -298,7 +296,7 @@ func (a *Auth) confirmChange(w http.ResponseWriter, r *http.Request) error {
 		a.flash().Redirect(w, r, verify, "alert", msgTooMany)
 		return nil
 	}
-	changed, err := a.ConfirmEmailChange(r.Context(), u.ID, challenge, r.PostFormValue("code"), web.ClientIP(r))
+	changed, err := a.ConfirmEmailChange(r.Context(), s, challenge, r.PostFormValue("code"), web.ClientIP(r))
 	switch {
 	case err == nil:
 	case errors.Is(err, ErrBadCode):
@@ -318,12 +316,17 @@ func (a *Auth) confirmChange(w http.ResponseWriter, r *http.Request) error {
 		web.ClearCookie(w, changeCookie)
 		a.flash().Redirect(w, r, a.changePath(), "alert", msg)
 		return nil
+	case errors.Is(err, ErrNoSession):
+		return a.changeSignedOut(w, r)
 	default:
 		return err
 	}
-	if _, err := a.StartSession(w, r, changed); err != nil {
+	if err := a.RenewSession(w, r, s); errors.Is(err, ErrNoSession) {
+		return a.changeSignedOut(w, r)
+	} else if err != nil {
 		return err
 	}
+	web.ClearCookie(w, changeCookie)
 	a.flash().Redirect(w, r, a.changePath(), "notice", "Your email address is now "+changed.EmailAddress+".")
 	return nil
 }

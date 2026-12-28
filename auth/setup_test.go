@@ -220,12 +220,12 @@ func TestFirstUserFailureAndExistingInstall(t *testing.T) {
 				a := newSetupAuth(t, engine)
 				h := setupHandler(a)
 				code, _ := a.FirstUserCode(t.Context(), false)
-				a.FirstUser.CreateUser = func(ctx context.Context, tx *db.Tx, email, digest string) (User, error) {
-					_, err := tx.ExecContext(ctx, `INSERT INTO users(email_address,password_digest,created_at,updated_at) VALUES($1,$2,$3,$3)`, email, digest, a.now())
+				a.FirstUser.CreateUser = func(ctx context.Context, tx *db.Tx, _ string) (int64, error) {
+					_, err := tx.ExecContext(ctx, `INSERT INTO users(created_at,updated_at) VALUES($1,$1)`, a.now())
 					if err != nil {
-						return User{}, err
+						return 0, err
 					}
-					return User{}, errors.New("app validation failed")
+					return 0, errors.New("app validation failed")
 				}
 				if w := setupRequest(h, "POST", "/login/setup", setupForm(code, "owner@example.com")); w.Code != 500 {
 					t.Fatal("failed hook accepted", w.Code)

@@ -85,7 +85,7 @@ func TestEmailChange(t *testing.T) {
 					t.Fatalf("changed before proof: %+v %v", got, err)
 				}
 				code := m.code(t)
-				changed, err := a.ConfirmEmailChange(t.Context(), u.ID, c, " "+code+" ", "ip")
+				changed, err := a.ConfirmEmailChange(t.Context(), Session{UserID: u.ID}, c, " "+code+" ", "ip")
 				if err != nil || changed.ID != u.ID || changed.EmailAddress != "new@example.com" {
 					t.Fatalf("confirm: %+v %v", changed, err)
 				}
@@ -98,7 +98,7 @@ func TestEmailChange(t *testing.T) {
 				if sessions != 0 {
 					t.Fatal("sessions outlived the change")
 				}
-				if _, err := a.ConfirmEmailChange(t.Context(), u.ID, c, code, "ip"); !errors.Is(err, ErrBadCode) {
+				if _, err := a.ConfirmEmailChange(t.Context(), Session{UserID: u.ID}, c, code, "ip"); !errors.Is(err, ErrBadCode) {
 					t.Fatalf("replay: %v", err)
 				}
 				a.EmailCodes.Signup = false
@@ -133,30 +133,30 @@ func TestEmailChange(t *testing.T) {
 				}
 				c, code := request("x@example.com")
 				for range CodeAttempts {
-					if _, err := a.ConfirmEmailChange(t.Context(), bob.ID, c, code, "ip"); !errors.Is(err, ErrBadCode) {
+					if _, err := a.ConfirmEmailChange(t.Context(), Session{UserID: bob.ID}, c, code, "ip"); !errors.Is(err, ErrBadCode) {
 						t.Fatalf("another user's challenge: %v", err)
 					}
 				}
-				if _, err := a.ConfirmEmailChange(t.Context(), alice.ID, c, code, "ip"); err != nil {
+				if _, err := a.ConfirmEmailChange(t.Context(), Session{UserID: alice.ID}, c, code, "ip"); err != nil {
 					t.Fatalf("another user's tries used up the challenge: %v", err)
 				}
 				c, code = request("y@example.com")
 				for range CodeAttempts {
-					if _, err := a.ConfirmEmailChange(t.Context(), alice.ID, c, "000000x", "ip"); !errors.Is(err, ErrBadCode) {
+					if _, err := a.ConfirmEmailChange(t.Context(), Session{UserID: alice.ID}, c, "000000x", "ip"); !errors.Is(err, ErrBadCode) {
 						t.Fatalf("wrong code: %v", err)
 					}
 				}
-				if _, err := a.ConfirmEmailChange(t.Context(), alice.ID, c, code, "ip"); !errors.Is(err, ErrBadCode) {
+				if _, err := a.ConfirmEmailChange(t.Context(), Session{UserID: alice.ID}, c, code, "ip"); !errors.Is(err, ErrBadCode) {
 					t.Fatalf("exhausted: %v", err)
 				}
 				replaced, code := request("z@example.com")
 				request("w@example.com")
-				if _, err := a.ConfirmEmailChange(t.Context(), alice.ID, replaced, code, "ip"); !errors.Is(err, ErrBadCode) {
+				if _, err := a.ConfirmEmailChange(t.Context(), Session{UserID: alice.ID}, replaced, code, "ip"); !errors.Is(err, ErrBadCode) {
 					t.Fatalf("a replaced challenge: %v", err)
 				}
 				c, code = request("v@example.com")
 				*now = now.Add(CodeValidity - time.Minute)
-				if _, err := a.ConfirmEmailChange(t.Context(), alice.ID, c, code, "ip"); !errors.Is(err, ErrBadCode) {
+				if _, err := a.ConfirmEmailChange(t.Context(), Session{UserID: alice.ID}, c, code, "ip"); !errors.Is(err, ErrBadCode) {
 					t.Fatalf("expired: %v", err)
 				}
 				if got, _ := a.Find(t.Context(), alice.ID); got.EmailAddress != "x@example.com" {
@@ -178,10 +178,10 @@ func TestEmailChange(t *testing.T) {
 				if toTaken.subject != toFree.subject || sixDigits.ReplaceAllString(toTaken.text, "") != sixDigits.ReplaceAllString(toFree.text, "") {
 					t.Fatalf("the emails differ:\n%+v\n%+v", toTaken, toFree)
 				}
-				if _, err := a.ConfirmEmailChange(t.Context(), users[0].ID, taken, code, "ip"); !errors.Is(err, ErrEmailTaken) {
+				if _, err := a.ConfirmEmailChange(t.Context(), Session{UserID: users[0].ID}, taken, code, "ip"); !errors.Is(err, ErrEmailTaken) {
 					t.Fatalf("taken: %v", err)
 				}
-				if _, err := a.ConfirmEmailChange(t.Context(), users[0].ID, taken, code, "ip"); !errors.Is(err, ErrBadCode) {
+				if _, err := a.ConfirmEmailChange(t.Context(), Session{UserID: users[0].ID}, taken, code, "ip"); !errors.Is(err, ErrBadCode) {
 					t.Fatalf("a taken address's code was kept: %v", err)
 				}
 				for i, want := range []string{"a@example.com", "b@example.com"} {
@@ -210,7 +210,7 @@ func TestEmailChange(t *testing.T) {
 						client = b
 					}
 					wg.Go(func() {
-						_, err := client.ConfirmEmailChange(t.Context(), u.ID, challenges[i], codes[i], "ip"+strconv.Itoa(i))
+						_, err := client.ConfirmEmailChange(t.Context(), Session{UserID: u.ID}, challenges[i], codes[i], "ip"+strconv.Itoa(i))
 						switch {
 						case err == nil:
 							won.Add(1)
@@ -223,7 +223,7 @@ func TestEmailChange(t *testing.T) {
 				}
 				wg.Wait()
 				var owners, pending int
-				if err := a.DB.Read.QueryRow(`SELECT (SELECT COUNT(*) FROM users WHERE email_address = 'shared@example.com'), (SELECT COUNT(*) FROM auth_email_changes)`).Scan(&owners, &pending); err != nil {
+				if err := a.DB.Read.QueryRow(`SELECT (SELECT COUNT(*) FROM auth_identities WHERE subject = 'shared@example.com'), (SELECT COUNT(*) FROM auth_email_changes)`).Scan(&owners, &pending); err != nil {
 					t.Fatal(err)
 				}
 				if won.Load() != 1 || lost.Load() != 2 || owners != 1 || pending != 0 {
@@ -241,7 +241,7 @@ func TestEmailChange(t *testing.T) {
 				var successes atomic.Int32
 				for i := range 8 {
 					wg.Go(func() {
-						if _, err := a.ConfirmEmailChange(t.Context(), users[0].ID, c, code, "ip"+strconv.Itoa(i)); err == nil {
+						if _, err := a.ConfirmEmailChange(t.Context(), Session{UserID: users[0].ID}, c, code, "ip"+strconv.Itoa(i)); err == nil {
 							successes.Add(1)
 						} else if !errors.Is(err, ErrBadCode) {
 							t.Errorf("confirm: %v", err)
@@ -293,7 +293,7 @@ func TestEmailChange(t *testing.T) {
 				if pending != 0 {
 					t.Fatal("an undelivered change stayed pending")
 				}
-				if _, err := a.ConfirmEmailChange(t.Context(), me, "c", "123456", ""); err == nil {
+				if _, err := a.ConfirmEmailChange(t.Context(), Session{UserID: me}, "c", "123456", ""); err == nil {
 					t.Error("confirmation without a client IP accepted")
 				}
 			})
@@ -316,7 +316,7 @@ func TestEmailChangeMovesSocialProof(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.a.ConfirmEmailChange(t.Context(), u.ID, c, m.code(t), "ip"); err != nil {
+	if _, err := f.a.ConfirmEmailChange(t.Context(), Session{UserID: u.ID}, c, m.code(t), "ip"); err != nil {
 		t.Fatal(err)
 	}
 	rows, err := f.a.DB.Read.Query(`SELECT subject FROM auth_identities WHERE provider = 'email' AND user_id = $1`, u.ID)
@@ -426,6 +426,7 @@ func TestEmailChangeRoutes(t *testing.T) {
 		t.Fatalf("Failed was told %q, want the thief's try and the wrong code", failed)
 	}
 	old := browser.cookie("session").Value
+	before := sessionID(t, browser)
 	held := heldMail{m, make(chan struct{})}
 	a.Mail = held
 	answered := make(chan *httptest.ResponseRecorder)
@@ -444,6 +445,13 @@ func TestEmailChangeRoutes(t *testing.T) {
 	a.Mail = m
 	if browser.cookie(changeCookie) != nil || browser.cookie("session") == nil || browser.cookie("session").Value == old {
 		t.Fatal("cookies after the change")
+	}
+	if after := sessionID(t, browser); after != before {
+		t.Fatalf("the change replaced session %d with %d", before, after)
+	}
+	stolen := &app{t: t, auth: a, h: h, jar: []*http.Cookie{{Name: "session", Value: old}}}
+	if rec := stolen.do("GET", "/account", nil); rec.Code == http.StatusOK {
+		t.Fatal("a copy of the old cookie outlived the change")
 	}
 	if got := browser.do("GET", "/account", nil).Body.String(); got != "rider.new@example.com" {
 		t.Fatalf("account: %s", got)
@@ -609,7 +617,7 @@ func TestDocumentedUpgrade(t *testing.T) {
 	}
 	for _, engine := range []string{"sqlite", "postgres"} {
 		t.Run(engine, func(t *testing.T) {
-			migrations := fstest.MapFS{"00002_codes.sql": {Data: []byte(codesBeforeEmailChanges)}, "00003_add_email_changes.sql": {Data: []byte(steps[0])}}
+			migrations := fstest.MapFS{"00003_codes.sql": {Data: []byte(codesBeforeEmailChanges)}, "00004_add_email_changes.sql": {Data: []byte(steps[0])}}
 			a, m, now := codeApp(t, engine, migrations)
 			u, err := a.CreateUser(t.Context(), "before@example.com", "unused password")
 			if err != nil {
@@ -619,14 +627,14 @@ func TestDocumentedUpgrade(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := a.ConfirmEmailChange(t.Context(), u.ID, c, m.code(t), "ip"); err != nil {
+			if _, err := a.ConfirmEmailChange(t.Context(), Session{UserID: u.ID}, c, m.code(t), "ip"); err != nil {
 				t.Fatal(err)
 			}
 			a.Routes(web.NewRouter(slog.New(slog.DiscardHandler), nil))
 			if _, err := a.DB.Read.Exec(`SELECT bucket, count, expires_at FROM auth_code_limits`); err != nil {
 				t.Fatalf("the first migration took the old version's limits away: %v", err)
 			}
-			migrations["00004_drop_auth_code_limits.sql"] = &fstest.MapFile{Data: []byte(steps[1])}
+			migrations["00005_drop_auth_code_limits.sql"] = &fstest.MapFile{Data: []byte(steps[1])}
 			if err := a.DB.Migrate(t.Context(), migrations, "app_migrations"); err != nil {
 				t.Fatal(err)
 			}

@@ -235,7 +235,7 @@ func TestSocialRoundTrip(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if u.PasswordDigest != "" {
+				if found, err := f.a.accountByID(t.Context(), u.ID); err != nil || found.passwordDigest != "" || found.verifiedAt == 0 {
 					t.Fatal("social signup created a password")
 				}
 				if f.request("GET", "/account", nil, session).Code != 200 {
@@ -375,6 +375,7 @@ func TestSocialLinking(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			unverify(t, f.a, user)
 			v, c := f.begin(t, false)
 			w := f.finish(v, f.issue(v, nil), c)
 			for _, cookie := range w.Result().Cookies() {
@@ -434,12 +435,12 @@ func TestSocialSignupPolicyAndRollback(t *testing.T) {
 				}
 			}
 			f.a.Social.Signup = true
-			f.a.Social.CreateUser = func(ctx context.Context, tx *db.Tx, i SocialIdentity) (User, error) {
-				_, err := tx.ExecContext(ctx, `INSERT INTO users(email_address,password_digest,created_at,updated_at)VALUES($1,'',$2,$2)`, i.Email, f.a.now())
+			f.a.Social.CreateUser = func(ctx context.Context, tx *db.Tx, _ SocialIdentity) (int64, error) {
+				_, err := tx.ExecContext(ctx, `INSERT INTO users(created_at,updated_at)VALUES($1,$1)`, f.a.now())
 				if err != nil {
-					return User{}, err
+					return 0, err
 				}
-				return User{}, errors.New("profile rejected")
+				return 0, errors.New("profile rejected")
 			}
 			v, c = f.begin(t, false)
 			w = f.finish(v, f.issue(v, nil), c)
