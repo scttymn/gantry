@@ -21,13 +21,12 @@
 // A mux that skips Router.Handler never runs Proxies, and web.ClientIP is
 // then the proxy's own address.
 //
-// On Linux, macOS and FreeBSD one poller (epoll, kqueue) watches every plain
-// TCP socket and a few workers read and write them, so a socket costs no
-// goroutine; a socket elsewhere, or over TLS the server ends itself, has a
-// reader of its own. A client that falls
-// SendBuffer frames behind is closed, or with DropOldest loses its oldest
-// frame. Rooms and coalescing are in this process's memory; a gantry app is
-// one process.
+// On Linux one poller (epoll) watches every plain TCP socket and a few workers
+// read and write them, so a socket costs no goroutine; a socket on another
+// system, or over TLS the server ends itself, has a reader of its own. A
+// client that falls SendBuffer frames behind is closed, or with DropOldest
+// loses its oldest frame. Rooms and coalescing are in this process's memory; a
+// gantry app is one process.
 package ws
 
 import (

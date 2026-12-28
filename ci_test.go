@@ -64,7 +64,6 @@ func TestBinCIRunsTheCIWorkflow(t *testing.T) {
 		"TLA+ script":            `bin/tlc`,
 		"ciplan command":         `./internal/ciplan/cmd/ciplan`,
 		"ws's other systems":     `for goos in ([\w ]+); do`,
-		"ws's macOS tests":       `go test -race (\./ws/\S+)`,
 		"Autobahn's script":      `ws/internal/autobahn/run\.sh`,
 		"JS tests":               `node --test assets/js/ws\.test\.mjs`,
 	} {
@@ -478,7 +477,6 @@ func TestCIPlansInEveryJob(t *testing.T) {
 		runsOn     string
 		minTimeout int
 	}{
-		"ws-macos": {runsOn: "macos-26", minTimeout: 45},
 		"autobahn": {runsOn: "ubuntu-24.04", minTimeout: 30},
 	}
 	for name, want := range gatedWS {

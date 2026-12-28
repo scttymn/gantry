@@ -66,10 +66,9 @@ line or name, an app's `bin/gantry` template and goldens among them), TLA+ model
 checking on every spec in `spec/` (`bin/tlc`), a short fuzz smoke pass over the
 framework's `testing.F` targets, the bench modules' tests (below), and the
 release's build and its probe on a made-up tag. A change reaching `ws` also runs
-its tests on macOS (its kqueue poller), `go vet` of it for macOS, FreeBSD and
-Windows, and the Autobahn conformance suite against its echo server
-(`ws/internal/autobahn/run.sh`, in Docker; a failed run uploads the suite's
-reports). Run golangci-lint and govulncheck with
+`go vet` of it for macOS and Windows, and the Autobahn conformance suite against
+its echo server (`ws/internal/autobahn/run.sh`, in Docker; a failed run uploads
+the suite's reports). Run golangci-lint and govulncheck with
 `bin/go go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@<version> run ./...`
 (`GANTRY_DIR=bench` or `bench/feed` before it for a bench module) and
 `bin/go go run golang.org/x/vuln/cmd/govulncheck@<version> ./...`, at the
@@ -105,11 +104,10 @@ checks of the whole repo (the root package, `internal/hygiene`,
 `TestGantryPassesStrict`, under a second together). A change to CI itself
 (`ci.yml`, `bin/ci`, `bin/go`, `bin/shellcheck`, `internal/ciplan`), to
 `go.mod`, `go.sum` or the `Dockerfile` runs every check, and so does one git
-can't say the diff of. Optional `ws` jobs (`ws-macos` and `autobahn`) depend on
-`plan` and run only when `plan` outputs `need_ws` as `true`. A pull request
-whose plan does not need `ws` skips both jobs and does not claim a macOS runner.
-A change that plans every check, such as a `go.mod` bump or a CI edit, still
-sets `need_ws` to `true` and runs them. Required checks (`test`, `check`, and
+can't say the diff of. The optional `ws` job (`autobahn`) depends on
+`plan` and runs only when `plan` outputs `need_ws` as `true`. A change that
+plans every check, such as a `go.mod` bump or a CI edit, still sets `need_ws`
+to `true` and runs it. Required checks (`test`, `check`, and
 `release-build`) also wait on `plan` with
 `if: ${{ !cancelled() || needs.plan.result != 'success' }}` and still run their
 own `Plan` step. When `plan` succeeds, `cancel-in-progress` still cancels a
@@ -122,10 +120,8 @@ required check as passing, so those jobs must fail instead of skipping.
 `ciplan` plans them, and stops at the first that fails: every check, or with
 `--changed [BASE]` those the changes since `BASE` (`origin/main`) and in the
 tree need. `bin/ci --fast` leaves out the race detector, Autobahn and the
-release's build (and combines with `--changed`). `ws`'s macOS tests run only
-on a Mac with Go installed; elsewhere `bin/ci` says the workflow's `ws-macos`
-job runs them. In a git worktree, `bin/ci` and `bin/go` mount
-the repository's `.git` read-only into the container, so git works there as
+release's build (and combines with `--changed`). In a git worktree, `bin/ci` and
+`bin/go` mount the repository's `.git` read-only into the container, so git works there as
 outside it; `internal/hygiene`'s tests fail, not skip, in a checkout git can't
 read. Its Postgres is
 `GANTRY_TEST_POSTGRES_URL`'s, or a throwaway `postgres:17` it removes when it's
