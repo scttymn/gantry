@@ -375,6 +375,7 @@ func TestSocialLinking(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			unverify(t, f.a, user)
 			v, c := f.begin(t, false)
 			w := f.finish(v, f.issue(v, nil), c)
 			for _, cookie := range w.Result().Cookies() {

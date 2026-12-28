@@ -28,7 +28,9 @@ const cookieForever = 20 * 365 * 24 * time.Hour
 // StartSession records a new session for the user and sets its cookie,
 // lasting for Lifetime, or until sign-out (Rails 8's permanent cookie) when
 // Lifetime is NoLimit. It drops an email change that an earlier sign-in in
-// this browser left pending.
+// this browser left pending. ErrSignInChanged: the user came from
+// Authenticate or VerifyLoginCode, and their password or email has changed
+// since, so what they signed in with no longer counts.
 func (a *Auth) StartSession(w http.ResponseWriter, r *http.Request, u User) (Session, error) {
 	key, digest := token.New("")
 	now := a.now()
@@ -39,7 +41,15 @@ func (a *Auth) StartSession(w http.ResponseWriter, r *http.Request, u User) (Ses
 		query = `INSERT INTO sessions (user_id, token_digest, ip_address, user_agent, created_at, last_seen_at, bound_to) VALUES ($1, $2, $3, $4, $5, $5, $6) RETURNING id`
 		args = append(args, a.Bind(r))
 	}
-	if err := a.DB.Write.QueryRowContext(r.Context(), query, args...).Scan(&s.ID); err != nil {
+	err := a.DB.Tx(r.Context(), func(tx *db.Tx) error {
+		if u.provedWith != "" {
+			if err := a.lockEmail(r.Context(), tx, u); err != nil {
+				return err
+			}
+		}
+		return tx.QueryRowContext(r.Context(), query, args...).Scan(&s.ID)
+	})
+	if err != nil {
 		return Session{}, err
 	}
 	lasts := limit(a.Lifetime, defaultLifetime)
@@ -141,14 +151,15 @@ func (a *Auth) sessionOf(r *http.Request) (User, Session, bool) {
 // ended meanwhile.
 func (a *Auth) RenewSession(w http.ResponseWriter, r *http.Request, s Session) error {
 	key, digest := token.New("")
-	renewed, err := a.DB.Write.ExecContext(r.Context(), `UPDATE sessions SET token_digest = $1 WHERE id = $2`, digest, s.ID)
+	err := a.DB.Tx(r.Context(), func(tx *db.Tx) (err error) {
+		if s, err = a.lockSession(r.Context(), tx, s); err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(r.Context(), `UPDATE sessions SET token_digest = $1 WHERE id = $2`, digest, s.ID)
+		return err
+	})
 	if err != nil {
 		return err
-	}
-	if n, err := renewed.RowsAffected(); err != nil {
-		return err
-	} else if n == 0 {
-		return ErrNoSession
 	}
 	lasts := cookieForever
 	if lifetime := limit(a.Lifetime, defaultLifetime); lifetime > 0 {
@@ -156,6 +167,15 @@ func (a *Auth) RenewSession(w http.ResponseWriter, r *http.Request, s Session) e
 	}
 	web.SetCookie(w, r, a.cookie(), key, lasts)
 	return nil
+}
+
+func (a *Auth) lockSession(ctx context.Context, tx *db.Tx, s Session) (Session, error) {
+	err := tx.QueryRowContext(ctx, `UPDATE sessions SET last_seen_at = last_seen_at WHERE id = $1 AND user_id = $2 RETURNING created_at, last_seen_at`, s.ID, s.UserID).
+		Scan(&s.CreatedAt, &s.LastSeenAt)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && a.ended(s.CreatedAt, s.LastSeenAt, a.now()) {
+		return Session{}, ErrNoSession
+	}
+	return s, err
 }
 
 // EndSession signs one session out, wherever it is.

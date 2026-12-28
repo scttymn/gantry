@@ -229,8 +229,8 @@ RETURNING email_address, code_digest`, digest, now.Unix(), CodeAttempts).Scan(&e
 			return deleteErr
 		}
 		if err == nil {
-			if proofErr := a.proveEmail(ctx, tx, user.ID); proofErr != nil {
-				return proofErr
+			if user, err = a.proveEmail(ctx, tx, user.ID); err != nil {
+				return err
 			}
 			result = nil
 		}
@@ -350,7 +350,11 @@ func (a *Auth) confirmCode(w http.ResponseWriter, r *http.Request) error {
 		a.flash().Redirect(w, r, a.paths().Login+"/verify", "alert", msg)
 		return nil
 	}
-	if _, err := a.StartSession(w, r, u); err != nil {
+	if _, err := a.StartSession(w, r, u); errors.Is(err, ErrSignInChanged) {
+		web.ClearCookie(w, codeCookie)
+		a.flash().Redirect(w, r, a.paths().Login, "alert", "Please sign in again.")
+		return nil
+	} else if err != nil {
 		return err
 	}
 	web.ClearCookie(w, codeCookie)

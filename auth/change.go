@@ -92,7 +92,8 @@ func (a *Auth) changeDigest(challengeDigest string, userID int64, email, code st
 // makes their address the one the session's user signs in with. The
 // challenge works only for the user who asked, and wrong guesses use up its
 // attempts, as VerifyLoginCode's do. ErrEmailTaken: another account has the
-// address by now (the code is used up). The change ends the user's other
+// address by now (the code is used up). ErrNoSession: s ended meanwhile, and
+// nothing changed. The change ends the user's other
 // sessions and keeps s; call RenewSession after it, so a copy of its old
 // cookie stops working too. With only a UserID in s, for an app that signs
 // in with tokens of its own, it ends them all. The old address is then told
@@ -146,6 +147,11 @@ RETURNING email_address, code_digest`, userID, digest, now.Unix(), CodeAttempts)
 		}
 		if err != nil {
 			return err
+		}
+		if s.ID != 0 {
+			if _, err := a.lockSession(ctx, tx, s); err != nil {
+				return err
+			}
 		}
 		if err := a.endOthers(ctx, tx, s); err != nil {
 			return err
@@ -268,6 +274,12 @@ func (a *Auth) verifyChangePage(w http.ResponseWriter, r *http.Request) error {
 	return a.views().VerifyEmailChange(w, r, p)
 }
 
+func (a *Auth) changeSignedOut(w http.ResponseWriter, r *http.Request) error {
+	web.ClearCookie(w, changeCookie)
+	http.Redirect(w, r, a.paths().Login, http.StatusSeeOther)
+	return nil
+}
+
 func (a *Auth) confirmChange(w http.ResponseWriter, r *http.Request) error {
 	w.Header().Set("Cache-Control", "no-store")
 	_, s, ok := a.changer(w, r, false)
@@ -304,10 +316,14 @@ func (a *Auth) confirmChange(w http.ResponseWriter, r *http.Request) error {
 		web.ClearCookie(w, changeCookie)
 		a.flash().Redirect(w, r, a.changePath(), "alert", msg)
 		return nil
+	case errors.Is(err, ErrNoSession):
+		return a.changeSignedOut(w, r)
 	default:
 		return err
 	}
-	if err := a.RenewSession(w, r, s); err != nil {
+	if err := a.RenewSession(w, r, s); errors.Is(err, ErrNoSession) {
+		return a.changeSignedOut(w, r)
+	} else if err != nil {
 		return err
 	}
 	web.ClearCookie(w, changeCookie)

@@ -255,7 +255,7 @@ func (a *Auth) setupUser(w http.ResponseWriter, r *http.Request) error {
 		if a.FirstUser.CreateUser != nil {
 			insert = func() (int64, error) { return a.FirstUser.CreateUser(r.Context(), tx, email) }
 		}
-		user, err = a.newUser(r.Context(), tx, account{User: User{EmailAddress: email}, passwordDigest: passwordDigest}, insert)
+		user, err = a.newUser(r.Context(), tx, account{User: User{EmailAddress: email}, passwordDigest: passwordDigest, verifiedAt: a.now().Unix()}, insert)
 		if err != nil {
 			return err
 		}

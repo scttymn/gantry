@@ -19,6 +19,25 @@ type account struct {
 	verifiedAt     int64
 }
 
+func (u account) proved() User {
+	u.provedWith = fingerprint(u)
+	return u.User
+}
+
+// ErrSignInChanged is a password or email that changed after it was
+// checked, and before what it was checked for was saved.
+var ErrSignInChanged = errors.New("auth: the password or email address has just changed")
+
+func (a *Auth) lockEmail(ctx context.Context, tx *db.Tx, checked User) error {
+	now := account{User: checked}
+	err := tx.QueryRowContext(ctx, `UPDATE auth_identities SET user_id = user_id WHERE provider = 'email' AND user_id = $1 RETURNING email_address, password_digest`, checked.ID).
+		Scan(&now.EmailAddress, &now.passwordDigest)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && fingerprint(now) != checked.provedWith {
+		return ErrSignInChanged
+	}
+	return err
+}
+
 const selectAccount = `SELECT u.id, COALESCE(i.email_address, ''), COALESCE(i.password_digest, ''), COALESCE(i.verified_at, 0)
 FROM users u LEFT JOIN auth_identities i ON i.user_id = u.id AND i.provider = 'email' WHERE `
 
@@ -52,7 +71,8 @@ func (a *Auth) Find(ctx context.Context, id int64) (User, error) {
 	return u.User, err
 }
 
-// Authenticate is the user with this email and password.
+// Authenticate is the user with this email and password, if the email is
+// verified.
 func (a *Auth) Authenticate(ctx context.Context, email, password string) (User, bool) {
 	u, err := a.accountByEmail(ctx, a.DB.Read, Normalize(email))
 	if err != nil || u.passwordDigest == "" {
@@ -62,13 +82,19 @@ func (a *Auth) Authenticate(ctx context.Context, email, password string) (User, 
 	if bcrypt.CompareHashAndPassword([]byte(u.passwordDigest), []byte(password)) != nil {
 		return User{}, false
 	}
-	return u.User, true
+	if u.verifiedAt == 0 {
+		return User{}, false
+	}
+	return u.proved(), true
 }
 
 // CreateUser adds a user who signs in with this email and password (the
-// rules aren't checked: that's the caller's form). ErrEmailTaken: another
-// user signs in with the address. An app whose users need more than the
-// framework's columns inserts its own row and calls AddEmail.
+// rules aren't checked: that's the caller's form). The address counts as
+// verified on the caller's word, as when an administrator adds someone: a
+// sign-up form open to anyone uses EmailCodes.Signup, which asks for a code
+// first. ErrEmailTaken: another user signs in with the address. An app whose
+// users need more than the framework's columns inserts its own row and calls
+// AddEmail.
 func (a *Auth) CreateUser(ctx context.Context, email, password string) (User, error) {
 	digest, err := Hash(password)
 	if err != nil {
@@ -87,7 +113,7 @@ func (a *Auth) CreateUser(ctx context.Context, email, password string) (User, er
 				return err
 			}
 		}
-		if u, err = a.newUser(ctx, tx, account{User: User{EmailAddress: Normalize(email)}, passwordDigest: digest}, nil); err != nil {
+		if u, err = a.newUser(ctx, tx, account{User: User{EmailAddress: Normalize(email)}, passwordDigest: digest, verifiedAt: a.now().Unix()}, nil); err != nil {
 			return err
 		}
 		if finishSetup {
@@ -161,24 +187,24 @@ VALUES ('email', $1, $2, $1, $3, $4) ON CONFLICT DO NOTHING`, u.EmailAddress, u.
 
 // AddEmail gives a user the app inserted in tx an email to sign in with,
 // and a password when passwordDigest (Hash) isn't empty. The address counts
-// as unproved until a code sent there comes back. ErrEmailTaken: another
-// user has the address, or this one has an email identity already.
+// as verified on the app's word, as CreateUser's does. ErrEmailTaken:
+// another user has the address, or this one has an email identity already.
 func (a *Auth) AddEmail(ctx context.Context, tx *db.Tx, userID int64, email, passwordDigest string) error {
-	return addEmail(ctx, tx, account{User: User{ID: userID, EmailAddress: Normalize(email)}, passwordDigest: passwordDigest})
+	return addEmail(ctx, tx, account{User: User{ID: userID, EmailAddress: Normalize(email)}, passwordDigest: passwordDigest, verifiedAt: a.now().Unix()})
 }
 
 // SetEmail changes the address a user signs in with on an administrator's
-// word, with no code sent: the new address counts as unproved. Their
+// word, with no code sent: the new address counts as verified. Their
 // password and sessions stay. ErrEmailTaken: another user has the address.
 // A user's own change goes through RequestEmailChange.
 func (a *Auth) SetEmail(ctx context.Context, userID int64, email string) error {
 	email = Normalize(email)
 	return a.DB.Tx(ctx, func(tx *db.Tx) error {
 		u, err := a.accountByID(ctx, tx, userID)
-		if err != nil || u.EmailAddress == email {
+		if err != nil || u.EmailAddress == email && u.verifiedAt != 0 {
 			return err
 		}
-		return moveEmail(ctx, tx, userID, email, 0)
+		return moveEmail(ctx, tx, userID, email, a.now().Unix())
 	})
 }
 
@@ -192,21 +218,48 @@ subject = excluded.subject, email_address = excluded.email_address, verified_at 
 	return err
 }
 
-func (a *Auth) proveEmail(ctx context.Context, tx *db.Tx, userID int64) error {
-	_, err := tx.ExecContext(ctx, `UPDATE auth_identities SET verified_at = $1 WHERE provider = 'email' AND user_id = $2`, a.now().Unix(), userID)
-	return err
+func (a *Auth) proveEmail(ctx context.Context, tx *db.Tx, userID int64) (User, error) {
+	first, err := tx.ExecContext(ctx, `UPDATE auth_identities SET password_digest = '' WHERE provider = 'email' AND user_id = $1 AND verified_at = 0`, userID)
+	if err != nil {
+		return User{}, err
+	}
+	if n, err := first.RowsAffected(); err != nil {
+		return User{}, err
+	} else if n > 0 {
+		if err := a.endOthers(ctx, tx, Session{UserID: userID}); err != nil {
+			return User{}, err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE auth_identities SET verified_at = $1 WHERE provider = 'email' AND user_id = $2`, a.now().Unix(), userID); err != nil {
+		return User{}, err
+	}
+	u, err := a.accountByID(ctx, tx, userID)
+	return u.proved(), err
 }
 
 // SetPassword saves a new password on the user's email identity and ends
 // every session the user had, so a reset locks out whoever else was signed
-// in. ErrNoUser: there's no such user, or no email to go with a password.
+// in. It doesn't verify the email: the reset link's page does. ErrNoUser:
+// there's no such user, or no email to go with a password.
 func (a *Auth) SetPassword(ctx context.Context, userID int64, password string) error {
+	return a.setPassword(ctx, User{ID: userID}, password)
+}
+
+func (a *Auth) setPassword(ctx context.Context, u User, password string) error {
 	digest, err := Hash(password)
 	if err != nil {
 		return err
 	}
 	return a.DB.Tx(ctx, func(tx *db.Tx) error {
-		set, err := tx.ExecContext(ctx, `UPDATE auth_identities SET password_digest = $1 WHERE provider = 'email' AND user_id = $2`, digest, userID)
+		verifiedAt := int64(0)
+		if u.provedWith != "" {
+			if err := a.lockEmail(ctx, tx, u); err != nil {
+				return err
+			}
+			verifiedAt = a.now().Unix()
+		}
+		set, err := tx.ExecContext(ctx, `UPDATE auth_identities SET password_digest = $1, verified_at = CASE WHEN $2 > 0 THEN $2 ELSE verified_at END
+WHERE provider = 'email' AND user_id = $3`, digest, verifiedAt, u.ID)
 		if err != nil {
 			return err
 		}
@@ -215,6 +268,6 @@ func (a *Auth) SetPassword(ctx context.Context, userID int64, password string) e
 		} else if n == 0 {
 			return ErrNoUser
 		}
-		return a.endOthers(ctx, tx, Session{UserID: userID})
+		return a.endOthers(ctx, tx, Session{UserID: u.ID})
 	})
 }

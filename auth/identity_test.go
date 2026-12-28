@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"strings"
@@ -115,19 +116,36 @@ func TestEmailIdentities(t *testing.T) {
 					t.Fatal(err)
 				}
 			})
-			t.Run("an unproved address is proved by its code", func(t *testing.T) {
+			t.Run("an unverified address can only be verified", func(t *testing.T) {
 				a, m, now, users := newChangeApp(t, engine, "me@example.com")
-				proved := func() int64 {
+				me := users[0]
+				verifiedAt := func() int64 {
 					t.Helper()
-					u, err := a.accountByID(t.Context(), a.DB.Read, users[0].ID)
+					u, err := a.accountByID(t.Context(), a.DB.Read, me.ID)
 					if err != nil {
 						t.Fatal(err)
 					}
 					return u.verifiedAt
 				}
-				if at := proved(); at != 0 {
-					t.Fatalf("a typed address counts as proved at %d", at)
+				signsIn := func(with string) bool {
+					_, ok := a.Authenticate(t.Context(), "me@example.com", with)
+					return ok
 				}
+				if at := verifiedAt(); at != now.Unix() || !signsIn("unused password") {
+					t.Fatalf("a user an administrator added: verified at %d, want %d", at, now.Unix())
+				}
+
+				unverify(t, a, me)
+				if signsIn("unused password") {
+					t.Fatal("signed in with an unverified address")
+				}
+				if err := a.SetPassword(t.Context(), me.ID, password); err != nil {
+					t.Fatal(err)
+				}
+				if verifiedAt() != 0 || signsIn(password) {
+					t.Fatal("a new password alone verified the address")
+				}
+				old, _ := startSession(t, a, User{ID: me.ID})
 				c, err := a.RequestLoginCode(t.Context(), "me@example.com", "ip")
 				if err != nil {
 					t.Fatal(err)
@@ -135,17 +153,133 @@ func TestEmailIdentities(t *testing.T) {
 				if _, err := a.VerifyLoginCode(t.Context(), c, m.code(t), "ip"); err != nil {
 					t.Fatal(err)
 				}
-				if at := proved(); at != now.Unix() {
-					t.Fatalf("proved at %d, want %d", at, now.Unix())
+				if at := verifiedAt(); at != now.Unix() {
+					t.Fatalf("verified at %d, want %d", at, now.Unix())
 				}
-				if err := a.SetEmail(t.Context(), users[0].ID, "typed@example.com"); err != nil {
+				if live, err := a.LiveSessions(t.Context(), []int64{old.ID}); err != nil || live[old.ID] || signsIn(password) {
+					t.Fatalf("whoever typed the address first is still in: %v %v", live, err)
+				}
+
+				unverify(t, a, me)
+				link, err := a.ResetToken(t.Context(), me.ID)
+				if err != nil {
 					t.Fatal(err)
 				}
-				if at := proved(); at != 0 {
-					t.Fatalf("an administrator's change counts as proved at %d", at)
+				u, err := a.UserByResetToken(t.Context(), link)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := a.setPassword(t.Context(), u, password); err != nil {
+					t.Fatal(err)
+				}
+				if verifiedAt() == 0 || !signsIn(password) {
+					t.Fatal("a reset link didn't verify the address it went to")
+				}
+
+				unverify(t, a, me)
+				if err := a.SetEmail(t.Context(), me.ID, "me@example.com"); err != nil || !signsIn(password) {
+					t.Fatalf("an administrator's word didn't verify the address: %v", err)
+				}
+			})
+			t.Run("what changed since it was checked", func(t *testing.T) {
+				a, m, _, users := newChangeApp(t, engine, "me@example.com")
+				me := users[0]
+				start := func(u User) error {
+					w := httptest.NewRecorder()
+					_, err := a.StartSession(w, httptest.NewRequest("POST", "https://example.com/login", nil), u)
+					if err != nil && len(w.Result().Cookies()) != 0 {
+						t.Errorf("a refused sign-in set cookies: %v", w.Result().Cookies())
+					}
+					return err
+				}
+				before, ok := a.Authenticate(t.Context(), "me@example.com", "unused password")
+				if !ok {
+					t.Fatal("can't sign in")
+				}
+				link, err := a.ResetToken(t.Context(), me.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				resetting, err := a.UserByResetToken(t.Context(), link)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := a.SetPassword(t.Context(), me.ID, password); err != nil {
+					t.Fatal(err)
+				}
+				if err := start(before); !errors.Is(err, ErrSignInChanged) {
+					t.Errorf("the old password signed in after a reset: %v", err)
+				}
+				if err := a.setPassword(t.Context(), resetting, "another password"); !errors.Is(err, ErrSignInChanged) {
+					t.Errorf("a used-up reset link set a password: %v", err)
+				}
+				if now, ok := a.Authenticate(t.Context(), "me@example.com", password); !ok || start(now) != nil {
+					t.Error("the new password doesn't sign in")
+				}
+
+				c, err := a.RequestLoginCode(t.Context(), "me@example.com", "ip")
+				if err != nil {
+					t.Fatal(err)
+				}
+				coded, err := a.VerifyLoginCode(t.Context(), c, m.code(t), "ip")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := a.SetEmail(t.Context(), me.ID, "new@example.com"); err != nil {
+					t.Fatal(err)
+				}
+				if err := start(coded); !errors.Is(err, ErrSignInChanged) {
+					t.Errorf("a code sent to the old address signed in: %v", err)
+				}
+			})
+			t.Run("a session that ended can't change the email", func(t *testing.T) {
+				a, m, now, users := newChangeApp(t, engine, "me@example.com")
+				ends := map[string]func(s Session) error{
+					"signed out": func(s Session) error { return a.EndSession(t.Context(), s.ID) },
+					"expired": func(Session) error {
+						*now = now.Add(defaultLifetime)
+						return nil
+					},
+				}
+				for how, end := range ends {
+					*now = now.Add(time.Hour)
+					s, r := startSession(t, a, users[0])
+					challenge, err := a.RequestEmailChange(t.Context(), users[0].ID, "thief@example.com", "ip")
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := end(s); err != nil {
+						t.Fatal(err)
+					}
+					if how == "expired" {
+						if _, err := a.DB.Write.Exec(`UPDATE auth_email_changes SET expires_at = $1`, now.Add(time.Hour).Unix()); err != nil {
+							t.Fatal(err)
+						}
+					}
+					other, _ := startSession(t, a, users[0])
+					if _, err := a.ConfirmEmailChange(t.Context(), s, challenge, m.code(t), "ip"); !errors.Is(err, ErrNoSession) {
+						t.Errorf("%s: %v", how, err)
+					}
+					if u, err := a.Find(t.Context(), users[0].ID); err != nil || u.EmailAddress != "me@example.com" {
+						t.Errorf("%s, and the address became %q, %v", how, u.EmailAddress, err)
+					}
+					if live, err := a.LiveSessions(t.Context(), []int64{other.ID}); err != nil || !live[other.ID] {
+						t.Errorf("%s, and it ended the user's live session: %v", how, err)
+					}
+					w := httptest.NewRecorder()
+					if err := a.RenewSession(w, r, s); !errors.Is(err, ErrNoSession) || len(w.Result().Cookies()) != 0 {
+						t.Errorf("%s, and renewed: %v", how, err)
+					}
 				}
 			})
 		})
+	}
+}
+
+func unverify(t *testing.T, a *Auth, u User) {
+	t.Helper()
+	if _, err := a.DB.Write.Exec(`UPDATE auth_identities SET verified_at = 0 WHERE provider = 'email' AND user_id = $1`, u.ID); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -171,7 +305,7 @@ CREATE TABLE auth_identities (
 );
 `
 
-func documentedMoves(t *testing.T) (plain, social, dropOld string) {
+func documentedMoves(t *testing.T) (plain map[string]string, social string, dropOld map[string]string) {
 	t.Helper()
 	doc, err := os.ReadFile("../docs/auth.md")
 	if err != nil {
@@ -186,10 +320,10 @@ func documentedMoves(t *testing.T) (plain, social, dropOld string) {
 			blocks = append(blocks, block)
 		}
 	}
-	if len(blocks) != 3 {
-		t.Fatalf("docs/auth.md has %d migrations under ## Moving emails to identities, want one for apps without social sign-in, one for apps with it, and one that drops the old columns", len(blocks))
+	if len(blocks) != 5 {
+		t.Fatalf("docs/auth.md has %d migrations under ## Moving emails to identities, want SQLite's and Postgres's for apps without social sign-in, one for apps with it, and SQLite's and Postgres's that drop the old columns", len(blocks))
 	}
-	return blocks[0], blocks[1], blocks[2]
+	return map[string]string{"sqlite": blocks[0], "postgres": blocks[1]}, blocks[2], map[string]string{"sqlite": blocks[3], "postgres": blocks[4]}
 }
 
 func TestDocumentedMoveToIdentities(t *testing.T) {
@@ -207,7 +341,7 @@ func TestDocumentedMoveToIdentities(t *testing.T) {
 				}
 				users := string(recipe(t, engine, "../cmd/gantry/templates/emailcodes/users.sql.tmpl").Data)
 				_, sessions, _ := strings.Cut(users, `CREATE TABLE "sessions"`)
-				move := plain
+				move := plain[engine]
 				old := "-- migrate:up\n" + fmt.Sprintf(usersWithEmails, id, stamp) + `CREATE TABLE "sessions"` + sessions
 				before := fstest.MapFS{
 					"00001_old.sql":   {Data: []byte(old)},
@@ -260,7 +394,7 @@ func TestDocumentedMoveToIdentities(t *testing.T) {
 					t.Fatal(err)
 				}
 				a.Routes(web.NewRouter(slog.New(slog.DiscardHandler), nil))
-				if u, ok := a.Authenticate(t.Context(), "password@example.com", password); !ok || u.ID != 1 {
+				if u, ok := a.Authenticate(t.Context(), "password@example.com", password); ok == hadSocial || ok && u.ID != 1 {
 					t.Fatalf("the password: %+v %v", u, ok)
 				}
 				if n := countOf(t, a, "sessions"); n != 1 {
@@ -270,13 +404,10 @@ func TestDocumentedMoveToIdentities(t *testing.T) {
 				if err := a.DB.Read.QueryRow(`SELECT u.email_address FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_digest = 'kept'`).Scan(&oldVersionReads); err != nil || oldVersionReads != "password@example.com" {
 					t.Fatalf("an instance of the old version finds %q signed in, %v", oldVersionReads, err)
 				}
-				wantProof := map[int64]int64{1: 0, 2: 0, 3: 0}
-				if hadSocial {
-					wantProof[2] = 8
-				}
-				for id, want := range wantProof {
-					if u, err := a.accountByID(t.Context(), a.DB.Read, id); err != nil || u.verifiedAt != want {
-						t.Fatalf("user %d: %+v %v, want proof %d", id, u, err, want)
+				wantVerified := map[int64]bool{1: !hadSocial, 2: true, 3: !hadSocial}
+				for id, want := range wantVerified {
+					if u, err := a.accountByID(t.Context(), a.DB.Read, id); err != nil || (u.verifiedAt > 0) != want {
+						t.Fatalf("user %d: %+v %v, want verified %v", id, u, err, want)
 					}
 				}
 				if _, err := a.FindByEmail(t.Context(), "stale@example.com"); !errors.Is(err, ErrNoUser) {
@@ -299,12 +430,17 @@ func TestDocumentedMoveToIdentities(t *testing.T) {
 				if _, err := a.CreateUser(t.Context(), "after@example.com", password); err != nil {
 					t.Fatalf("a new user: %v", err)
 				}
+				wantEmails, wantDigests := 4, 2
+				if !hadSocial {
+					oldVersionWrites(t, a, digest, *now)
+					wantEmails, wantDigests = 5, 4
+				}
 
 				if _, err := a.DB.Rollback(t.Context(), after, "app_migrations", 1); err != nil {
 					t.Fatal(err)
 				}
 				var emails, digests int
-				if err := a.DB.Read.QueryRow(`SELECT COUNT(DISTINCT email_address), SUM(CASE WHEN password_digest <> '' THEN 1 ELSE 0 END) FROM users`).Scan(&emails, &digests); err != nil || emails != 4 || digests != 2 {
+				if err := a.DB.Read.QueryRow(`SELECT COUNT(DISTINCT email_address), SUM(CASE WHEN password_digest <> '' THEN 1 ELSE 0 END) FROM users`).Scan(&emails, &digests); err != nil || emails != wantEmails || digests != wantDigests {
 					t.Fatalf("rolled back: %d emails, %d passwords, %v", emails, digests, err)
 				}
 				if _, err := a.DB.Write.Exec(`INSERT INTO users (email_address, password_digest, created_at, updated_at) VALUES ('after@example.com', '', $1, $1)`, *now); err == nil || !db.IsUnique(err) {
@@ -312,7 +448,7 @@ func TestDocumentedMoveToIdentities(t *testing.T) {
 				}
 				var proofs int
 				err = a.DB.Read.QueryRow(`SELECT COUNT(*) FROM auth_identities WHERE provider = 'email'`).Scan(&proofs)
-				if hadSocial && (err != nil || proofs != 1) {
+				if hadSocial && (err != nil || proofs != 2) {
 					t.Fatalf("rolled back: %d proofs, %v", proofs, err)
 				}
 				if !hadSocial && err == nil {
@@ -325,12 +461,15 @@ func TestDocumentedMoveToIdentities(t *testing.T) {
 				if err := a.DB.Migrate(t.Context(), after, "app_migrations"); err != nil {
 					t.Fatal(err)
 				}
-				run(`INSERT INTO users (email_address, password_digest, created_at, updated_at) VALUES ('late@example.com', $1, $2, $2)`, digest, *now)
-				after["00006_drop_old_emails.sql"] = &fstest.MapFile{Data: []byte(dropOld)}
+				after["00006_drop_old_emails.sql"] = &fstest.MapFile{Data: []byte(dropOld[engine])}
 				if err := a.DB.Migrate(t.Context(), after, "app_migrations"); err != nil {
 					t.Fatal(err)
 				}
-				for _, email := range []string{"password@example.com", "after@example.com", "late@example.com"} {
+				canSignIn := []string{"after@example.com"}
+				if !hadSocial {
+					canSignIn = append(canSignIn, "renamed@example.com", "code@example.com", "signedup@example.com")
+				}
+				for _, email := range canSignIn {
 					if _, ok := a.Authenticate(t.Context(), email, password); !ok {
 						t.Errorf("%s can't sign in once the old columns are gone", email)
 					}
@@ -340,5 +479,29 @@ func TestDocumentedMoveToIdentities(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func oldVersionWrites(t *testing.T, a *Auth, digest string, now time.Time) {
+	t.Helper()
+	for _, write := range []struct {
+		query string
+		args  []any
+	}{
+		{`INSERT INTO users (email_address, password_digest, created_at, updated_at) VALUES ('signedup@example.com', $1, $2, $2)`, []any{digest, now}},
+		{`UPDATE users SET email_address = 'renamed@example.com', updated_at = $1 WHERE id = 1`, []any{now}},
+		{`UPDATE users SET password_digest = $1, updated_at = $2 WHERE id = 2`, []any{digest, now}},
+	} {
+		if _, err := a.DB.Write.Exec(write.query, write.args...); err != nil {
+			t.Fatalf("an old instance can't run %s: %v", write.query, err)
+		}
+	}
+	for _, email := range []string{"signedup@example.com", "renamed@example.com", "code@example.com"} {
+		if _, ok := a.Authenticate(t.Context(), email, password); !ok {
+			t.Errorf("%s signed up or changed on an old instance and can't sign in on a new one", email)
+		}
+	}
+	if _, err := a.FindByEmail(t.Context(), "password@example.com"); !errors.Is(err, ErrNoUser) {
+		t.Errorf("an address given up on an old instance still signs in: %v", err)
 	}
 }

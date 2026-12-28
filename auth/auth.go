@@ -20,6 +20,11 @@
 // end with it is a decision of its own. Auth alone writes auth_identities
 // and sessions; an app reads an address by joining auth_identities.
 //
+// An email signs in only once it's verified: verified_at says when, and 0 is
+// not yet. A code or a reset link sent there verifies it, and so does the
+// word of an administrator, or of the app that adds it (CreateUser,
+// AddEmail, SetEmail).
+//
 // A session's cookie holds a random token and the table holds its SHA-256,
 // so a copy of the database signs nobody in, and ending a session is
 // deleting its row. Reset links are signed with the app's key, which in
@@ -68,6 +73,7 @@ type User struct {
 	ID int64
 	// their email identity's address; empty when they have none
 	EmailAddress string
+	provedWith   string
 }
 
 // Page is what gantry gives a view: the flash message for it, and where
@@ -414,7 +420,10 @@ func (a *Auth) login(w http.ResponseWriter, r *http.Request) error {
 		a.flash().Redirect(w, r, p.Login, "alert", msgBadLogin)
 		return nil
 	}
-	if _, err := a.StartSession(w, r, u); err != nil {
+	if _, err := a.StartSession(w, r, u); errors.Is(err, ErrSignInChanged) {
+		a.flash().Redirect(w, r, p.Login, "alert", msgBadLogin)
+		return nil
+	} else if err != nil {
 		return err
 	}
 	a.afterLogin(w, r, http.StatusFound)
@@ -484,7 +493,7 @@ func (a *Auth) UserByResetToken(ctx context.Context, token string) (User, error)
 	if err != nil || fingerprint(u) != parts[2] {
 		return User{}, ErrBadToken
 	}
-	return u.User, nil
+	return u.proved(), nil
 }
 
 const maxResetSends = 100
@@ -620,7 +629,10 @@ func (a *Auth) updatePassword(w http.ResponseWriter, r *http.Request) error {
 		a.flash().Redirect(w, r, p.Passwords+"/"+url.PathEscape(token)+"/edit", "alert", sentence(errs))
 		return nil
 	}
-	if err := a.SetPassword(r.Context(), u.ID, password); err != nil {
+	if err := a.setPassword(r.Context(), u, password); errors.Is(err, ErrSignInChanged) {
+		a.flash().Redirect(w, r, p.Passwords+"/new", "alert", msgResetInvalid)
+		return nil
+	} else if err != nil {
 		return err
 	}
 	a.flash().Redirect(w, r, p.Login, "notice", msgResetDone)

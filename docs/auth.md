@@ -20,8 +20,13 @@ Auth keeps three things apart:
 
 An email address is an identity, not a property of the user. Its row has
 `provider = 'email'` and the lowercased address as `subject`, with the password's
-digest when there is one, and `verified_at`: when a code sent there last came
-back, or 0 for an address someone only typed. A Google or Apple row's subject is
+digest when there is one, and `verified_at`: when it was last verified, or 0 for
+never. An unverified email can't sign in; it can only be sent a code or a reset
+link, and using that verifies it. The first code also clears a password set
+before it and ends the sessions, since someone else may have set them up. An
+address counts as verified when an administrator or the app adds it
+(`CreateUser`, `AddEmail`, `SetEmail`), so let strangers sign up only by code
+(`--signup`). A Google or Apple row's subject is
 the id the provider gave. The database holds a user to one identity per
 provider, and an identity to one user.
 
@@ -45,7 +50,11 @@ Never write `auth_identities` or `sessions` from the app. Use:
   [the email pages](#changing-a-users-email) for a user's own.
 - `SetPassword`, `EndSession` and `EndOtherSessions`.
 
-A taken address is `ErrEmailTaken` from each of them.
+A taken address is `ErrEmailTaken` from each of them. An app that signs people in
+through `Authenticate` or `VerifyLoginCode` itself passes the user they return
+to `StartSession`: `ErrSignInChanged` means the password or address changed in
+between, and `ConfirmEmailChange` and `RenewSession` answer `ErrNoSession` when
+the session ended meanwhile. Send both back to the sign-in page.
 
 ## Password login and first-install setup
 
@@ -483,18 +492,21 @@ at once with plain default views. To draw them in the app's layout, copy
 
 Apps made before v0.21.0 keep `email_address` and `password_digest` on `users`.
 `Routes` refuses to start until a migration has moved them. Nobody has to sign in
-again: users keep their ids, passwords and sessions. Addresses move over as not
-yet proved, unless social sign-in had proved them, and count as proved at the
-next code sign-in.
+again: users keep their ids, passwords and sessions, and their addresses count as
+verified. With social sign-in only the addresses it had verified do, and the
+others verify themselves with a code or a reset link.
 
 The move takes two releases, so nobody is signed out while the first one
 deploys. The first copies the emails and passwords and leaves the old columns,
-which instances still on the old version go on reading. To go back to the old
-version, roll that migration back first: it returns every address and password
-to `users`. The second drops the old columns.
+which instances still on the old version go on using. Triggers copy what those
+instances write, so someone who signs up, changes their address or resets their
+password during the deploy isn't lost. An old instance doesn't see such changes
+made on a new one, so send it no more requests once a new one takes them. To go
+back to the old version, roll that migration back first: it returns every
+address and password to `users`. The second release drops the old columns.
 
 1. Run `bin/gantry g migration move_emails_to_identities`.
-2. Replace the new file's contents. Without social sign-in, use:
+2. Replace the new file's contents. Without social sign-in, on SQLite use:
 
 ```sql
 -- migrate:up
@@ -510,12 +522,74 @@ CREATE TABLE auth_identities (
   CHECK (provider <> 'email' OR subject = email_address),
   CHECK (provider = 'email' OR password_digest = '')
 );
-INSERT INTO auth_identities (provider, subject, user_id, email_address, password_digest)
-SELECT 'email', email_address, id, email_address, password_digest FROM users;
+INSERT INTO auth_identities (provider, subject, user_id, email_address, password_digest, verified_at)
+SELECT 'email', email_address, id, email_address, password_digest, unixepoch() FROM users;
 ALTER TABLE users ALTER COLUMN email_address DROP NOT NULL;
 ALTER TABLE users ALTER COLUMN password_digest DROP NOT NULL;
+CREATE TRIGGER users_email_added_by_old_version AFTER INSERT ON users WHEN NEW.email_address IS NOT NULL
+BEGIN
+  INSERT INTO auth_identities (provider, subject, user_id, email_address, password_digest, verified_at)
+  VALUES ('email', NEW.email_address, NEW.id, NEW.email_address, NEW.password_digest, unixepoch());
+END;
+CREATE TRIGGER users_email_changed_by_old_version AFTER UPDATE OF email_address, password_digest ON users WHEN NEW.email_address IS NOT NULL
+BEGIN
+  UPDATE auth_identities SET subject = NEW.email_address, email_address = NEW.email_address, password_digest = NEW.password_digest
+  WHERE provider = 'email' AND user_id = NEW.id;
+END;
 
 -- migrate:down
+DROP TRIGGER users_email_changed_by_old_version;
+DROP TRIGGER users_email_added_by_old_version;
+UPDATE users SET email_address = NULL;
+UPDATE users SET
+  email_address = COALESCE((SELECT i.email_address FROM auth_identities i WHERE i.provider = 'email' AND i.user_id = users.id), 'no-email-' || users.id),
+  password_digest = COALESCE((SELECT i.password_digest FROM auth_identities i WHERE i.provider = 'email' AND i.user_id = users.id), '');
+ALTER TABLE users ALTER COLUMN email_address SET NOT NULL;
+ALTER TABLE users ALTER COLUMN password_digest SET NOT NULL;
+DROP TABLE auth_identities;
+```
+
+   On Postgres use:
+
+```sql
+-- migrate:up
+CREATE TABLE auth_identities (
+  provider text NOT NULL,
+  subject text NOT NULL,
+  user_id bigint NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+  email_address text NOT NULL DEFAULT '',
+  password_digest text NOT NULL DEFAULT '',
+  verified_at bigint NOT NULL DEFAULT 0,
+  PRIMARY KEY (provider, subject),
+  UNIQUE (provider, user_id),
+  CHECK (provider <> 'email' OR subject = email_address),
+  CHECK (provider = 'email' OR password_digest = '')
+);
+INSERT INTO auth_identities (provider, subject, user_id, email_address, password_digest, verified_at)
+SELECT 'email', email_address, id, email_address, password_digest, EXTRACT(EPOCH FROM now())::bigint FROM users;
+ALTER TABLE users ALTER COLUMN email_address DROP NOT NULL;
+ALTER TABLE users ALTER COLUMN password_digest DROP NOT NULL;
+CREATE FUNCTION copy_email_of_old_version() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF TG_OP = 'INSERT' THEN
+  INSERT INTO auth_identities (provider, subject, user_id, email_address, password_digest, verified_at)
+  VALUES ('email', NEW.email_address, NEW.id, NEW.email_address, NEW.password_digest, EXTRACT(EPOCH FROM now())::bigint);
+  ELSE
+  UPDATE auth_identities SET subject = NEW.email_address, email_address = NEW.email_address, password_digest = NEW.password_digest
+  WHERE provider = 'email' AND user_id = NEW.id;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+CREATE TRIGGER users_email_added_by_old_version AFTER INSERT ON users
+FOR EACH ROW WHEN (NEW.email_address IS NOT NULL) EXECUTE FUNCTION copy_email_of_old_version();
+CREATE TRIGGER users_email_changed_by_old_version AFTER UPDATE OF email_address, password_digest ON users
+FOR EACH ROW WHEN (NEW.email_address IS NOT NULL) EXECUTE FUNCTION copy_email_of_old_version();
+
+-- migrate:down
+DROP TRIGGER users_email_changed_by_old_version ON users;
+DROP TRIGGER users_email_added_by_old_version ON users;
+DROP FUNCTION copy_email_of_old_version();
 UPDATE users SET email_address = NULL;
 UPDATE users SET
   email_address = COALESCE((SELECT i.email_address FROM auth_identities i WHERE i.provider = 'email' AND i.user_id = users.id), 'no-email-' || users.id),
@@ -526,7 +600,9 @@ DROP TABLE auth_identities;
 ```
 
    If the app has an `auth_identities` table already, from
-   `g auth --social`, use this instead:
+   `g auth --social`, use this instead, and stop the app before it runs until
+   the new version is up. It has no triggers, and the old version would take
+   every address in the table as verified:
 
 ```sql
 -- migrate:up
@@ -589,16 +665,27 @@ DROP TABLE new_auth_identities;
 4. Run `bin/gantry exec sqlc generate`, the tests and `bin/gantry check --strict`,
    then deploy.
 5. Once no instance runs the old version and you won't go back to it, drop the
-   old columns in the next release. This first copies anyone who signed up on
-   the old version while step 4 deployed. An index on `users.email_address`
-   with another name needs that name here:
+   old columns in the next release. An index on `users.email_address` with
+   another name needs that name here. On SQLite:
 
 ```sql
 -- migrate:up
-INSERT INTO auth_identities (provider, subject, user_id, email_address, password_digest)
-SELECT 'email', u.email_address, u.id, u.email_address, u.password_digest FROM users u
-WHERE u.email_address IS NOT NULL
-  AND NOT EXISTS (SELECT 1 FROM auth_identities i WHERE i.provider = 'email' AND (i.user_id = u.id OR i.subject = u.email_address));
+DROP TRIGGER IF EXISTS users_email_changed_by_old_version;
+DROP TRIGGER IF EXISTS users_email_added_by_old_version;
+DROP INDEX index_users_on_email_address;
+ALTER TABLE users DROP COLUMN email_address;
+ALTER TABLE users DROP COLUMN password_digest;
+
+-- migrate:down
+```
+
+   On Postgres:
+
+```sql
+-- migrate:up
+DROP TRIGGER IF EXISTS users_email_changed_by_old_version ON users;
+DROP TRIGGER IF EXISTS users_email_added_by_old_version ON users;
+DROP FUNCTION IF EXISTS copy_email_of_old_version();
 DROP INDEX index_users_on_email_address;
 ALTER TABLE users DROP COLUMN email_address;
 ALTER TABLE users DROP COLUMN password_digest;
