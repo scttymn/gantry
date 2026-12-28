@@ -168,6 +168,53 @@ func binCIWith(t *testing.T, args, env []string, without ...string) (string, []s
 	return string(out), strings.Split(strings.TrimSpace(string(calls)), "\n"), err
 }
 
+func TestCIRepeatsNoPush(t *testing.T) {
+	raw, err := os.ReadFile(".github/workflows/ci.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	script, err := os.ReadFile("bin/ci")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var workflow struct {
+		Env  map[string]string
+		Jobs map[string]struct {
+			Steps []struct{ Name, If string }
+		}
+	}
+	if err := yaml.Unmarshal(raw, &workflow); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := workflow.Env["CHECKED"], "${{ github.event.pull_request.user.login == github.repository_owner }}"; got != want {
+		t.Errorf("CHECKED is %q, want %q: only the owner pushes through the hook", got, want)
+	}
+	pushed, slow, ok := strings.Cut(string(script), "\nrace() {")
+	if !ok {
+		t.Fatal("bin/ci has no race(), the first step --fast leaves out")
+	}
+	seen := 0
+	for name, job := range workflow.Jobs {
+		for _, s := range job.Steps {
+			if s.Name == "" || s.Name == "Plan" || s.Name == "Postgres" {
+				continue
+			}
+			step := `step "` + s.Name + `"`
+			repeats, skipped := strings.Contains(pushed, step), strings.HasPrefix(s.If, "env.CHECKED != 'true' && ")
+			if repeats == strings.Contains(slow, step) {
+				t.Errorf("job %s's step %q: bin/ci has it on both sides of --fast, or neither", name, s.Name)
+			}
+			if repeats != skipped {
+				t.Errorf("job %s's step %q: bin/ci --fast runs it is %v, and skipped on a checked push is %v", name, s.Name, repeats, skipped)
+			}
+			seen++
+		}
+	}
+	if seen == 0 {
+		t.Fatal("ci.yml has no steps")
+	}
+}
+
 func TestBinCIRunsCIPlansPlan(t *testing.T) {
 	plan := writePlan(t, ciplan.Result{
 		NeedVet:      true,

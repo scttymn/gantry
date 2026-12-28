@@ -9,6 +9,11 @@
 # because a skipped required check would pass. CI reaches the tests, so a
 # missing Postgres fails them rather than skipping (internal/testenv). Actions
 # are pinned by commit, and no checkout keeps the token in .git/config.
+#
+# The owner's pull requests were pushed through .githooks/pre-push, which runs
+# bin/ci --fast: their steps that repeat it are skipped (CHECKED), and the race
+# detector, which runs the planned tests too, Autobahn and the release build
+# are left. Anyone else's, Dependabot's among them, and main get every step.
 name: ci
 
 on:
@@ -25,6 +30,9 @@ permissions:
 concurrency:
   group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: true
+
+env:
+  CHECKED: ${{ github.event.pull_request.user.login == github.repository_owner }}
 
 jobs:
   plan:
@@ -97,14 +105,16 @@ jobs:
           done
           docker logs postgres
           exit 1
+      - if: steps.plan.outputs.packages != '' || steps.plan.outputs.runs_cmd != ''
+        run: |
+          docker build -q --target toolchain -t gantry-toolchain .
+          mkdir -p .cache && [ -f .cache/go.mod ] || printf 'module cache\n' > .cache/go.mod
       - name: Go tests
-        if: steps.plan.outputs.packages != '' || steps.plan.outputs.runs_cmd != ''
+        if: env.CHECKED != 'true' && (steps.plan.outputs.packages != '' || steps.plan.outputs.runs_cmd != '')
         env:
           PLAN_PACKAGES: ${{ steps.plan.outputs.packages }}
           PLAN_RUNS_CMD: ${{ steps.plan.outputs.runs_cmd }}
         run: |
-          docker build -q --target toolchain -t gantry-toolchain .
-          mkdir -p .cache && [ -f .cache/go.mod ] || printf 'module cache\n' > .cache/go.mod
           docker run --rm --network host -v "$PWD:/src" -w /src \
             -e GANTRY_TEST_POSTGRES_URL="postgres://postgres:gantry-tests@localhost:5432/postgres?sslmode=disable" \
             -e GOMODCACHE=/src/.cache/go/mod -e GOCACHE=/src/.cache/go/cache -e CI \
@@ -117,7 +127,7 @@ jobs:
                 eval "$PLAN_RUNS_CMD"
               fi'
       - name: JS tests
-        if: steps.plan.outputs.need_js == 'true'
+        if: env.CHECKED != 'true' && steps.plan.outputs.need_js == 'true'
         run: node --test assets/js/ws.test.mjs
       - name: Race detector
         if: steps.plan.outputs.need_race == 'true' && steps.plan.outputs.packages != ''
@@ -167,22 +177,22 @@ jobs:
         # steps after it as "updates to go.mod needed", or golangci-lint's
         # "no go files to analyze". A bump at the root changes bench/feed's
         # (replace => ../..) too.
-        if: steps.plan.outputs.need_tidy == 'true'
+        if: env.CHECKED != 'true' && steps.plan.outputs.need_tidy == 'true'
         run: |
           for module in . bench bench/feed; do
             GANTRY_DIR=$module bin/go go mod tidy -diff ||
               { echo "$module isn't tidy: run go mod tidy there (GANTRY_DIR=$module bin/go go mod tidy) and commit its go.mod and go.sum"; exit 1; }
           done
       - name: go vet
-        if: steps.plan.outputs.need_vet == 'true' && steps.plan.outputs.lint_packages != ''
+        if: env.CHECKED != 'true' && steps.plan.outputs.need_vet == 'true' && steps.plan.outputs.lint_packages != ''
         env:
           PLAN_LINT_PACKAGES: ${{ steps.plan.outputs.lint_packages }}
         run: bin/go sh -c "go vet $PLAN_LINT_PACKAGES"
       - name: ws for other systems
-        if: steps.plan.outputs.need_ws == 'true'
+        if: env.CHECKED != 'true' && steps.plan.outputs.need_ws == 'true'
         run: for goos in darwin windows; do bin/go env CGO_ENABLED=0 GOFLAGS="-buildvcs=false" GOOS=$goos go vet ./ws/...; done
       - name: gofmt
-        if: steps.plan.outputs.need_fmt == 'true'
+        if: env.CHECKED != 'true' && steps.plan.outputs.need_fmt == 'true'
         run: |
           unformatted=$(bin/go find . -name "*.go" -not -path "./.cache/*" -exec gofmt -l {} +)
           [ -z "$unformatted" ] || { echo "not gofmt'd: $unformatted"; exit 1; }
@@ -190,7 +200,7 @@ jobs:
         # Every shell script git tracks, found by its #! line or its name: an
         # app's bin/gantry's template and goldens too, and one added anywhere
         # (TestEveryScriptIsShellchecked).
-        if: steps.plan.outputs.full == 'true' || steps.plan.outputs.shell_scripts != ''
+        if: env.CHECKED != 'true' && (steps.plan.outputs.full == 'true' || steps.plan.outputs.shell_scripts != '')
         env:
           PLAN_FULL: ${{ steps.plan.outputs.full }}
           PLAN_SHELL_SCRIPTS: ${{ steps.plan.outputs.shell_scripts }}
@@ -203,7 +213,7 @@ jobs:
           fi
       - name: TLA+ specs
         # Formal model checks for jobs, web.PageCache and auth (spec/*.tla).
-        if: steps.plan.outputs.full == 'true' || steps.plan.outputs.tla_specs != ''
+        if: env.CHECKED != 'true' && (steps.plan.outputs.full == 'true' || steps.plan.outputs.tla_specs != '')
         env:
           PLAN_FULL: ${{ steps.plan.outputs.full }}
           PLAN_TLA_SPECS: ${{ steps.plan.outputs.tla_specs }}
@@ -215,7 +225,7 @@ jobs:
             bin/tlc $PLAN_TLA_SPECS
           fi
       - name: Fuzz smoke
-        if: steps.plan.outputs.fuzz_cmd != ''
+        if: env.CHECKED != 'true' && steps.plan.outputs.fuzz_cmd != ''
         env:
           PLAN_FUZZ_CMD: ${{ steps.plan.outputs.fuzz_cmd }}
         run: bin/go sh -c "$PLAN_FUZZ_CMD"
@@ -223,7 +233,7 @@ jobs:
         # .golangci.yml's linters, staticcheck's checks among them, on gantry
         # and the bench modules. Built by the toolchain's Go, as gantry's
         # go.mod needs a Go no older than its own.
-        if: steps.plan.outputs.need_lint == 'true'
+        if: env.CHECKED != 'true' && steps.plan.outputs.need_lint == 'true'
         env:
           PLAN_LINT_PACKAGES: ${{ steps.plan.outputs.lint_packages }}
           PLAN_BENCH_MODULES: ${{ steps.plan.outputs.bench_modules }}
@@ -238,14 +248,14 @@ jobs:
             *" bench/feed "*) GANTRY_DIR=bench/feed bin/go go run github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0 run ./... ;;
           esac
       - name: govulncheck
-        if: steps.plan.outputs.need_vuln == 'true'
+        if: env.CHECKED != 'true' && steps.plan.outputs.need_vuln == 'true'
         run: |
           bin/go go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 -format json ./... > "$RUNNER_TEMP/vulns.json"
           reached=$(jq -rs '[.[].finding | select(.trace[0].function) | .osv] | unique[]' "$RUNNER_TEMP/vulns.json")
           echo "reached: ${reached:-none}"
           [ -z "$reached" ] || { echo "vulnerable (https://pkg.go.dev/vuln/<id>): $reached"; exit 1; }
       - name: The bench modules' tests
-        if: steps.plan.outputs.bench_modules != ''
+        if: env.CHECKED != 'true' && steps.plan.outputs.bench_modules != ''
         env:
           PLAN_BENCH_MODULES: ${{ steps.plan.outputs.bench_modules }}
         run: |
