@@ -116,11 +116,15 @@ each required job starts and its guard step exits 1 unless
 `needs.plan.result == 'success'`. GitHub branch protection treats a skipped
 required check as passing, so those jobs must fail instead of skipping.
 
-`bin/ci` runs those checks here, step by step under the workflow's names, as
-`ciplan` plans them, and stops at the first that fails: every check, or with
-`--changed [BASE]` those the changes since `BASE` (`origin/main`) and in the
-tree need. `bin/ci --fast` leaves out the race detector, Autobahn and the
-release's build (and combines with `--changed`). In a git worktree, `bin/ci` and
+`bin/ci` runs those checks here, under the workflow's names, as `ciplan` plans
+them: every check, or with `--changed [BASE]` those the changes since `BASE`
+(`origin/main`) and in the tree need. The steps run at once, each one's output
+printed when it ends with how long it took, and the first that fails stops the
+rest. `bin/ci --fast`, which leaves out the race detector, Autobahn and the
+release's build (and combines with `--changed`), is meant to take under a
+minute; without it those three run at once after the others pass.
+A step added to `bin/ci` mustn't write to the checkout or need another step's
+result. In a git worktree, `bin/ci` and
 `bin/go` mount the repository's `.git` read-only into the container, so git works there as
 outside it; `internal/hygiene`'s tests fail, not skip, in a checkout git can't
 read. Its Postgres is

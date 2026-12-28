@@ -73,7 +73,7 @@ func WriteGitHub(w io.Writer, p Result) error {
 		runs = append(runs, fmt.Sprintf("go test -run '%s' %s", r.Pattern, r.Package))
 	}
 	for _, ft := range p.FuzzTargets {
-		fuzz = append(fuzz, fmt.Sprintf("go test -fuzz='%s' -fuzztime=1s %s", ft.Name, ft.Package))
+		fuzz = append(fuzz, fmt.Sprintf("go test -run='^$' -fuzz='%s' -fuzztime=1s %s", ft.Name, ft.Package))
 	}
 	fmt.Fprintf(&b, "runs_cmd=%s\n", strings.Join(runs, " && "))
 	fmt.Fprintf(&b, "fuzz_cmd=%s\n", strings.Join(fuzz, " && "))

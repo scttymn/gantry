@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# The ci workflow's checks, on this machine: what a pull request runs, step by
-# step, under its steps' names (TestBinCIRunsTheCIWorkflow holds the two the
-# same), as internal/ciplan plans them. The pre-push hook (.githooks/pre-push)
-# runs it in --changed mode.
+# The ci workflow's checks, on this machine: what a pull request runs, under its
+# steps' names (TestBinCIRunsTheCIWorkflow holds the two the same), as
+# internal/ciplan plans them. The steps that don't need each other run at once,
+# each one's output printed when it ends, and the first to fail stops the rest.
+# The pre-push hook (.githooks/pre-push) runs it in --changed mode.
 #
 #   bin/ci                    every step, as main's CI runs them
 #   bin/ci --changed [BASE]   the steps the changes since BASE (origin/main) and in
@@ -34,7 +35,10 @@ while [ $# -gt 0 ]; do
 	esac
 done
 
-step() { printf '\n=== %s\n' "$1"; }
+step() {
+	printf '\n=== %s\n' "$1"
+	[ -z "${at:-}" ] || echo "$1" >"$at"
+}
 
 # Everything it needs, before it starts: a hook that fails half an hour in
 # helps no one.
@@ -63,7 +67,19 @@ tmp=$(mktemp -d) postgres=gantry-ci-pg-$$ network=bridge ci=${CI:-}
 runs=$cache/runs lock=$cache/cleaning
 mkdir -p "$runs"
 : >"$runs/$$"
+names=() pids=()
+stop() { # the steps still running, and their containers: a killed docker client leaves its own
+	local pid left
+	for pid in ${pids[@]+"${pids[@]}"}; do kill -- "-$pid" 2>/dev/null || true; done
+	for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid" 2>/dev/null || true; done
+	names=() pids=()
+	left=$(timeout 30 docker ps -aq --filter "label=gantry-ci=$$" 2>/dev/null) || left=
+	# shellcheck disable=SC2086
+	[ -z "$left" ] || timeout 30 docker rm -f $left >/dev/null 2>&1 || true
+}
 cleanup() {
+	trap '' INT TERM HUP
+	stop
 	timeout 30 docker rm -f "$postgres" >/dev/null 2>&1 || true
 	timeout 30 docker network rm "gantry-ci-$$" >/dev/null 2>&1 || true
 	[ "$(cat "$lock/pid" 2>/dev/null)" != $$ ] || rm -rf "$lock"
@@ -71,6 +87,8 @@ cleanup() {
 	rm -f "${runs:?}/$$"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
 
 # The image this build made, by the ID it prints: a tag is every checkout's,
 # and another's build moves it under this one's tests.
@@ -87,8 +105,38 @@ toolchain() { # [GANTRY_DIR=DIR] toolchain [DOCKER-RUN-OPTION...] -- COMMAND...:
 	local opts=()
 	while [ "$1" != -- ]; do opts+=("$1"); shift; done
 	shift
-	timeout 1800 docker run --rm -v "$PWD:/src" ${gitdir[@]+"${gitdir[@]}"} -w "/src/${GANTRY_DIR:-}" -v "$cache:/cache" \
+	timeout 1800 docker run --rm --init --label "gantry-ci=$$" -v "$PWD:/src" ${gitdir[@]+"${gitdir[@]}"} -w "/src/${GANTRY_DIR:-}" -v "$cache:/cache" \
 		-e GOMODCACHE=/cache/mod -e GOCACHE=/cache/build -e CI="$ci" ${opts[@]+"${opts[@]}"} "$image" "$@"
+}
+# Go's tests time things: the steps beside them get what processor they leave.
+beside=(--cpu-shares 256)
+# Each named function at once, in a process group of its own so that stop ends
+# all it started. No wait -n: macOS's bash hasn't it.
+together() {
+	local name i status began=$SECONDS
+	set -m
+	for name; do
+		(
+			trap - EXIT INT TERM HUP
+			at=$tmp/$name.step
+			"$name"
+		) </dev/null >"$tmp/$name.log" 2>&1 &
+		names+=("$name") pids+=($!)
+	done
+	set +m
+	while [ "${#pids[@]}" -gt 0 ]; do
+		for i in "${!pids[@]}"; do
+			kill -0 "${pids[$i]}" 2>/dev/null && continue
+			status=0 name=${names[$i]}
+			wait "${pids[$i]}" || status=$?
+			unset "pids[$i]" "names[$i]"
+			[ "$status" = 0 ] || stop
+			cat "$tmp/$name.log"
+			[ "$status" = 0 ] || { printf '\nbin/ci: failed, after %ds: %s\n' $((SECONDS - began)) "$(cat "$tmp/$name.step")" >&2; exit 1; }
+			printf '(%ds)\n' $((SECONDS - began))
+		done
+		sleep 0.1
+	done
 }
 others() { # another bin/ci is running (a mark whose run has gone is removed)
 	local mark
@@ -143,9 +191,11 @@ fi
 url=${GANTRY_TEST_POSTGRES_URL:-}
 if [ -n "$PLAN_NEED_POSTGRES" ]; then
 	step "Postgres"
+	# It's thrown away: nothing it holds needs to survive a crash.
 	if [ -z "$url" ] && timeout 30 docker network create "gantry-ci-$$" >/dev/null &&
 		timeout 300 docker run -d --name "$postgres" --network "gantry-ci-$$" -e POSTGRES_PASSWORD=gantry-tests \
-			postgres:17@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57 >/dev/null; then
+			postgres:17@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57 \
+			-c fsync=off -c synchronous_commit=off -c full_page_writes=off -c max_connections=300 >/dev/null; then
 		for _ in $(seq 60); do
 			if timeout 10 docker exec "$postgres" pg_isready -q -U postgres -h 127.0.0.1 2>/dev/null; then
 				network=gantry-ci-$$ url="postgres://postgres:gantry-tests@$postgres:5432/postgres?sslmode=disable"
@@ -181,17 +231,18 @@ if [ -n "$PLAN_NEED_TIDY" ]; then
 	done
 fi
 
-if [ "${#PLAN_PACKAGES[@]}" -gt 0 ] || [ "${#PLAN_RUNS[@]}" -gt 0 ]; then
+go_tests() {
 	step "Go tests"
 	if [ "${#PLAN_PACKAGES[@]}" -gt 0 ]; then
 		toolchain "${db[@]}" -- go test "${static[@]}" "${PLAN_PACKAGES[@]}"
 	fi
+	local run
 	for run in ${PLAN_RUNS[@]+"${PLAN_RUNS[@]}"}; do
 		toolchain "${db[@]}" -- go test -run "${run#*|}" "${run%%|*}"
 	done
-fi
+}
 
-if [ -n "$PLAN_NEED_JS" ]; then
+js_tests() {
 	step "JS tests"
 	if command -v node >/dev/null; then
 		node --test assets/js/ws.test.mjs
@@ -201,108 +252,103 @@ if [ -n "$PLAN_NEED_JS" ]; then
 	else
 		echo "bin/ci: node isn't on the PATH: skipping JS tests (CI runs them)" >&2
 	fi
-fi
+}
 
-if [ -z "$fast" ] && [ -n "$PLAN_NEED_RACE" ] && [ "${#PLAN_PACKAGES[@]}" -gt 0 ]; then
-	step "Race detector"
-	toolchain "${db[@]}" -- go test -race "${static[@]}" "${PLAN_PACKAGES[@]}"
-fi
-
-if [ -n "$PLAN_NEED_VET" ] && [ "${#PLAN_LINT_PACKAGES[@]}" -gt 0 ]; then
+vet() {
 	step "go vet"
-	toolchain -- go vet "${PLAN_LINT_PACKAGES[@]}"
-fi
+	toolchain "${beside[@]}" -- go vet "${PLAN_LINT_PACKAGES[@]}"
+}
 
-if [ -n "$PLAN_NEED_WS" ]; then
+ws_elsewhere() {
 	step "ws for other systems"
 	for goos in darwin windows; do
-		toolchain -- env CGO_ENABLED=0 GOFLAGS="-buildvcs=false" GOOS="$goos" go vet ./ws/...
+		toolchain "${beside[@]}" -- env CGO_ENABLED=0 GOFLAGS="-buildvcs=false" GOOS="$goos" go vet ./ws/...
 	done
-fi
+}
 
-if [ -n "$PLAN_NEED_FMT" ]; then
+formatted() {
 	step "gofmt"
-	unformatted=$(toolchain -- find . -name "*.go" -not -path "./.cache/*" -exec gofmt -l {} +)
+	unformatted=$(toolchain "${beside[@]}" -- find . -name "*.go" -not -path "./.cache/*" -exec gofmt -l {} +)
 	[ -z "$unformatted" ] || { echo "not gofmt'd: $unformatted"; exit 1; }
-fi
+}
 
-if [ -n "$PLAN_FULL" ] || [ "${#PLAN_SHELL_SCRIPTS[@]}" -gt 0 ]; then
+scripts() {
 	step "shellcheck"
 	if [ -n "$PLAN_FULL" ]; then
 		bin/shellcheck
 	else
 		bin/shellcheck "${PLAN_SHELL_SCRIPTS[@]}"
 	fi
-fi
+}
 
-if [ -n "$PLAN_FULL" ] || [ "${#PLAN_TLA_SPECS[@]}" -gt 0 ]; then
+specs() {
 	step "TLA+ specs"
 	if [ -n "$PLAN_FULL" ]; then
 		bin/tlc
 	else
 		bin/tlc "${PLAN_TLA_SPECS[@]}"
 	fi
-fi
+}
 
-if [ "${#PLAN_FUZZ_TARGETS[@]}" -gt 0 ]; then
+fuzz() {
 	step "Fuzz smoke"
-	fuzz_cmd=
+	local fuzz_cmd='' target pkg name part
 	for target in "${PLAN_FUZZ_TARGETS[@]}"; do
 		pkg=${target%%|*}
 		name=${target#*|}
-		part="go test -fuzz=$name -fuzztime=1s $pkg"
+		part="go test -run=^\$ -fuzz=$name -fuzztime=1s $pkg"
 		if [ -z "$fuzz_cmd" ]; then
 			fuzz_cmd=$part
 		else
 			fuzz_cmd="$fuzz_cmd && $part"
 		fi
 	done
-	toolchain -- sh -c "$fuzz_cmd"
-fi
+	toolchain "${beside[@]}" -- sh -c "$fuzz_cmd"
+}
 
-if [ -n "$PLAN_NEED_LINT" ]; then
+lint() {
 	step "golangci-lint"
 	if [ "${#PLAN_LINT_PACKAGES[@]}" -gt 0 ]; then
-		toolchain -- go run "$golangci" run "${PLAN_LINT_PACKAGES[@]}"
+		toolchain "${beside[@]}" -- go run "$golangci" run "${PLAN_LINT_PACKAGES[@]}"
 	fi
 	case " ${PLAN_BENCH_MODULES[*]-} " in
-		*" bench "*) GANTRY_DIR=bench toolchain -- go run "$golangci" run ./... ;;
+		*" bench "*) GANTRY_DIR=bench toolchain "${beside[@]}" -- go run "$golangci" run ./... ;;
 	esac
 	case " ${PLAN_BENCH_MODULES[*]-} " in
-		*" bench/feed "*) GANTRY_DIR=bench/feed toolchain -- go run "$golangci" run ./... ;;
+		*" bench/feed "*) GANTRY_DIR=bench/feed toolchain "${beside[@]}" -- go run "$golangci" run ./... ;;
 	esac
-fi
+}
 
-if [ -n "$PLAN_NEED_VULN" ]; then
+vulnerabilities() {
 	step "govulncheck"
-	toolchain -- go run "$govulncheck" -format json ./... >"$tmp/vulns.json"
+	toolchain "${beside[@]}" -- go run "$govulncheck" -format json ./... >"$tmp/vulns.json"
 	reached=$(jq -rs '[.[].finding | select(.trace[0].function) | .osv] | unique[]' "$tmp/vulns.json")
 	echo "reached: ${reached:-none}"
 	[ -z "$reached" ] || { echo "vulnerable (https://pkg.go.dev/vuln/<id>): $reached"; exit 1; }
-fi
+}
 
-if [ "${#PLAN_BENCH_MODULES[@]}" -gt 0 ]; then
+bench_tests() {
 	step "The bench modules' tests"
 	case " ${PLAN_BENCH_MODULES[*]-} " in
-		*" bench "*) GANTRY_DIR=bench toolchain -- go test ./... ;;
+		*" bench "*) GANTRY_DIR=bench toolchain "${beside[@]}" -- go test ./... ;;
 	esac
 	case " ${PLAN_BENCH_MODULES[*]-} " in
-		*" bench/feed "*) GANTRY_DIR=bench/feed toolchain -- go test ./... ;;
+		*" bench/feed "*) GANTRY_DIR=bench/feed toolchain "${beside[@]}" -- go test ./... ;;
 	esac
-fi
+}
 
-if [ -n "$fast" ]; then
-	printf '\nbin/ci --fast: passed, without the race detector, Autobahn and the release build\n'
-	exit
-fi
+race() {
+	step "Race detector"
+	toolchain "${db[@]}" -- go test -race "${static[@]}" "${PLAN_PACKAGES[@]}"
+}
 
-if [ -n "$PLAN_NEED_WS" ]; then
+autobahn() {
 	step "Autobahn test suite"
 	timeout 1800 ws/internal/autobahn/run.sh
-fi
+}
 
-if [ -n "$PLAN_NEED_RELEASE" ]; then
-	version=v99.99.99
+release() {
+	local version=v99.99.99 os arch gantry houston published pinned
 	step "CLI binaries"
 	timeout 1200 docker build --build-arg VERSION="$version" --target release --output type=local,dest="$tmp/dist" .
 	# This machine's binary: the workflow runs linux-amd64, its runner's.
@@ -321,10 +367,35 @@ if [ -n "$PLAN_NEED_RELEASE" ]; then
 	published=$(curl -fsSL --proto =https --retry 3 --max-time 120 "https://github.com/scttymn/houston/releases/download/$houston/SHA256SUMS" | grep '  houston-')
 	pinned=$("$gantry" houston-release --sha256)
 	[ "$pinned" = "$published" ] || { echo "houstonSHA256SUMS (cmd/gantry/new.go) isn't Houston $houston's SHA256SUMS:"; diff <(echo "$pinned") <(echo "$published"); exit 1; }
+}
+
+quick=()
+if [ "${#PLAN_PACKAGES[@]}" -gt 0 ] || [ "${#PLAN_RUNS[@]}" -gt 0 ]; then quick+=(go_tests); fi
+[ -z "$PLAN_NEED_JS" ] || quick+=(js_tests)
+if [ -n "$PLAN_NEED_VET" ] && [ "${#PLAN_LINT_PACKAGES[@]}" -gt 0 ]; then quick+=(vet); fi
+[ -z "$PLAN_NEED_WS" ] || quick+=(ws_elsewhere)
+[ -z "$PLAN_NEED_FMT" ] || quick+=(formatted)
+if [ -n "$PLAN_FULL" ] || [ "${#PLAN_SHELL_SCRIPTS[@]}" -gt 0 ]; then quick+=(scripts); fi
+if [ -n "$PLAN_FULL" ] || [ "${#PLAN_TLA_SPECS[@]}" -gt 0 ]; then quick+=(specs); fi
+[ "${#PLAN_FUZZ_TARGETS[@]}" -eq 0 ] || quick+=(fuzz)
+[ -z "$PLAN_NEED_LINT" ] || quick+=(lint)
+[ -z "$PLAN_NEED_VULN" ] || quick+=(vulnerabilities)
+[ "${#PLAN_BENCH_MODULES[@]}" -eq 0 ] || quick+=(bench_tests)
+together ${quick[@]+"${quick[@]}"}
+
+if [ -n "$fast" ]; then
+	printf '\nbin/ci --fast: passed in %ds, without the race detector, Autobahn and the release build\n' "$SECONDS"
+	exit
 fi
 
+slow=()
+if [ -n "$PLAN_NEED_RACE" ] && [ "${#PLAN_PACKAGES[@]}" -gt 0 ]; then slow+=(race); fi
+[ -z "$PLAN_NEED_WS" ] || slow+=(autobahn)
+[ -z "$PLAN_NEED_RELEASE" ] || slow+=(release)
+together ${slow[@]+"${slow[@]}"}
+
 if [ -n "$changed" ]; then
-	printf '\nbin/ci --changed: passed\n'
+	printf '\nbin/ci --changed: passed in %ds\n' "$SECONDS"
 else
-	printf '\nbin/ci: passed\n'
+	printf '\nbin/ci: passed in %ds\n' "$SECONDS"
 fi
