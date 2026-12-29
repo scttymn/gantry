@@ -1,7 +1,19 @@
 FROM debian:trixie-slim AS toolchain
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git clang sqlite3 libwebp-dev libavif-dev libheif-dev libheif-plugin-libde265 libsodium-dev libcrypt-dev libcurl4-openssl-dev libssl-dev && rm -rf /var/lib/apt/lists/*
-RUN curl -fsSL https://blood-lang.org/install.sh | sh
-ENV PATH="/root/.blood/bin:/usr/local/bin:/usr/bin:/bin" BLOOD_DB="/tmp/blood-store"
+RUN set -eu; \
+    ver="0.0.26"; \
+    case "$(uname -m)" in x86_64|amd64) host=linux-x86_64 ;; aarch64|arm64) host=linux-arm64 ;; *) exit 1 ;; esac; \
+    archive="blood-$ver-$host.tar.gz"; \
+    base="https://github.com/anomalyco/blood/releases/download/v$ver"; \
+    tmp="$(mktemp -d)"; \
+    curl -fsSL --proto =https "$base/$archive" -o "$tmp/$archive"; \
+    curl -fsSL --proto =https "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"; \
+    (cd "$tmp" && grep "  $archive$" SHA256SUMS.txt > archive.sha256 && sha256sum -c archive.sha256); \
+    mkdir -p /root/.blood/bin; \
+    tar -xzf "$tmp/$archive" -C /root/.blood; \
+    ln -sf /root/.blood/blood /root/.blood/bin/blood; \
+    rm -rf "$tmp"
+ENV PATH="/root/.blood/bin:/root/.blood:/usr/local/bin:/usr/bin:/bin" BLOOD_DB="/tmp/blood-store"
 WORKDIR /app
 COPY workspace.blood package.lock ./
 COPY gantry/package.blood gantry/package.blood

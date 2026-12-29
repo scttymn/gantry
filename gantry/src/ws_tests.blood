@@ -67,5 +67,14 @@ test "ws hub broadcast_latest coalesces bursts to once per interval" {
             _ => false,
         }
         assert hub.stats().coalesced_updates == 2
+        assert hub.coalesced_count() == 1u64
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        assert hub.flush_coalesced() == 0u64
+        assert hub.coalesced_count() == 0u64
+
+        assert hub.broadcast_latest("game:1", "board", interval, std.bytes.of_str("state-4"))
+        assert hub.coalesced_count() == 1u64
+        hub.leave("viewer")
+        assert hub.coalesced_count() == 0u64
     }
 }

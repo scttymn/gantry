@@ -281,9 +281,27 @@ test "first-user setup, verified email change, social login, and api tokens" {
         let msgs2 = gantry.mail.inbox_messages()?
         assert msgs2[0].message.to == "admin@example.com"
 
-        let signer = gantry.sign.Signer.from_str("0123456789abcdef0123456789abcdef")?
-        let st = oauth_state(signer, "google", "/dashboard")
-        assert verify_oauth_state(signer, "google", st)? == "/dashboard"
+        let (st, browser_tok) = start_oauth_flow("google", "/dashboard")?
+        let wrong_browser = try {
+            let _ = finish_oauth_flow("google", st, "wrong-cookie")?
+            false
+        } catch {
+            Error.InvalidToken => true,
+            other => fail other,
+        }
+        assert wrong_browser
+        assert finish_oauth_flow("google", st, browser_tok)? == "/dashboard"
+        let replayed = try {
+            let _ = finish_oauth_flow("google", st, browser_tok)?
+            false
+        } catch {
+            Error.InvalidToken => true,
+            other => fail other,
+        }
+        assert replayed
+
+        let (st_evil, b_evil) = start_oauth_flow("google", "https://evil.example/steal")?
+        assert finish_oauth_flow("google", st_evil, b_evil)? == "/"
 
         let unverified = try {
             let _ = sign_in_social("google", "sub-1", "owner@example.com", false, true)?
@@ -294,8 +312,25 @@ test "first-user setup, verified email change, social login, and api tokens" {
         }
         assert unverified
 
-        let linked = sign_in_social("google", "sub-1", "owner@example.com", true, false)?
+        let linked = sign_in_social("google", "sub-1", "owner@example.com", true, false, "10.0.0.8", "OAuthBrowser", "bind-1")?
         assert linked.user.id == admin.id
+        assert linked.session.bound_to == "bind-1"
+        assert authenticate(linked.token, "bind-1")?.is_some()
+        assert authenticate(linked.token, "bind-other")?.is_none()
+
+        let zero_sess = Session { id: 0, user_id: admin.id, bound_to: "", created_at: 0, last_seen_at: 0 }
+        let zero_rejected = try {
+            let _ = confirm_email_change(code_cfg, zero_sess, "bogus", "123456", "1.1.1.1")?
+            false
+        } catch {
+            Error.NoSession => true,
+            other => fail other,
+        }
+        assert zero_rejected
+
+        let shown_user = std.text.show(admin)
+        assert !shown_user.contains("argon2id")
+        assert shown_user.contains("[FILTERED]")
 
         let (tok_rec, raw_tok) = create_api_token(admin.id, "CI deploy")?
         assert raw_tok.starts_with("gnt_")
@@ -335,5 +370,163 @@ test "legacy go bcrypt user verifies and auto-upgrades to argon2id on login" {
         let .Some(reloaded) = find_user_by_email("legacy@example.com")? else { assert false; return }
         assert reloaded.password_digest.starts_with("$$argon2id$$v=19$$")
         assert verify_password("a", reloaded.password_digest)
+    }
+}
+
+test "unproven password accounts cannot be pre-hijacked via social login or email codes" {
+    provide { std.sys.Clock.Test, std.sys.SystemStdio, gantry.native.Live, sql.sqlite.Memory, gantry.mail.Mailer.DbInbox } {
+        let _ = gantry.db.migrate(migrations(), "gantry_auth_migrations")?
+        std.sys.Clock.Test.advance(std.time.seconds(10_000))
+        let cfg = HashConfig.fast_test()
+        let code_cfg = EmailCodesConfig {
+            key: derive_code_key("", std.bytes.of_str("0123456789abcdef0123456789abcdef")),
+            from: "auth@example.com",
+            signup: true,
+        }
+
+        let attacker = create_user("victim@example.com", "attacker-chosen-password", "attacker-chosen-password", cfg)?
+        let (_, attacker_tok) = create_session(attacker.id, "9.9.9.9")?
+        let (_, attacker_api_tok) = create_api_token(attacker.id, "stolen-key")?
+        let _ = gantry.db.exec(
+            "INSERT INTO social_identities (user_id, provider, subject, email_address, created_at) VALUES ($1, 'github', 'gh-attacker', 'victim@example.com', 100)",
+            [sql.Val.Int(attacker.id)],
+        )?
+        assert authenticate(attacker_tok)?.is_some()
+        assert authenticate_api_token(attacker_api_tok)?.is_some()
+
+        let blocked_social = try {
+            let _ = sign_in_social("google", "sub-victim", "victim@example.com", true, false)?
+            false
+        } catch {
+            Error.UnverifiedEmail => true,
+            other => fail other,
+        }
+        assert blocked_social
+
+        let ch = request_login_code(code_cfg, "victim@example.com", "1.2.3.4")?
+        let msgs = gantry.mail.inbox_messages()?
+        let code = extract_6_digit(msgs[0].message.text)
+        let owner = verify_login_code(code_cfg, ch, code, "1.2.3.4")?
+        assert owner.id == attacker.id
+        assert owner.password_digest.is_empty()
+        assert authenticate(attacker_tok)?.is_none()
+        assert authenticate_api_token(attacker_api_tok)?.is_none()
+        let gh_rows = gantry.db.query_rows("SELECT COUNT(*) FROM social_identities WHERE user_id = $1", [sql.Val.Int(owner.id)])?
+        assert (gh_rows.items[0].vals[0].as_i64() ?? -1) == 0
+
+        let attacker_pw_dead = try {
+            let _ = sign_in_with_password("victim@example.com", "attacker-chosen-password", "9.9.9.9", "Test", "", cfg)?
+            false
+        } catch {
+            Error.InvalidCredentials => true,
+            other => fail other,
+        }
+        assert attacker_pw_dead
+
+        let linked_after_proof = sign_in_social("google", "sub-victim", "victim@example.com", true, false)?
+        assert linked_after_proof.user.id == owner.id
+
+        let (_, prev_api_tok) = create_api_token(owner.id, "owner-key")?
+        set_email(owner.id, "newvictim@example.com")?
+        let blocked_after_set = try {
+            let _ = sign_in_social("google", "sub-newvictim", "newvictim@example.com", true, false)?
+            false
+        } catch {
+            Error.UnverifiedEmail => true,
+            other => fail other,
+        }
+        assert blocked_after_set
+
+        let ch2 = request_login_code(code_cfg, "newvictim@example.com", "1.2.3.5")?
+        let msgs2 = gantry.mail.inbox_messages()?
+        let code2 = extract_6_digit(msgs2[0].message.text)
+        let _ = verify_login_code(code_cfg, ch2, code2, "1.2.3.5")?
+        assert authenticate(linked_after_proof.token)?.is_none()
+        assert authenticate_api_token(prev_api_tok)?.is_none()
+        let soc_after = gantry.db.query_rows("SELECT COUNT(*) FROM social_identities WHERE user_id = $1", [sql.Val.Int(owner.id)])?
+        assert (soc_after.items[0].vals[0].as_i64() ?? -1) == 0
+
+        let pw_user = create_user("resetter@example.com", "old-password-12345", "old-password-12345", cfg)?
+        let (_, reset_sess_tok) = create_session(pw_user.id, "9.9.9.9")?
+        let (_, reset_api_tok) = create_api_token(pw_user.id, "pre-reset-key")?
+        let _ = gantry.db.exec(
+            "INSERT INTO social_identities (user_id, provider, subject, email_address, created_at) VALUES ($1, 'github', 'gh-pre-reset', 'resetter@example.com', 100)",
+            [sql.Val.Int(pw_user.id)],
+        )?
+        let signer = gantry.sign.Signer.from_str("0123456789abcdef0123456789abcdef")?
+        let rtok = reset_token(signer, pw_user)
+        let reset_u = reset_password(signer, rtok, "new-password-12345", "new-password-12345", cfg)?
+        assert !reset_u.password_digest.is_empty()
+        assert authenticate(reset_sess_tok)?.is_none()
+        assert authenticate_api_token(reset_api_tok)?.is_none()
+        let reset_soc = gantry.db.query_rows("SELECT COUNT(*) FROM social_identities WHERE user_id = $1", [sql.Val.Int(pw_user.id)])?
+        assert (reset_soc.items[0].vals[0].as_i64() ?? -1) == 0
+
+        let ch3 = request_login_code(code_cfg, "resetter@example.com", "1.2.3.6")?
+        let msgs3 = gantry.mail.inbox_messages()?
+        let code3 = extract_6_digit(msgs3[0].message.text)
+        let after_code = verify_login_code(code_cfg, ch3, code3, "1.2.3.6")?
+        assert !after_code.password_digest.is_empty()
+        let still_pw = sign_in_with_password("resetter@example.com", "new-password-12345", "1.2.3.6", "Test", "", cfg)?
+        assert still_pw.user.id == pw_user.id
+
+        let swap_user = create_user("swap-old@example.com", "swap-password-12345", "swap-password-12345", cfg)?
+        let old_email_rtok = reset_token(signer, swap_user)
+        set_email(swap_user.id, "swap-victim@example.com")?
+        let old_rtok_invalid = try {
+            let _ = reset_password(signer, old_email_rtok, "attacker-new-pass-123", "attacker-new-pass-123", cfg)?
+            false
+        } catch {
+            Error.InvalidToken => true,
+            other => fail other,
+        }
+        assert old_rtok_invalid
+        let victim_still_unproved = try {
+            let _ = sign_in_social("google", "sub-swap-victim", "swap-victim@example.com", true, false)?
+            false
+        } catch {
+            Error.UnverifiedEmail => true,
+            other => fail other,
+        }
+        assert victim_still_unproved
+
+        let (st_p, b_p) = start_oauth_flow("google", "/home")?
+        let wrong_prov = try {
+            let _ = finish_oauth_flow("github", st_p, b_p)?
+            false
+        } catch {
+            Error.InvalidToken => true,
+            other => fail other,
+        }
+        assert wrong_prov
+        std.sys.Clock.Test.advance(std.time.seconds(CODE_VALIDITY_SECS + 5))
+        let exp_flow = try {
+            let _ = finish_oauth_flow("google", st_p, b_p)?
+            false
+        } catch {
+            Error.ExpiredToken => true,
+            other => fail other,
+        }
+        assert exp_flow
+    }
+}
+
+test "migrate_legacy_identities upgrades populated auth_identities lacking email_proved_at" {
+    provide { std.sys.Clock.Test, std.sys.SystemStdio, gantry.native.Live, sql.sqlite.Memory } {
+        let _ = gantry.db.exec("CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL)", [])?
+        let _ = gantry.db.exec(
+            "CREATE TABLE auth_identities (provider TEXT NOT NULL, subject TEXT NOT NULL, user_id INTEGER NOT NULL, email_address TEXT NOT NULL DEFAULT '', password_digest TEXT NOT NULL DEFAULT '', verified_at BIGINT NOT NULL DEFAULT 0, PRIMARY KEY (provider, subject))",
+            [],
+        )?
+        let _ = gantry.db.exec("CREATE TABLE sessions (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, token_digest TEXT NOT NULL UNIQUE, ip_address TEXT NOT NULL DEFAULT '', user_agent TEXT NOT NULL DEFAULT '', created_at BIGINT NOT NULL, last_seen_at BIGINT NOT NULL)", [])?
+        let _ = gantry.db.exec("INSERT INTO users (id, created_at, updated_at) VALUES (1, 100, 100), (2, 100, 100)", [])?
+        let _ = gantry.db.exec("INSERT INTO auth_identities (provider, subject, user_id, email_address, password_digest, verified_at) VALUES ('email', 'code@example.com', 1, 'code@example.com', '', 500)", [])?
+        let _ = gantry.db.exec("INSERT INTO auth_identities (provider, subject, user_id, email_address, password_digest, verified_at) VALUES ('email', 'pw@example.com', 2, 'pw@example.com', 'hash', 500)", [])?
+
+        migrate_legacy_identities()?
+
+        let rows = gantry.db.query_rows("SELECT user_id, email_proved_at FROM auth_identities ORDER BY user_id ASC", [])?
+        assert (rows.items[0].vals[1].as_i64() ?? 0) == 500
+        assert (rows.items[1].vals[1].as_i64() ?? -1) == 0
     }
 }

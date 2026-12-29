@@ -154,5 +154,7 @@ test "a file that is not a photo is always a download, whatever its name holds" 
             let .Some(answer) = st.serve(gantry.web.test_request("GET", path)?, path) else { assert false; return }
             assert (answer.header("Content-Disposition") ?? "").starts_with("attachment; filename=")
         }
+        let missing_req = gantry.web.test_request("GET", "/photos/nonexistent/320w-q80.webp", [("If-None-Match", "*")])?
+        assert st.serve_ready(missing_req, "/photos/nonexistent/320w-q80.webp").is_none()
     }
 }

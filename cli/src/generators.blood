@@ -69,6 +69,8 @@ priv fn pad4(v: i32) -> str {
     if n < 10u64 { "000$n" } else if n < 100u64 { "00$n" } else if n < 1000u64 { "0$n" } else { "$n" }
 }
 
+pub const BLOOD_VERSION: str = "0.0.26"
+
 pub const HOUSTON_RELEASE: str = "v0.5.12"
 
 pub const HOUSTON_SHA256SUMS: str = """
@@ -163,14 +165,23 @@ elif ! command -v houston >/dev/null 2>&1; then
   mkdir -p "$cache"
   if [ ! -x "$dest" ]; then
     command -v curl >/dev/null 2>&1 || die "curl is required to fetch houston $houston_version"
+    case $houston_base in
+      https://*) ;;
+      *) die "HOUSTON_RELEASE_BASE ($houston_base) must use https://" ;;
+    esac
     partial="$cache/.$kept.$$"
+    sums="$cache/.$kept.sums.$$"
     printf '%s\n' "bin/gantry: fetching houston $houston_version ($os/$arch)..." >&2
     curl -fsSL --proto =https --retry 3 --retry-delay 1 -o "$partial" "$houston_base/$houston_version/$remote" || { rm -f "$partial"; die "could not download houston $houston_version"; }
-    if [ -n "$houston_pins" ]; then
-      want=$(printf '%s\n' "$houston_pins" | sums_entry "$remote") || { rm -f "$partial"; die "no pinned checksum for $remote"; }
-      got=$(file_sha256 "$partial") || { rm -f "$partial"; die "could not hash $remote"; }
-      [ "$got" = "$want" ] || { rm -f "$partial"; die "$remote from $houston_version failed its checksum"; }
+    if [ -n "$houston_pins" ] && want=$(printf '%s\n' "$houston_pins" | sums_entry "$remote"); then
+      :
+    else
+      curl -fsSL --proto =https --retry 3 --retry-delay 1 -o "$sums" "$houston_base/$houston_version/SHA256SUMS" || { rm -f "$partial" "$sums"; die "no pinned checksum and could not download SHA256SUMS for houston $houston_version"; }
+      want=$(sums_entry "$remote" < "$sums") || { rm -f "$partial" "$sums"; die "SHA256SUMS for houston $houston_version has no entry for $remote"; }
+      rm -f "$sums"
     fi
+    got=$(file_sha256 "$partial") || { rm -f "$partial" "$sums"; die "could not hash $remote"; }
+    [ "$got" = "$want" ] || { rm -f "$partial" "$sums"; die "$remote from $houston_version failed its checksum"; }
     chmod 755 "$partial"
     mv -f "$partial" "$dest"
   fi
@@ -195,8 +206,20 @@ pub fn dockerfile_template(name: str, postgres: bool) -> str {
     """
 FROM debian:trixie-slim AS toolchain
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git clang $db_pkg libwebp-dev libavif-dev libheif-dev libheif-plugin-libde265 libsodium-dev libcrypt-dev libcurl4-openssl-dev libssl-dev && rm -rf /var/lib/apt/lists/*
-RUN curl -fsSL https://blood-lang.org/install.sh | sh
-ENV PATH="/root/.blood/bin:/usr/local/bin:/usr/bin:/bin"
+RUN set -eu; \\
+    ver="$BLOOD_VERSION"; \\
+    case "$$(uname -m)" in x86_64|amd64) host=linux-x86_64 ;; aarch64|arm64) host=linux-arm64 ;; *) exit 1 ;; esac; \\
+    archive="blood-$$ver-$$host.tar.gz"; \\
+    base="https://github.com/anomalyco/blood/releases/download/v$$ver"; \\
+    tmp="$$(mktemp -d)"; \\
+    curl -fsSL --proto =https "$$base/$$archive" -o "$$tmp/$$archive"; \\
+    curl -fsSL --proto =https "$$base/SHA256SUMS.txt" -o "$$tmp/SHA256SUMS.txt"; \\
+    (cd "$$tmp" && grep "  $$archive$$" SHA256SUMS.txt > archive.sha256 && sha256sum -c archive.sha256); \\
+    mkdir -p /root/.blood/bin; \\
+    tar -xzf "$$tmp/$$archive" -C /root/.blood; \\
+    ln -sf /root/.blood/blood /root/.blood/bin/blood; \\
+    rm -rf "$$tmp"
+ENV PATH="/root/.blood/bin:/root/.blood:/usr/local/bin:/usr/bin:/bin"
 WORKDIR /app
 
 FROM toolchain AS dev
@@ -237,7 +260,7 @@ pub fn compose_template(name: str, postgres: bool) -> str {
   db:
     image: postgres:17-alpine
     environment:
-      POSTGRES_PASSWORD: $${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_PASSWORD: $${POSTGRES_PASSWORD}
       POSTGRES_DB: $name
     volumes:
       - pgdata:/var/lib/postgresql/data
@@ -259,6 +282,9 @@ services:
       GANTRY_DEV_RELOAD: $${GANTRY_DEV_RELOAD:-true}
       SECRET_KEY: $${SECRET_KEY:-}
       SITE_URL: $${SITE_URL:-}
+      TRUSTED_PROXIES: $${TRUSTED_PROXIES:-}
+      TRUSTED_PROXY_NAMES: $${TRUSTED_PROXY_NAMES:-}
+      CLIENT_IP_HEADER: $${CLIENT_IP_HEADER:-}
 $db_env$db_dep    volumes:
       - .:/app
       - data:/data
@@ -311,13 +337,44 @@ pub fn generate_error_pages(root: str) -> Vec<str> needs { std.sys.Fs } fails { 
     written
 }
 
+pub fn is_valid_app_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 63u64 {
+        return false
+    }
+    let first = name.byte(0)
+    if !(first >= 'a' && first <= 'z') {
+        return false
+    }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
 pub fn scaffold_app(
     name: str,
     base_dir: str,
     postgres: bool = false,
     gantry_path: str = "../gantry",
 ) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    if !is_valid_app_name(name) {
+        fail std.sys.IoError { path: name.clone(), kind: std.sys.IoKind.Invalid }
+    }
     let root = std.path.join(base_dir, name)
+    if std.sys.Fs.exists(root)? {
+        let entries = try {
+            std.sys.Fs.list(root)?
+        } catch {
+            std.sys.IoError { .. } => fail std.sys.IoError { path: root.clone(), kind: std.sys.IoKind.Exists },
+        }
+        if !entries.is_empty() {
+            fail std.sys.IoError { path: root.clone(), kind: std.sys.IoKind.Exists }
+        }
+    }
     std.sys.Fs.make_dir_all(std.path.join(root, "src"))?
     std.sys.Fs.make_dir_all(std.path.join(root, "migrations"))?
     std.sys.Fs.make_dir_all(std.path.join(root, "test"))?
@@ -357,7 +414,18 @@ $pg_dep    ]
     } catch {
         std.os.Errno { code } => fail std.sys.IoError { path: ".env", kind: std.sys.IoKind.Other { code } },
     }
-    std.sys.write_text(std.path.join(root, ".env"), "SECRET_KEY=$secret\n")?
+    let env_content = if postgres {
+        let pg_raw = try {
+            std.sys.Random.bytes(16u64)?
+        } catch {
+            std.os.Errno { code } => fail std.sys.IoError { path: ".env", kind: std.sys.IoKind.Other { code } },
+        }
+        let pg_pass = std.enc.hex_str(pg_raw)
+        "SECRET_KEY=$secret\nPOSTGRES_PASSWORD=$pg_pass\n"
+    } else {
+        "SECRET_KEY=$secret\n"
+    }
+    std.sys.write_text(std.path.join(root, ".env"), env_content)?
 
     let config_src = """
 namespace $name
@@ -404,11 +472,15 @@ pub struct App {
     pub site: gantry.meta.Site
 }
 
-pub fn build_app(cfg: Config) -> App needs { std.sys.Random, std.sys.Fs } {
+pub fn build_app(
+    cfg: Config,
+    proxies: gantry.web.Proxies = gantry.web.Proxies {},
+) -> App needs { std.sys.Random, std.sys.Fs } {
     let assets = gantry.assets.Assets.new("/assets/")
     assets.register_text("site.css", "body{font-family:system-ui,sans-serif;max-width:44rem;margin:2rem auto;padding:0 1rem;line-height:1.6}")
     let css_hash = assets.csp_hash("site.css") ?? ""
     let rt = gantry.web.Router.new()
+    rt.proxies = proxies.clone()
     rt.security = gantry.web.Security { csp: gantry.web.content_security_policy("", css_hash) }
     if cfg.is_development() {
         rt.dev_timing = true
@@ -464,32 +536,66 @@ priv fn drop_cache_lock(move m: std.sync.Mutex<gantry.web.PageCache>) {
     let _ = std.sync.Mutex.into_inner(move m)
 }
 
-priv layer AppServer(app: App): http.App needs { std.sys.Clock, std.sys.Stdio, gantry.native.Native } {
+priv layer AppExchange(app: App): http.Exchange needs { std.sys.Clock, std.sys.Stdio, gantry.native.Native, http.SseHub, gantry.web.PeerIps } {
     let cache_lock: std.sync.Mutex<gantry.web.PageCache> = new_cache_lock()
     defer drop_cache_lock(move cache_lock)
 
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        app.router.register_http_routes(mut b)?
+        app.router.register_worker_routes(mut b, [])?
     }
 
-    fn handle(mut req: http.Request) -> http.Response {
-        let rx_copy = std.bytes.Bytes.new()
-        rx_copy.push_bytes(req.rx.view_of())
-        let owned = http.Request.from_wire(req.wire(), move rx_copy)
-        cache_lock.with { mut cache =>
-            handle_request(app, move owned, "127.0.0.1", mut cache)
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == gantry.web.ROUTE_DEV_RELOAD {
+            if app.router.dev_reload is .Some(rel) {
+                return rel.open_stream(meta.conn_id)
+            }
         }
+        let peer_ip = gantry.web.PeerIps.of(meta.conn_id.raw())
+        let owned = gantry.web.copy_request(req)
+        let resp = cache_lock.with { mut cache =>
+            handle_request(app, move owned, peer_ip, mut cache)
+        }
+        http.Outcome.Reply(move resp)
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        http.SseHub.unsubscribe_all(meta.conn_id)
+    }
+}
+
+priv layer AppWorker(app: App): http.WorkerHandler needs { std.sys.Clock, std.sys.Stdio, gantry.native.Native, gantry.web.PeerIps } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let peer_ip = gantry.web.PeerIps.of(meta.conn_id.raw())
+        let owned = gantry.web.take_request(mut req)
+        let no_cache = gantry.web.PageCache.new()
+        http.Outcome.Reply(handle_request(app, move owned, peer_ip, mut no_cache))
     }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, gantry.native.Live } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, gantry.native.Live } {
         let cfg = Config.from_env()
-        let app = build_app(cfg)
+        let proxies = try {
+            gantry.web.Proxies.from_env()?
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("$name: invalid proxy configuration: $${err}")
+                return 1u8
+            }
+        }
+        let app = build_app(cfg, proxies)
         let args = std.os.args()
         if !args.is_empty() && args[0] == "--routes" {
             let ok = try { std.sys.Stdio.write_out("$${app.router.routes_json()}\n")?; true } catch { std.sys.IoError { .. } => false }
             return if ok { 0u8 } else { 1u8 }
+        }
+        let watcher = try {
+            std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("$name: failed to open signal watcher: $${err}")
+                return 1u8
+            }
         }
         try {
             std.sys.Stdio.write_out("$name listening on $${cfg.addr} (env=$${cfg.env})\n")?
@@ -498,26 +604,46 @@ pub fn main() -> u8 {
                 std.sys.Stdio.eprintln("$name: failed to write startup banner ($${kind})")
             }
         }
-        provide { AppServer(app) } {
-            try {
-                gantry.web.serve_addr(cfg.addr)?
-                0u8
-            } catch {
-                std.sys.IoError { path, kind } => {
-                    std.sys.Stdio.eprintln("$name: server I/O error ($${kind}: $${path})")
-                    1u8
-                }
-                http.RouteConflict.Duplicate { .. }
-                | http.RouteConflict.AmbiguousParam { .. }
-                | http.RouteConflict.AmbiguousAffix { .. }
-                | http.RouteConflict.DuplicateRouteId { .. }
-                | http.RouteConflict.InvalidPattern { .. }
-                | http.RouteConflict.BacktrackLimitExceeded { .. } => {
-                    std.sys.Stdio.eprintln("$name: route conflict")
-                    1u8
+        let stop = std.sync.WaitFlag.new()
+        let ok = false
+        try {
+            provide {
+                http.SseHub.Memory(http.SseHubConfig {}),
+                gantry.web.PeerBook,
+                AppExchange(app),
+                AppWorker(app),
+            } {
+                scope {
+                    let serving = fork {
+                        try {
+                            gantry.web.serve_until(stop, cfg.addr)?
+                            stop.notify_all()
+                            true
+                        } catch {
+                            err => {
+                                std.sys.Stdio.eprintln("$name: server error: $${err}")
+                                stop.notify_all()
+                                false
+                            }
+                        }
+                    }
+                    gantry.web.stop_on_signals(watcher, stop)
+                    ok = std.tasks.Task.join_ok(move serving)
                 }
             }
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("$name: failed to start server: $${err}")
+                ok = false
+            }
         }
+        std.sync.WaitFlag.close(move stop)
+        try {
+            watcher.close()?
+        } catch {
+            err => std.sys.Stdio.eprintln("$name: failed to close signal watcher: $${err}")
+        }
+        if ok { 0u8 } else { 1u8 }
     }
 }
 """
@@ -527,7 +653,7 @@ pub fn main() -> u8 {
 namespace $name
 
 test "home page renders and routes match features" {
-    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, gantry.native.Live } {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, std.sys.Stdio.Null, gantry.native.Live } {
         let cfg = Config {
             env: "test",
             addr: "127.0.0.1:8080",

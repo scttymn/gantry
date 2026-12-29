@@ -140,7 +140,7 @@ priv layer PeerTrackingPoll(state: std.sync.Shared<std.sync.Mutex<PeerMap>>): st
 }
 
 pub fn serve_exchange_addr(addr: str, reuseport: bool = false) needs { http.Exchange, http.SseHub, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict } {
-    let (ip, port) = parse_listen_addr(addr)
+    let (ip, port) = parse_listen_addr(addr)?
     let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: ip, port, reuseport, drain_ms: 2_000u64 })?
     defer handle.release()
     provide { http.Ticker.None, http.WorkerLane.None, http.PipeLane.None } {
@@ -162,7 +162,7 @@ pub fn serve_exchange_addr_with_peers(
     peers: PeerTracker,
     reuseport: bool = false,
 ) needs { http.Exchange, http.SseHub, std.sys.Net, std.sys.Poll, std.sys.Clock, gantry.native.Native } fails { std.sys.IoError, http.RouteConflict } {
-    let (ip, port) = parse_listen_addr(addr)
+    let (ip, port) = parse_listen_addr(addr)?
     let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: ip, port, reuseport, drain_ms: 2_000u64 })?
     defer handle.release()
     run_bound_with_peers(move srv, peers)?
@@ -222,7 +222,11 @@ pub fn serve_until(
     addr: str,
     opts: ServeOptions = ServeOptions {},
 ) needs { http.Exchange, http.WorkerHandler, http.SseHub, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, gantry.native.Native, PeerIps } fails { ServeError } {
-    let (ip, port) = parse_listen_addr(addr)
+    let (ip, port) = try {
+        parse_listen_addr(addr)?
+    } catch {
+        e => fail ServeError.Io(e),
+    }
     let pool = try {
         http.WorkerPool.new(http.WorkerConfig {
             offload: http.OffloadOptions { max_in_flight: opts.waiting },

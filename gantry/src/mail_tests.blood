@@ -195,6 +195,68 @@ test "mailer smtp delivers real RFC-5322 email over TCP via libcurl" {
 
 test "an address can't smuggle another header into a mail" {
     assert is_valid_address("Valley Built <info@example.com>")
+    assert is_valid_address("\"Doe, Jane\" <jane@example.com>")
     assert !is_valid_address("Name <a@example.com>\r\nBcc: b@example.com")
     assert !is_valid_address("Name\nBcc: b@example.com <a@example.com>")
+    assert !is_valid_address("Name <a@example.com>\0extra")
+    assert !is_valid_address("Name <a@example.com>, <evil@example.com>")
+    assert !is_valid_address("Name <a@example.com> trailing")
+
+    let cfg = Config {
+        driver: Driver.Smtp,
+        from: "noreply@example.com",
+        host: "smtp.example.com",
+        username: "mailer",
+        password: "super-secret-smtp-password",
+    }
+    let shown = std.text.show(cfg)
+    assert !shown.contains("super-secret-smtp-password")
+    assert shown.contains("[FILTERED]")
+
+    let raw = format_raw(
+        Message {
+            from: "noreply@example.com",
+            to: "user@example.com",
+            subject: "Boundary test",
+            text: "contains --gantry-alt-boundary inside text",
+            html: "<p>hello</p>",
+        },
+        std.time.Timestamp { ns: 0 },
+    )
+    assert raw.contains("boundary=\"gantry-alt-boundary-1\"")
+}
+
+test "dev inbox requires development mode and a non-empty local host" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Null, sql.sqlite.Memory, gantry.native.Live } {
+        let rt = gantry.web.Router.new()
+        rt.get("/dev/inbox", 1u32)
+        let cache = gantry.web.PageCache.new()
+
+        let r_prod = gantry.web.test_request("GET", "/dev/inbox", [("Host", "localhost")])?
+        let resp_prod = rt.dispatch(move r_prod, "127.0.0.1", .None, mut cache) { _id, mut ctx =>
+            .Ok(handle_inbox_request(ctx, "/dev/inbox", false))
+        }
+        assert resp_prod.status == 404u16
+
+        let r_empty = gantry.web.test_request("GET", "/dev/inbox", [("Host", "localhost")])?
+        let resp_empty = rt.dispatch(move r_empty, "127.0.0.1", .None, mut cache) { _id, mut ctx =>
+            ctx.host = ""
+            .Ok(handle_inbox_request(ctx, "/dev/inbox", true))
+        }
+        assert resp_empty.status == 404u16
+
+        let r_ext = gantry.web.test_request("GET", "/dev/inbox", [("Host", "evil.example.com")])?
+        let resp_ext = rt.dispatch(move r_ext, "127.0.0.1", .None, mut cache) { _id, mut ctx =>
+            .Ok(handle_inbox_request(ctx, "/dev/inbox", true))
+        }
+        assert resp_ext.status == 404u16
+
+        for local_host in ["localhost", "app.localhost:8080", "127.0.0.1:3000", "[::1]:8080"] {
+            let r_ok = gantry.web.test_request("GET", "/dev/inbox", [("Host", local_host.clone())])?
+            let resp_ok = rt.dispatch(move r_ok, "127.0.0.1", .None, mut cache) { _id, mut ctx =>
+                .Ok(handle_inbox_request(ctx, "/dev/inbox", true))
+            }
+            assert resp_ok.status == 200u16
+        }
+    }
 }

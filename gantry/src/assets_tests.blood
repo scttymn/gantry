@@ -27,6 +27,12 @@ test "assets fingerprints files, pre-gzips, serves immutable 200 and 304, and ge
     im.pin("app", a.path("app.js") ?? "")
     assert im.tag().into_str().contains("type=\"importmap\"")
     assert im.csp_hash().starts_with("'sha256-")
+
+    let im_esc = ImportMap.new()
+    im_esc.pin("x", "/assets/</script><script>.js")
+    assert !im_esc.json().contains("</script>")
+    assert !im_esc.tag().into_str().contains("</script><script>")
+    assert im_esc.csp_hash() == csp_sha256(std.bytes.of_str(im_esc.json()))
 }
 
 priv fn text_bytes(s: str) -> Vec<u8> {

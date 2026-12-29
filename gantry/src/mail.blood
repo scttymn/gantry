@@ -28,7 +28,7 @@ pub enum TlsMode {
     None
 }
 
-@derive(Eq, Show)
+@derive(Eq)
 pub struct Config {
     pub driver: Driver = Driver.Disabled
     pub from: str = ""
@@ -38,6 +38,26 @@ pub struct Config {
     pub password: str = ""
     pub tls: TlsMode = TlsMode.Mandatory
     pub inbox_path: str = ""
+}
+
+impl std.Show for Config {
+    fn show(c: Config, mut s: str) {
+        s.push("Config { driver: ")
+        s.push(std.text.show(c.driver))
+        s.push(", from: \"")
+        s.push(c.from)
+        s.push("\", host: \"")
+        s.push(c.host)
+        s.push("\", port: ")
+        std.text.push_u64(mut s, c.port.to_u64())
+        s.push(", username: \"")
+        s.push(c.username)
+        s.push("\", password: \"")
+        s.push(if c.password.is_empty() { "" } else { "[FILTERED]" })
+        s.push("\", tls: ")
+        s.push(std.text.show(c.tls))
+        s.push(" }")
+    }
 }
 
 pub fn extract_bare_email(addr: str) -> str {
@@ -53,10 +73,37 @@ pub fn extract_bare_email(addr: str) -> str {
 }
 
 pub fn is_valid_address(addr: str) -> bool {
-    if addr.contains("\r") || addr.contains("\n") { return false }
+    let lt_count: u64 = 0u64
+    let gt_count: u64 = 0u64
+    let lt_pos: u64 = 0u64
+    let gt_pos: u64 = 0u64
+    for i in 0..addr.len() {
+        let b = addr.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            return false
+        }
+        if b == '<' {
+            lt_count += 1u64
+            lt_pos = i
+        } else if b == '>' {
+            gt_count += 1u64
+            gt_pos = i
+        }
+    }
+    if lt_count != gt_count || lt_count > 1u64 {
+        return false
+    }
+    if lt_count == 1u64 {
+        if gt_pos <= lt_pos {
+            return false
+        }
+        if !addr[(gt_pos + 1u64)..addr.len()].trim().is_empty() {
+            return false
+        }
+    }
     let bare = extract_bare_email(addr)
     if bare.len() < 3u64 || bare.len() > 254u64 { return false }
-    if bare.contains(" ") || bare.contains("\t") { return false }
+    if bare.contains(" ") || bare.contains("\t") || bare.contains(",") || bare.contains("<") || bare.contains(">") { return false }
     let at_opt: Option<u64> = try { .Some(bare.find("@")?) } catch { NotFound { .. } => .None }
     let .Some(at) = at_opt else { return false }
     if at == 0u64 || at + 1u64 >= bare.len() { return false }
@@ -285,6 +332,16 @@ pub fn Message.summary(m: Message) -> str {
     "to ${m.to}: \"${m.subject}\""
 }
 
+priv fn pick_mime_boundary(text: str, html_body: str) -> str {
+    let cand = "gantry-alt-boundary"
+    let n: u64 = 1u64
+    while text.contains(cand) || html_body.contains(cand) {
+        cand = "gantry-alt-boundary-$n"
+        n += 1u64
+    }
+    cand
+}
+
 pub fn format_raw(m: Message, at: std.time.Timestamp) -> str {
     let b = std.bytes.Bytes.new()
     b.push_str("From: ${m.from}\r\n")
@@ -299,7 +356,7 @@ pub fn format_raw(m: Message, at: std.time.Timestamp) -> str {
         push_crlf_body(mut b, m.text)
         b.push_str("\r\n")
     } else {
-        let boundary = "gantry-alt-boundary"
+        let boundary = pick_mime_boundary(m.text, m.html)
         b.push_str("MIME-Version: 1.0\r\n")
         b.push_str("Content-Type: multipart/alternative; boundary=\"$boundary\"\r\n\r\n")
         b.push_str("--$boundary\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n")
@@ -899,7 +956,10 @@ priv fn is_local_inbox_host(raw_host: str) -> bool {
     } else {
         let col: Option<u64> = try { .Some(h.find(":")?) } catch { NotFound { .. } => .None }
         match col {
-            .Some(idx) => h[0..idx].clone(),
+            .Some(idx) => {
+                let second: Option<u64> = try { .Some(h.find_from(":", idx + 1u64)?) } catch { NotFound { .. } => .None }
+                if second.is_none() { h[0..idx].clone() } else { h }
+            }
             .None => h,
         }
     }
@@ -908,7 +968,6 @@ priv fn is_local_inbox_host(raw_host: str) -> bool {
         || clean.ends_with(".localhost")
         || clean == "127.0.0.1"
         || clean == "::1"
-        || clean.is_empty()
 }
 
 priv fn strip_tag_block(src: str, tag: str) -> str {
@@ -934,7 +993,7 @@ priv fn strip_tag_block(src: str, tag: str) -> str {
     out.to_str() ?? src.clone()
 }
 
-pub fn sanitize_email_html(source: str) -> str {
+priv fn sanitize_email_html(source: str) -> str {
     let s = strip_tag_block(source, "script")
     s = strip_tag_block(s, "iframe")
     s = strip_tag_block(s, "object")

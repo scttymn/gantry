@@ -29,15 +29,53 @@ test "cli scaffold_app writes complete houston + blood gantry app layout in memf
         assert compose.contains("x-houston:")
         assert compose.contains("health: /up")
         assert compose.contains("postgres:17-alpine")
+        assert !compose.contains(":-postgres")
+        assert compose.contains("TRUSTED_PROXIES:")
+
+        let env_txt = std.sys.Fs.read_text("/apps/shop/.env")?
+        assert env_txt.contains("SECRET_KEY=")
+        assert env_txt.contains("POSTGRES_PASSWORD=")
+
+        let main_txt = std.sys.Fs.read_text("/apps/shop/src/main.blood")?
+        assert main_txt.contains("gantry.web.PeerBook")
+        assert main_txt.contains("gantry.web.serve_until")
+        assert !main_txt.contains("\"127.0.0.1\"")
+
+        let binstub = std.sys.Fs.read_text("/apps/shop/bin/gantry")?
+        assert binstub.contains("SHA256SUMS")
+        assert binstub.contains("must use https://")
 
         let df = std.sys.Fs.read_text("/apps/shop/Dockerfile")?
         assert df.contains("bin/gantry") && df.contains("watch")
+        assert df.contains("SHA256SUMS.txt")
+        assert !df.contains("install.sh | sh")
 
         let meta = parse_package_meta("/apps/shop")
         assert meta == .Some(AppMeta { name: "shop", entry: "shop.main" })
 
         let check_rep = gantry.devcheck.check_dir("/apps/shop")
         assert !check_rep.strict_failed()
+
+        let overwrite_blocked = try {
+            let _ = scaffold_app("shop", "/apps", true)?
+            false
+        } catch {
+            std.sys.IoError { kind: std.sys.IoKind.Exists, .. } => true,
+            other => fail other,
+        }
+        assert overwrite_blocked
+        assert std.sys.Fs.read_text("/apps/shop/.env")? == env_txt
+
+        for bad_name in ["", "../evil", "MyApp", "bad-name", "123app"] {
+            let bad_rejected = try {
+                let _ = scaffold_app(bad_name, "/apps", false)?
+                false
+            } catch {
+                std.sys.IoError { kind: std.sys.IoKind.Invalid, .. } => true,
+                other => fail other,
+            }
+            assert bad_rejected
+        }
     }
 }
 

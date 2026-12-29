@@ -168,6 +168,7 @@ test "model validations, opening hours, google maps parsing, and rich html sanit
     assert hrs[1].closes == "11:00"
 
     assert !password_errors("weak", "weak").is_empty()
+    assert !password_errors("Passw0rd!", "Passw0rd!").is_empty()
     assert password_errors("StrongPass1!", "StrongPass1!").is_empty()
     assert !password_errors("StrongPass1!", "Mismatch1!").is_empty()
 
@@ -486,8 +487,8 @@ test "admin auth guard, full CMS CRUD, multipart photo upload and serving, site 
 
         let r_user_new = dispatch_test(app, form_req("POST", "/admin/users", [
             ("user[email_address]", "coach@valleybuiltcrossfit.localhost"),
-            ("user[password]", "CoachPass1!"),
-            ("user[password_confirmation]", "CoachPass1!"),
+            ("user[password]", "CoachPass12!"),
+            ("user[password_confirmation]", "CoachPass12!"),
         ], [("Cookie", cookie.clone())])?, mut cache)
         assert r_user_new.status == 303u16
         assert list_users()?.len() == 2u64
@@ -572,5 +573,48 @@ test "database read failure returns 500 rather than empty or not found" {
         assert r_home.status == 500u16
         let r_bad_date = dispatch_test(app, gantry.web.test_request("GET", "/wod?date=not-a-date", [])?, mut cache)
         assert r_bad_date.status == 400u16
+    }
+}
+
+test "password reset form rejects 7-11 char passwords with redirect and accepts 12+ char passwords" {
+    provide {
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        std.sys.SystemStdio,
+        gantry.native.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        PushPressNotebook,
+        std.sys.MemFs,
+        sql.sqlite.Memory,
+        http.Client.Stub(http.ClientStubConfig {}),
+        gantry.mail.Mailer.DbInbox,
+    } {
+        let app = make_test_app()?
+        let cache = gantry.web.PageCache.new()
+        let user = gantry.auth.create_user_direct("coach@valleybuilt.test", "InitialPass1!", app.hash_cfg)?
+        let tok = gantry.auth.reset_token(app.signer, user)
+
+        let short_req = gantry.web.test_request(
+            "POST",
+            "/passwords/$tok",
+            [("Content-Type", "application/x-www-form-urlencoded")],
+            "_method=PATCH&password=Passw0rd%21&password_confirmation=Passw0rd%21",
+        )?
+        let short_resp = dispatch_test(app, move short_req, mut cache)
+        assert short_resp.status == 303u16
+        assert short_resp.header("Location") == .Some("/passwords/$tok/edit")
+
+        let ok_req = gantry.web.test_request(
+            "POST",
+            "/passwords/$tok",
+            [("Content-Type", "application/x-www-form-urlencoded")],
+            "_method=PATCH&password=StrongPass1%21&password_confirmation=StrongPass1%21",
+        )?
+        let ok_resp = dispatch_test(app, move ok_req, mut cache)
+        assert ok_resp.status == 303u16
+        assert ok_resp.header("Location") == .Some("/login")
+
+        let signed = gantry.auth.sign_in_with_password("coach@valleybuilt.test", "StrongPass1!", "127.0.0.1", "Test", "", app.hash_cfg)?
+        assert signed.user.id == user.id
     }
 }

@@ -28,6 +28,8 @@ pub struct JobRecord {
     pub crashes: i64
     pub state: str
     pub limit_key: str
+    pub limit_max: i64 = 0
+    pub limit_ttl: i64 = 0
     pub claimed_by: str
     pub error: str
 }
@@ -49,6 +51,8 @@ CREATE TABLE IF NOT EXISTS gantry_jobs (
     crashes INTEGER NOT NULL DEFAULT 0,
     state TEXT NOT NULL DEFAULT 'ready',
     limit_key TEXT NOT NULL DEFAULT '',
+    limit_max INTEGER NOT NULL DEFAULT 0,
+    limit_ttl INTEGER NOT NULL DEFAULT 0,
     claimed_by TEXT NOT NULL DEFAULT '',
     claimed_at BIGINT,
     finished_at BIGINT,
@@ -91,11 +95,22 @@ pub fn migrate(migrations_table: str = "gantry_jobs_migrations") needs { sql.Db,
 priv fn adopt_older_tables() needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { gantry.db.Error } {
     let cols = gantry.db.query_rows("PRAGMA table_info(gantry_jobs)", [])?
     let has_crashes = false
+    let has_limit_max = false
+    let has_limit_ttl = false
     for rec in cols.items {
-        if gantry.db.val_str(rec.vals[1]) == "crashes" { has_crashes = true }
+        let cname = gantry.db.val_str(rec.vals[1])
+        if cname == "crashes" { has_crashes = true }
+        if cname == "limit_max" { has_limit_max = true }
+        if cname == "limit_ttl" { has_limit_ttl = true }
     }
     if !has_crashes {
         let _ = gantry.db.exec("ALTER TABLE gantry_jobs ADD COLUMN crashes INTEGER NOT NULL DEFAULT 0", [])?
+    }
+    if !has_limit_max {
+        let _ = gantry.db.exec("ALTER TABLE gantry_jobs ADD COLUMN limit_max INTEGER NOT NULL DEFAULT 0", [])?
+    }
+    if !has_limit_ttl {
+        let _ = gantry.db.exec("ALTER TABLE gantry_jobs ADD COLUMN limit_ttl INTEGER NOT NULL DEFAULT 0", [])?
     }
     let now_s = wall_secs()
     gantry.db.tx_write { tx_id =>
@@ -123,6 +138,52 @@ pub struct EnqueueOpts {
     pub priority: i64 = 0
     pub delay_secs: i64 = 0
     pub limit_key: str = ""
+    pub limit_max: i64 = 0
+    pub limit_ttl_secs: i64 = 0
+}
+
+priv fn insert_job_row(
+    tx_id: u64,
+    queue: str,
+    name: str,
+    args_json: str,
+    priority: i64,
+    run_at: i64,
+    limit_key: str,
+    limit_max: i64,
+    limit_ttl: i64,
+    now_s: i64,
+) -> Option<i64> needs { sql.Db } fails { gantry.db.Error } {
+    let params: Vec<sql.Val> = [
+        sql.Val.Text(queue.clone()),
+        sql.Val.Text(name.clone()),
+        sql.Val.Text(args_json.clone()),
+        sql.Val.Int(priority),
+        sql.Val.Int(run_at),
+        sql.Val.Text(limit_key.clone()),
+        sql.Val.Int(limit_max),
+        sql.Val.Int(limit_ttl),
+        sql.Val.Int(now_s),
+    ]
+    match gantry.db.engine() {
+        .Postgres => {
+            let rows = gantry.db.tx_query_rows_id(
+                tx_id,
+                "INSERT INTO gantry_jobs (queue, name, args, priority, run_at, state, limit_key, limit_max, limit_ttl, created_at) VALUES ($1, $2, $3, $4, $5, 'ready', $6, $7, $8, $9) RETURNING id",
+                params,
+            )?
+            if rows.items.is_empty() { .None } else { rows.items[0].vals[0].as_i64() }
+        }
+        .Sqlite => {
+            let _ = gantry.db.tx_exec_id(
+                tx_id,
+                "INSERT INTO gantry_jobs (queue, name, args, priority, run_at, state, limit_key, limit_max, limit_ttl, created_at) VALUES ($1, $2, $3, $4, $5, 'ready', $6, $7, $8, $9)",
+                params,
+            )?
+            let rows = gantry.db.tx_query_rows_id(tx_id, "SELECT last_insert_rowid()", [])?
+            if rows.items.is_empty() { .None } else { rows.items[0].vals[0].as_i64() }
+        }
+    }
 }
 
 pub fn enqueue(
@@ -133,23 +194,10 @@ pub fn enqueue(
     let now_s = std.sys.Clock.wall().ns / 1_000_000_000
     let run_at = now_s + opts.delay_secs
     let q = if opts.queue.is_empty() { "default" } else { opts.queue.clone() }
+    let ttl = if opts.limit_ttl_secs > 0 { opts.limit_ttl_secs } else { 0 }
     try {
         gantry.db.tx_write { tx_id =>
-            let _ = gantry.db.tx_exec_id(
-                tx_id,
-                "INSERT INTO gantry_jobs (queue, name, args, priority, run_at, state, limit_key, created_at) VALUES ($1, $2, $3, $4, $5, 'ready', $6, $7)",
-                [
-                    sql.Val.Text(q.clone()),
-                    sql.Val.Text(name.clone()),
-                    sql.Val.Text(args_json.clone()),
-                    sql.Val.Int(opts.priority),
-                    sql.Val.Int(run_at),
-                    sql.Val.Text(opts.limit_key.clone()),
-                    sql.Val.Int(now_s),
-                ],
-            )?
-            let rows = gantry.db.tx_query_rows_id(tx_id, "SELECT MAX(id) FROM gantry_jobs", [])?
-            if !rows.items.is_empty() { rows.items[0].vals[0].as_i64() ?? 0 } else { 0 }
+            insert_job_row(tx_id, q, name, args_json, opts.priority, run_at, opts.limit_key, opts.limit_max, ttl, now_s)? ?? 0
         }?
     } catch {
         e => fail Error.Db(e),
@@ -160,6 +208,9 @@ pub struct OnceOpts {
     pub queue: str = "default"
     pub max_pending: i64 = 0
     pub not_within_secs: i64 = 0
+    pub limit_key: str = ""
+    pub limit_max: i64 = 0
+    pub limit_ttl_secs: i64 = 0
 }
 
 pub fn enqueue_once(
@@ -168,6 +219,7 @@ pub fn enqueue_once(
     opts: OnceOpts = OnceOpts {},
 ) -> Option<i64> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { Error } {
     let now_s = wall_secs()
+    let ttl = if opts.limit_ttl_secs > 0 { opts.limit_ttl_secs } else { 0 }
     try {
         gantry.db.tx_write { tx_id =>
             let same = gantry.db.tx_query_rows_id(
@@ -188,7 +240,7 @@ pub fn enqueue_once(
                     return .None
                 }
             }
-            insert_ready(tx_id, name, args_json, opts.queue, now_s)?
+            insert_job_row(tx_id, opts.queue, name, args_json, 0, now_s, opts.limit_key, opts.limit_max, ttl, now_s)?
         }?
     } catch {
         e => fail Error.Db(e),
@@ -196,13 +248,7 @@ pub fn enqueue_once(
 }
 
 priv fn insert_ready(tx_id: u64, name: str, args_json: str, queue: str, now_s: i64) -> Option<i64> needs { sql.Db } fails { gantry.db.Error } {
-    let _ = gantry.db.tx_exec_id(
-        tx_id,
-        "INSERT INTO gantry_jobs (queue, name, args, priority, run_at, state, created_at) VALUES ($1, $2, $3, 0, $4, 'ready', $4)",
-        [sql.Val.Text(queue.clone()), sql.Val.Text(name.clone()), sql.Val.Text(args_json.clone()), sql.Val.Int(now_s)],
-    )?
-    let rows = gantry.db.tx_query_rows_id(tx_id, "SELECT MAX(id) FROM gantry_jobs", [])?
-    if rows.items.is_empty() { .None } else { rows.items[0].vals[0].as_i64() }
+    insert_job_row(tx_id, queue, name, args_json, 0, now_s, "", 0, 0, now_s)?
 }
 
 pub fn heartbeat(proc_id: str) needs { sql.Db, std.sys.Clock } fails { Error } {
@@ -226,25 +272,63 @@ pub fn claim_next(
     let now_s = std.sys.Clock.wall().ns / 1_000_000_000
     try {
         gantry.db.tx_write { tx_id =>
-            let rows = gantry.db.tx_query_rows_id(
-                tx_id,
-                "SELECT id, queue, name, args, priority, run_at, attempts, crashes, state, limit_key, claimed_by, error FROM gantry_jobs AS j WHERE queue = $1 AND state = 'ready' AND run_at <= $2 AND ($3 <= 0 OR limit_key = '' OR (SELECT COUNT(*) FROM gantry_jobs AS held WHERE held.state = 'claimed' AND held.limit_key = j.limit_key AND held.claimed_at > $4) < $3) ORDER BY priority ASC, run_at ASC, id ASC LIMIT 8",
-                [sql.Val.Text(queue.clone()), sql.Val.Int(now_s), sql.Val.Int(concurrency_limit), sql.Val.Int(now_s - limit_ttl_secs)],
-            )?
-            for rec in rows.items {
-                let job = record_from_row(rec)
-                let changed = gantry.db.tx_exec_id(
+            let held_cache = Map.new<str, i64>()
+            let offset: i64 = 0
+            while true {
+                let rows = gantry.db.tx_query_rows_id(
                     tx_id,
-                    "UPDATE gantry_jobs SET state = 'claimed', claimed_by = $1, claimed_at = $2 WHERE id = $3 AND state = 'ready'",
-                    [sql.Val.Text(proc_id.clone()), sql.Val.Int(now_s), sql.Val.Int(job.id)],
+                    "SELECT id, queue, name, args, priority, run_at, attempts, crashes, state, limit_key, limit_max, limit_ttl, claimed_by, error FROM gantry_jobs WHERE queue = $1 AND state = 'ready' AND run_at <= $2 ORDER BY priority ASC, run_at ASC, id ASC LIMIT 64 OFFSET $3",
+                    [sql.Val.Text(queue.clone()), sql.Val.Int(now_s), sql.Val.Int(offset)],
                 )?
-                if changed == 1 {
-                    return .Some(JobRecord {
-                        state: "claimed",
-                        claimed_by: proc_id.clone(),
-                        ..job
-                    })
+                if rows.items.is_empty() {
+                    return .None
                 }
+                for rec in rows.items {
+                    let job = record_from_row(rec)
+                    if !job.limit_key.is_empty() {
+                        let eff_max = if job.limit_max > 0 {
+                            job.limit_max
+                        } else if concurrency_limit > 0 {
+                            concurrency_limit
+                        } else {
+                            1
+                        }
+                        let eff_ttl = if job.limit_ttl > 0 { job.limit_ttl } else { limit_ttl_secs }
+                        let cache_key = "${job.limit_key}\0$eff_ttl"
+                        let held = match held_cache.lookup(cache_key) {
+                            .Some(cached) => cached,
+                            .None => {
+                                let held_rows = gantry.db.tx_query_rows_id(
+                                    tx_id,
+                                    "SELECT COUNT(*) FROM gantry_jobs WHERE state = 'claimed' AND limit_key = $1 AND claimed_at > $2",
+                                    [sql.Val.Text(job.limit_key.clone()), sql.Val.Int(now_s - eff_ttl)],
+                                )?
+                                let cnt = if !held_rows.items.is_empty() { held_rows.items[0].vals[0].as_i64() ?? 0 } else { 0 }
+                                held_cache.insert(move cache_key, cnt)
+                                cnt
+                            }
+                        }
+                        if held >= eff_max {
+                            continue
+                        }
+                    }
+                    let changed = gantry.db.tx_exec_id(
+                        tx_id,
+                        "UPDATE gantry_jobs SET state = 'claimed', claimed_by = $1, claimed_at = $2 WHERE id = $3 AND state = 'ready'",
+                        [sql.Val.Text(proc_id.clone()), sql.Val.Int(now_s), sql.Val.Int(job.id)],
+                    )?
+                    if changed == 1 {
+                        return .Some(JobRecord {
+                            state: "claimed",
+                            claimed_by: proc_id.clone(),
+                            ..job
+                        })
+                    }
+                }
+                if rows.items.len() < 64u64 {
+                    return .None
+                }
+                offset += 64
             }
             .None
         }?
@@ -412,7 +496,7 @@ pub fn tick_recurring(
 pub fn find_job(id: i64) -> Option<JobRecord> needs { sql.Db } fails { Error } {
     let rows = try {
         gantry.db.query_rows(
-            "SELECT id, queue, name, args, priority, run_at, attempts, crashes, state, limit_key, claimed_by, error FROM gantry_jobs WHERE id = $1",
+            "SELECT id, queue, name, args, priority, run_at, attempts, crashes, state, limit_key, limit_max, limit_ttl, claimed_by, error FROM gantry_jobs WHERE id = $1",
             [sql.Val.Int(id)],
         )?
     } catch {
@@ -567,7 +651,9 @@ priv fn record_from_row(rec: sql.Record) -> JobRecord {
         crashes: rec.vals[7].as_i64() ?? 0,
         state: gantry.db.val_str(rec.vals[8]),
         limit_key: gantry.db.val_str(rec.vals[9]),
-        claimed_by: gantry.db.val_str(rec.vals[10]),
-        error: gantry.db.val_str(rec.vals[11]),
+        limit_max: rec.vals[10].as_i64() ?? 0,
+        limit_ttl: rec.vals[11].as_i64() ?? 0,
+        claimed_by: gantry.db.val_str(rec.vals[12]),
+        error: gantry.db.val_str(rec.vals[13]),
     }
 }

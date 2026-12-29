@@ -65,6 +65,7 @@ pub struct App {
     pub live: gantry.live.Hub
     pub site: gantry.meta.Site
     pub hash_cfg: gantry.auth.HashConfig
+    pub dev_mode: bool = false
 }
 
 pub fn post_migrations() -> Vec<gantry.db.MigrationSource> {
@@ -162,7 +163,7 @@ pub fn build_app_with_signer(
         url: "https://blog.example.com",
     }
     let hash_cfg = if fast_hash { gantry.auth.HashConfig.fast_test() } else { gantry.auth.HashConfig {} }
-    App { router: move rt, signer, assets: move assets, live: move live, site, hash_cfg }
+    App { router: move rt, signer, assets: move assets, live: move live, site, hash_cfg, dev_mode }
 }
 
 priv fn list_posts() -> Vec<Post> needs { sql.Db, std.sys.Stdio } fails { gantry.web.Error } {
@@ -259,7 +260,7 @@ priv fn dispatch_route(
     mut ctx: gantry.web.Context,
 ) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.SseHub, gantry.native.Native } fails { gantry.web.Error } {
     match route_id {
-        ROUTE_HOME | ROUTE_POSTS_INDEX => {
+        ROUTE_HOME => {
             let posts = list_posts()?
             let count_label = gantry.text.count(posts.len().to_i64(), "post")
             let content = html.build { mut b =>
@@ -271,11 +272,21 @@ priv fn dispatch_route(
                 }
                 b.close("ul")
             }
-            let flash: Option<gantry.web.FlashMessage> = if route_id == ROUTE_POSTS_INDEX {
-                ctx.take_flash(app.signer)
-            } else {
-                .None
+            ctx.html(200u16, render_layout(app, "Posts", ctx.path, .None, move content))
+        }
+        ROUTE_POSTS_INDEX => {
+            let posts = list_posts()?
+            let count_label = gantry.text.count(posts.len().to_i64(), "post")
+            let content = html.build { mut b =>
+                b.element("h1", [], "Gantry Blood Blog")
+                b.element("p", [], count_label)
+                b.open("ul", [("id", "posts")])
+                for p in posts {
+                    b.html(render_post_item(p))
+                }
+                b.close("ul")
             }
+            let flash = ctx.take_flash(app.signer)
             ctx.html(200u16, render_layout(app, "Posts", ctx.path, flash, move content))
         }
         ROUTE_POSTS_NEW => {
@@ -454,15 +465,7 @@ priv fn dispatch_route(
                 .with_header("X-Accel-Buffering", "no")
         }
         ROUTE_INBOX => {
-            let msgs = try {
-                gantry.mail.inbox_messages()?
-            } catch {
-                err => {
-                    std.sys.Stdio.eprintln("blog.inbox: failed to read inbox: $err")
-                    fail gantry.web.Error.Internal { message: "inbox error" }
-                }
-            }
-            ctx.html(200u16, gantry.mail.inbox_html(msgs))
+            gantry.mail.handle_inbox_request(ctx, "/dev/inbox", app.dev_mode)
         }
         ROUTE_ROUTES_JSON => {
             http.Response.text(200u16, app.router.routes_json()).with_content_type("application/json; charset=utf-8")

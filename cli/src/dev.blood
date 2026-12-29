@@ -192,11 +192,7 @@ pub fn run_watch(
             }
         }
     }
-    let app_name = match parse_package_meta(root) {
-        .Some(m) => m.name,
-        .None => "app",
-    }
-    let work_dir = "/tmp/gantry-dev-$app_name"
+    let work_dir = std.path.join(root, ".gantry/dev")
     try {
         std.sys.Fs.make_dir_all(work_dir)?
     } catch {

@@ -271,6 +271,11 @@ pub fn run(
                     std.sys.Stdio.eprintln("gantry new: chmod +x failed with status $chmod_rc")
                     return chmod_rc
                 }
+                let env_rc = run_inherited("chmod", ["600", std.path.join(created, ".env")])
+                if env_rc != 0u8 {
+                    std.sys.Stdio.eprintln("gantry new: chmod 600 .env failed with status $env_rc")
+                    return env_rc
+                }
                 write_out_status("created $name in $created\n")
             } catch {
                 err => {
@@ -306,7 +311,7 @@ pub fn run(
         }
         "dev" => run_dev(root, rest),
         "watch" => {
-            let addr = "0.0.0.0:8080"
+            let addr = "127.0.0.1:8080"
             let entry = ""
             let i: u64 = 0u64
             while i < rest.len() {

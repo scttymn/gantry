@@ -601,6 +601,10 @@ pub struct ImgOptions {
     pub avif_quality: u32 = DEFAULT_AVIF_QUALITY
 }
 
+priv fn esc_attr(s: str) -> str {
+    s.replace("&", "&amp;").replace("\"", "&quot;").replace("'", "&#39;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
 pub fn img_tag(
     prefix: str,
     key: str,
@@ -643,15 +647,12 @@ pub fn img_tag(
         } else {
             attrs.push(("loading", "lazy"))
         }
+        let sizes_esc = esc_attr(opts.sizes)
         b.open("picture", [])
         if !avif_srcset.is_empty() {
-            b.raw_trusted("<source type=\"image/avif\" srcset=\"$avif_srcset\" sizes=\"")
-            b.text(opts.sizes)
-            b.raw_trusted("\">")
+            b.raw_trusted("<source type=\"image/avif\" srcset=\"${esc_attr(avif_srcset)}\" sizes=\"$sizes_esc\">")
         }
-        b.raw_trusted("<source type=\"${fmt.content_type()}\" srcset=\"$srcset\" sizes=\"")
-        b.text(opts.sizes)
-        b.raw_trusted("\">")
+        b.raw_trusted("<source type=\"${esc_attr(fmt.content_type())}\" srcset=\"${esc_attr(srcset)}\" sizes=\"$sizes_esc\">")
         b.void_element("img", attrs)
         b.close("picture")
     }

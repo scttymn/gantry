@@ -32,15 +32,37 @@ test "download_response, rate_limiter, and parse_listen_addr" {
         assert dl.header("Content-Disposition") == .Some("attachment; filename=\"bad__name_.txt\"")
         assert dl.header("X-Content-Type-Options") == .Some("nosniff")
 
-        let rl = RateLimiter.new(2u64, 60u64)
+        let rl = RateLimiter.new(2u64, 60u64, 3u64)
         assert rl.allow("ip:1")
         assert rl.allow("ip:1")
         assert !rl.allow("ip:1")
+        assert rl.allow("ip:2")
+        assert rl.allow("ip:3")
+        assert rl.len() == 3u64
+        assert rl.allow("ip:4")
+        assert rl.len() == 3u64
         std.sys.Clock.Test.advance(std.time.seconds(61))
         assert rl.allow("ip:1")
+        assert rl.len() <= 3u64
 
-        assert parse_listen_addr(":8080") == (0u32, 8080u16)
-        assert parse_listen_addr("0.0.0.0:9000") == (0u32, 9000u16)
-        assert parse_listen_addr("127.0.0.1:3000") == (2_130_706_433u32, 3000u16)
+        assert parse_listen_addr("")? == (0u32, 8080u16)
+        assert parse_listen_addr("8080")? == (0u32, 8080u16)
+        assert parse_listen_addr(":8080")? == (0u32, 8080u16)
+        assert parse_listen_addr("*:8080")? == (0u32, 8080u16)
+        assert parse_listen_addr("0.0.0.0:9000")? == (0u32, 9000u16)
+        assert parse_listen_addr("localhost:3000")? == (2_130_706_433u32, 3000u16)
+        assert parse_listen_addr("127.0.0.1:3000")? == (2_130_706_433u32, 3000u16)
+        assert parse_listen_addr("127.0.0.1:0")? == (2_130_706_433u32, 0u16)
+
+        for bad in ["[::1]:3000", "::1:3000", "bogus:8080", "127.0.0.1:99999", "127.0.0.1:", "notanaddr"] {
+            let rejected = try {
+                let _ = parse_listen_addr(bad)?
+                false
+            } catch {
+                std.sys.IoError { kind: std.sys.IoKind.Invalid, .. } => true,
+                other => fail other,
+            }
+            assert rejected
+        }
     }
 }

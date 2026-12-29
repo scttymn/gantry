@@ -101,7 +101,26 @@ pub fn Hub.join(mut h: Hub, client_id: str, room: str, client_ip: str = "") fail
 }
 
 pub fn Hub.leave(mut h: Hub, client_id: str) {
-    let _ = h.clients.remove(client_id)
+    let .Some(left) = h.clients.remove(client_id) else { return }
+    if left.room.is_empty() {
+        return
+    }
+    let has_others = false
+    for entry in h.clients.values() {
+        if entry.room == left.room {
+            has_others = true
+            break
+        }
+    }
+    if !has_others {
+        let ckeys = h.coalesced.keys()
+        for k in ckeys {
+            let .Some(slot) = h.coalesced.remove(k) else { continue }
+            if slot.room != left.room {
+                h.coalesced.insert(k.clone(), move slot)
+            }
+        }
+    }
 }
 
 pub fn Hub.close(mut h: Hub) {
@@ -203,7 +222,8 @@ pub fn Hub.flush_coalesced(mut h: Hub) -> u64 needs { std.sys.Clock } {
     let keys = h.coalesced.keys()
     for key in keys {
         let .Some(slot) = h.coalesced.remove(key) else { continue }
-        if slot.pending is .Some(payload) && now >= slot.last_sent_ns && now - slot.last_sent_ns >= slot.interval_ns {
+        let expired = now >= slot.last_sent_ns && now - slot.last_sent_ns >= slot.interval_ns
+        if slot.pending is .Some(payload) && expired {
             let _ = h.broadcast(slot.room, payload)
             flushed += 1
             h.coalesced.insert(key.clone(), CoalescedSlot {
@@ -213,11 +233,15 @@ pub fn Hub.flush_coalesced(mut h: Hub) -> u64 needs { std.sys.Clock } {
                 last_sent_ns: now,
                 pending: .None,
             })
-        } else {
+        } else if slot.pending.is_some() || !expired {
             h.coalesced.insert(key.clone(), move slot)
         }
     }
     flushed
+}
+
+pub fn Hub.coalesced_count(h: Hub) -> u64 {
+    h.coalesced.len()
 }
 
 pub fn Hub.drain_client(mut h: Hub, client_id: str) -> Vec<Vec<u8>> {

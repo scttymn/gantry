@@ -576,7 +576,7 @@ priv fn dispatch_route(
                 | gantry.auth.Error.InvalidCredentials => .None,
                 other => fail other,
             }
-            let .Some(u) = user_opt else {
+            let .Some(_) = user_opt else {
                 return ctx.flash_redirect(app.signer, "/passwords/new", "alert", "Password reset link is invalid or has expired.")
             }
             let pwd = ctx.form_value("password")
@@ -585,7 +585,22 @@ priv fn dispatch_route(
             if !errs.is_empty() {
                 return ctx.flash_redirect(app.signer, "/passwords/$tok/edit", "alert", "${join_sentence(errs)}.")
             }
-            gantry.auth.set_password(u.id, pwd, app.hash_cfg)?
+            let reset_err: Option<str> = try {
+                let _ = gantry.auth.reset_password(app.signer, tok, pwd, conf, app.hash_cfg)?
+                .None
+            } catch {
+                gantry.auth.Error.WeakPassword { reasons } => .Some("weak:${join_sentence(reasons)}."),
+                gantry.auth.Error.InvalidToken
+                | gantry.auth.Error.ExpiredToken
+                | gantry.auth.Error.InvalidCredentials => .Some("invalid"),
+                other => fail other,
+            }
+            if reset_err is .Some(kind) {
+                if kind.starts_with("weak:") {
+                    return ctx.flash_redirect(app.signer, "/passwords/$tok/edit", "alert", kind[5..kind.len()].clone())
+                }
+                return ctx.flash_redirect(app.signer, "/passwords/new", "alert", "Password reset link is invalid or has expired.")
+            }
             ctx.flash_redirect(app.signer, "/login", "notice", "Password has been reset.")
         }
 

@@ -93,13 +93,15 @@ pub shareable service Native {
 pub layer Native.Live: Native needs { Sys } {
     fn sha256(data: [u8]) -> [u8; 32] {
         let out: [u8; 32] = [0u8; 32]
-        let _ = Sys.sha256(data, mut out)
+        let rc = Sys.sha256(data, mut out)
+        assert rc == 0
         out
     }
 
     fn hmac_sha256(key: [u8], data: [u8]) -> [u8; 32] {
         let out: [u8; 32] = [0u8; 32]
-        let _ = Sys.hmac_sha256(key, data, mut out)
+        let rc = Sys.hmac_sha256(key, data, mut out)
+        assert rc == 0
         out
     }
 

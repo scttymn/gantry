@@ -552,25 +552,7 @@ pub fn Proxies.from_env(default_client_ip_header: str = "") -> Proxies needs { s
             }
         }
     }
-    let trusted: Option<Vec<IpPrefix>> = if raw_trusted.is_empty() {
-        .None
-    } else if std.text.ascii_lower_str(raw_trusted) == "none" {
-        .Some([])
-    } else {
-        let prefs: Vec<IpPrefix> = []
-        for part in raw_trusted.split(",") {
-            for piece in part.trim().split(" ") {
-                let p = piece.trim()
-                if p.is_empty() { continue }
-                if parse_ip_prefix(p) is .Some(pref) {
-                    prefs.push(pref)
-                } else {
-                    names.push(move p)
-                }
-            }
-        }
-        if prefs.is_empty() && !names.is_empty() { .Some([]) } else { .Some(move prefs) }
-    }
+    let trusted = parse_proxies(raw_trusted)?
     Proxies {
         trusted,
         names,
@@ -651,6 +633,79 @@ pub struct Origin {
     pub scheme: str
     pub host: str
     pub trusted_proxy: bool
+    pub raw_host: str = ""
+}
+
+priv fn ascii_eq_ignore_case_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if std.text.ascii_lower(a[i]) != std.text.ascii_lower(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn header_values(req: http.Request, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if name.is_empty() || name.contains(":") {
+        return out
+    }
+    let rx = req.rx.view_of()
+    let off = req.head.headers.off.to_u64()
+    let len = req.head.headers.len.to_u64()
+    if off > rx.len() || len > rx.len() - off {
+        return out
+    }
+    let end = off + len
+    let target = std.bytes.of_str(name)
+    let pos = off
+    while pos < end {
+        let line_end = pos
+        while line_end < end && rx[line_end] != '\n' {
+            line_end += 1u64
+        }
+        let next_pos = if line_end < end { line_end + 1u64 } else { end }
+        let content_end = if line_end > pos && rx[line_end - 1u64] == '\r' { line_end - 1u64 } else { line_end }
+        let col = pos
+        while col < content_end && rx[col] != ':' {
+            col += 1u64
+        }
+        if col < content_end {
+            let nstart = pos
+            let nend = col
+            while nstart < nend && (rx[nstart] == ' ' || rx[nstart] == '\t') { nstart += 1u64 }
+            while nend > nstart && (rx[nend - 1u64] == ' ' || rx[nend - 1u64] == '\t') { nend -= 1u64 }
+            if ascii_eq_ignore_case_bytes(rx[nstart..nend], target) {
+                let vstart = col + 1u64
+                let vend = content_end
+                while vstart < vend && (rx[vstart] == ' ' || rx[vstart] == '\t') { vstart += 1u64 }
+                while vend > vstart && (rx[vend - 1u64] == ' ' || rx[vend - 1u64] == '\t') { vend -= 1u64 }
+                let val_opt: Option<str> = try {
+                    .Some(std.text.from_utf8_slice(rx[vstart..vend])?)
+                } catch {
+                    Malformed { .. } => .None,
+                }
+                if val_opt is .Some(v) {
+                    out.push(move v)
+                }
+            }
+        }
+        pos = next_pos
+    }
+    out
+}
+
+priv fn last_header_value(req: http.Request, name: str) -> str {
+    let vals = header_values(req, name)
+    if vals.is_empty() {
+        return ""
+    }
+    let last = vals[vals.len() - 1u64]
+    let parts = last.split(",")
+    parts[parts.len() - 1u64].trim().clone()
 }
 
 pub fn Proxies.resolve_origin(p: Proxies, req: http.Request, peer_ip: str) -> Origin needs { gantry.native.Native } {
@@ -659,50 +714,121 @@ pub fn Proxies.resolve_origin(p: Proxies, req: http.Request, peer_ip: str) -> Or
         .Some(a) => format_ip(a),
         .None => peer_clean.clone(),
     }
-    let host_hdr = req.header("Host") ?? ""
+    let host_hdr = (req.header("Host") ?? "").trim()
     let scheme = "http"
     let host = clean_host(host_hdr)
+    let raw_host = host_hdr.clone()
     if !p.trusts_ip(peer_clean) {
-        return Origin { ip: origin_ip, scheme, host, trusted_proxy: false }
+        return Origin { ip: origin_ip, scheme, host, trusted_proxy: false, raw_host }
     }
     if !p.client_ip_header.is_empty() {
-        if req.header(p.client_ip_header) is .Some(val) {
-            if parse_ip(val.trim()) is .Some(addr) {
+        let val = last_header_value(req, p.client_ip_header)
+        if !val.is_empty() {
+            if parse_ip(val) is .Some(addr) {
                 origin_ip = format_ip(addr)
             }
         }
-    } else if req.header("X-Forwarded-For") is .Some(xff) {
-        let parts = xff.split(",")
-        let i = parts.len()
-        while i > 0 {
-            i -= 1
-            let cand = parts[i].trim()
-            if parse_ip(cand) is .Some(addr) {
-                let norm = format_ip(addr)
-                if !p.trusts_ip(norm) {
-                    origin_ip = norm
-                    break
+    } else {
+        let xff_vals = header_values(req, "X-Forwarded-For")
+        if !xff_vals.is_empty() {
+            let joined = std.text.join(xff_vals, ",")
+            let parts = joined.split(",")
+            let i = parts.len()
+            while i > 0 {
+                i -= 1
+                let cand = parts[i].trim()
+                if parse_ip(cand) is .Some(addr) {
+                    let norm = format_ip(addr)
+                    if !p.trusts_ip(norm) {
+                        origin_ip = norm
+                        break
+                    }
                 }
             }
         }
     }
-    if req.header("X-Forwarded-Proto") is .Some(proto) {
-        let parts = proto.split(",")
-        let last = std.text.ascii_lower_str(parts[parts.len() - 1].trim())
-        if last == "https" || last == "http" {
-            scheme = last
-        }
+    let proto = std.text.ascii_lower_str(last_header_value(req, "X-Forwarded-Proto"))
+    if proto == "https" || proto == "http" {
+        scheme = proto
     }
     if p.forwarded_host {
-        if req.header("X-Forwarded-Host") is .Some(fh) {
-            let parts = fh.split(",")
-            let last = parts[parts.len() - 1].trim()
-            if !last.is_empty() {
-                host = clean_host(last)
-            }
+        let fh = last_header_value(req, "X-Forwarded-Host")
+        if !fh.is_empty() {
+            host = clean_host(fh)
+            raw_host = fh
         }
     }
-    Origin { ip: origin_ip, scheme, host, trusted_proxy: true }
+    Origin { ip: origin_ip, scheme, host, trusted_proxy: true, raw_host }
+}
+
+priv fn split_host_and_port(raw: str) -> (str, str) {
+    let t = raw.trim()
+    if t.starts_with("[") {
+        let rb_opt: Option<u64> = try { .Some(t.find("]")?) } catch { NotFound { .. } => .None }
+        if rb_opt is .Some(rb) {
+            let host = t[0..(rb + 1u64)].clone()
+            let after = t[(rb + 1u64)..t.len()].clone()
+            if after.starts_with(":") {
+                return (host, after[1..after.len()].clone())
+            }
+            return (host, "")
+        }
+    }
+    let first_colon: Option<u64> = try { .Some(t.find(":")?) } catch { NotFound { .. } => .None }
+    if first_colon is .Some(c1) {
+        let second_colon: Option<u64> = try { .Some(t.find_from(":", c1 + 1u64)?) } catch { NotFound { .. } => .None }
+        if second_colon.is_none() {
+            return (t[0..c1].clone(), t[(c1 + 1u64)..t.len()].clone())
+        }
+    }
+    (t, "")
+}
+
+priv fn normalize_host_port(raw: str, scheme: str) -> str {
+    let (h, p) = split_host_and_port(raw)
+    let lower_h = std.text.ascii_lower_str(h)
+    let clean_h = if !lower_h.starts_with("[") && lower_h.ends_with(".") {
+        lower_h[0..(lower_h.len() - 1u64)].clone()
+    } else {
+        lower_h
+    }
+    if clean_h.is_empty() {
+        return ""
+    }
+    let clean_p = p.trim()
+    let is_default = (scheme == "https" && clean_p == "443") || (scheme == "http" && clean_p == "80")
+    if clean_p.is_empty() || is_default {
+        clean_h
+    } else {
+        "$clean_h:$clean_p"
+    }
+}
+
+priv fn extract_origin_scheme_host(url: str) -> Option<(str, str)> {
+    let lower = std.text.ascii_lower_str(url)
+    let (scheme, rest): (str, str) = if lower.starts_with("https://") {
+        ("https", url[8..url.len()].clone())
+    } else if lower.starts_with("http://") {
+        ("http", url[7..url.len()].clone())
+    } else {
+        return .None
+    }
+    let end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' {
+            end = i
+            break
+        }
+        if b == '@' || b == '?' || b == '#' || b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            return .None
+        }
+    }
+    let authority = rest[0..end].clone()
+    if authority.is_empty() {
+        return .None
+    }
+    .Some((scheme, authority))
 }
 
 pub fn check_cross_origin(method: http.Method, req: http.Request, host: str) -> bool {
@@ -719,26 +845,14 @@ pub fn check_cross_origin(method: http.Method, req: http.Request, host: str) -> 
         if trimmed.is_empty() || trimmed == "null" {
             return false
         }
-        let orig_host = extract_url_host(trimmed)
-        return !orig_host.is_empty() && clean_host(orig_host) == clean_host(host)
+        let .Some((orig_scheme, orig_auth)) = extract_origin_scheme_host(trimmed) else {
+            return false
+        }
+        let want = normalize_host_port(host, orig_scheme)
+        let got = normalize_host_port(orig_auth, orig_scheme)
+        return !want.is_empty() && got == want
     }
     true
-}
-
-priv fn extract_url_host(url: str) -> str {
-    let rest = if url.starts_with("https://") {
-        url[8..url.len()].clone()
-    } else if url.starts_with("http://") {
-        url[7..url.len()].clone()
-    } else {
-        return ""
-    }
-    let slash: Option<u64> = try { .Some(rest.find("/")?) } catch { NotFound { .. } => .None }
-    if slash is .Some(i) {
-        rest[0..i].clone()
-    } else {
-        rest
-    }
 }
 
 pub fn percent_decode(s: str, plus_as_space: bool) -> str {
@@ -770,14 +884,24 @@ pub fn percent_decode(s: str, plus_as_space: bool) -> str {
     out.to_str() ?? s.clone()
 }
 
-pub fn parse_urlencoded(s: str) -> Map<str, str> {
+pub const MAX_FORM_FIELDS: u64 = 1_000u64
+pub const MAX_QUERY_PARAMS: u64 = 1_000u64
+pub const MAX_MULTIPART_PARTS: u64 = 1_000u64
+pub const MAX_MULTIPART_BOUNDARY: u64 = 70u64
+
+priv fn parse_urlencoded_capped(s: str, max_fields: u64) -> (Map<str, str>, bool) {
     let out = Map.new<str, str>()
     if s.is_empty() {
-        return out
+        return (move out, false)
     }
+    let count: u64 = 0u64
     for pair in s.split("&") {
         if pair.is_empty() {
             continue
+        }
+        count += 1u64
+        if count > max_fields {
+            return (move out, true)
         }
         let eq: Option<u64> = try { .Some(pair.find("=")?) } catch { NotFound { .. } => .None }
         if eq is .Some(i) {
@@ -789,7 +913,11 @@ pub fn parse_urlencoded(s: str) -> Map<str, str> {
             out.insert(move k, "")
         }
     }
-    out
+    (move out, false)
+}
+
+pub fn parse_urlencoded(s: str) -> Map<str, str> {
+    parse_urlencoded_capped(s, MAX_FORM_FIELDS).0
 }
 
 @derive(Eq, Show)
@@ -805,22 +933,23 @@ pub struct UploadedFile {
     pub data: Vec<u8>
 }
 
-pub fn parse_multipart(content_type: str, body: [u8]) -> (Map<str, str>, Map<str, UploadedFile>) {
+priv fn parse_multipart_capped(content_type: str, body: [u8], max_parts: u64) -> (Map<str, str>, Map<str, UploadedFile>, bool) {
     let fields = Map.new<str, str>()
     let uploads = Map.new<str, UploadedFile>()
     let .Some(boundary) = extract_boundary(content_type) else {
-        return (move fields, move uploads)
+        return (move fields, move uploads, true)
     }
     let delim = std.bytes.of_str("--$boundary")
     let dlen = delim.len()
     let blen = body.len()
     if dlen == 0 || blen < dlen {
-        return (move fields, move uploads)
+        return (move fields, move uploads, false)
     }
     let pos: u64 = find_bytes_from(body, delim, 0u64)
     if pos >= blen {
-        return (move fields, move uploads)
+        return (move fields, move uploads, false)
     }
+    let parts_seen: u64 = 0u64
     while pos < blen {
         let after = pos + dlen
         if after + 2 <= blen && body[after] == '-' && body[after + 1] == '-' {
@@ -837,6 +966,10 @@ pub fn parse_multipart(content_type: str, body: [u8]) -> (Map<str, str>, Map<str
         if next >= blen {
             break
         }
+        parts_seen += 1u64
+        if parts_seen > max_parts {
+            return (move fields, move uploads, true)
+        }
         let part_end = next
         if part_end >= part_start + 2 && body[part_end - 2] == '\r' && body[part_end - 1] == '\n' {
             part_end -= 2
@@ -846,7 +979,12 @@ pub fn parse_multipart(content_type: str, body: [u8]) -> (Map<str, str>, Map<str
         parse_multipart_part(body[part_start..part_end], mut fields, mut uploads)
         pos = next
     }
-    (move fields, move uploads)
+    (move fields, move uploads, false)
+}
+
+pub fn parse_multipart(content_type: str, body: [u8]) -> (Map<str, str>, Map<str, UploadedFile>) {
+    let parsed = parse_multipart_capped(content_type, body, MAX_MULTIPART_PARTS)
+    (parsed.0, parsed.1)
 }
 
 priv fn extract_boundary(content_type: str) -> Option<str> {
@@ -855,12 +993,15 @@ priv fn extract_boundary(content_type: str) -> Option<str> {
         let lower = std.text.ascii_lower_str(t)
         if lower.starts_with("boundary=") {
             let raw = t[9..t.len()].trim().clone()
-            if raw.len() >= 2 && raw.byte(0) == '"' && raw.byte(raw.len() - 1) == '"' {
-                return .Some(raw[1..(raw.len() - 1)].clone())
+            let unquoted = if raw.len() >= 2 && raw.byte(0) == '"' && raw.byte(raw.len() - 1) == '"' {
+                raw[1..(raw.len() - 1)].clone()
+            } else {
+                raw
             }
-            if !raw.is_empty() {
-                return .Some(move raw)
+            if unquoted.is_empty() || unquoted.len() > MAX_MULTIPART_BOUNDARY {
+                return .None
             }
+            return .Some(move unquoted)
         }
     }
     .None
@@ -924,7 +1065,7 @@ priv fn parse_multipart_part(part: [u8], mut fields: Map<str, str>, mut uploads:
     let payload = part[val_start..part.len()]
     if filename is .Some(fname) {
         if !fname.is_empty() && !payload.is_empty() {
-            let owned: Vec<u8> = []
+            let owned = Vec.with_capacity<u8>(payload.len())
             for b in payload {
                 owned.push(b)
             }
@@ -958,6 +1099,7 @@ pub struct Context {
     pub client_ip: str
     pub scheme: str
     pub host: str
+    pub raw_host: str = ""
     pub trusted_proxy: bool = false
     pub stripped_headers: Vec<str> = []
     pub csp_nonce: str = ""
@@ -1063,7 +1205,16 @@ pub fn Context.set_cookie(mut ctx: Context, name: str, value: str, max_age_secs:
 }
 
 pub fn Context.clear_cookie(mut ctx: Context, name: str) {
-    ctx.out_headers.push(("Set-Cookie", "$name=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"))
+    let opts = http.CookieOptions {
+        http_only: true,
+        secure: ctx.is_https(),
+        same_site: http.SameSite.Lax,
+        path: "/",
+        max_age: .Some(0u64),
+    }
+    if http.Cookie.format(name, "", opts) is .Some(formatted) {
+        ctx.out_headers.push(("Set-Cookie", move formatted))
+    }
 }
 
 pub fn Context.set_signed_cookie(mut ctx: Context, signer: gantry.sign.Signer, name: str, value: str, max_age_secs: Option<u64> = .None) needs { gantry.native.Native } {
@@ -1479,8 +1630,8 @@ priv fn cache_key(ctx: Context, vary: [str]) -> str {
     let b = std.bytes.Bytes.new()
     b.push_str(base)
     for h in vary {
-        let v = ctx.req.header(h) ?? ""
-        b.push_str("|$h=$v")
+        let v = ctx.header(h) ?? ""
+        b.push_str("|${h.len()}:$h=${v.len()}:$v")
     }
     b.to_str() ?? base
 }
@@ -1690,6 +1841,9 @@ priv fn wildcard_name(seg: str) -> Option<str> {
 }
 
 priv fn match_pattern(pattern: str, path: str) -> Option<Map<str, str>> {
+    if path.contains("//") {
+        return .None
+    }
     if pattern == path {
         return .Some(Map.new<str, str>())
     }
@@ -1707,7 +1861,11 @@ priv fn match_pattern(pattern: str, path: str) -> Option<Map<str, str>> {
             let actual = a_segs[i]
             if ps.starts_with("{") && ps.ends_with("}") && ps.len() > 2 {
                 let name = ps[1..(ps.len() - 1)].clone()
-                params.insert(move name, percent_decode(actual, false))
+                let val = percent_decode(actual, false)
+                if val.contains("\0") {
+                    return .None
+                }
+                params.insert(move name, move val)
             } else if ps != actual {
                 return .None
             }
@@ -1735,6 +1893,9 @@ priv fn match_pattern(pattern: str, path: str) -> Option<Map<str, str>> {
         if ps.starts_with("{") && ps.ends_with("}") && ps.len() > 2 {
             let name = ps[1..(ps.len() - 1)].clone()
             let val = percent_decode(actual, false)
+            if val.contains("\0") {
+                return .None
+            }
             params.insert(move name, move val)
         } else if ps != actual {
             return .None
@@ -1834,28 +1995,17 @@ pub fn Router.dispatch(
     let form = Map.new<str, str>()
     let uploads = Map.new<str, UploadedFile>()
     let limit_exceeded = false
+    let bad_payload = ""
     if method is .Post && is_form {
         if body_bytes.len() > rt.limits.form {
             limit_exceeded = true
         } else {
             let body_str = std.text.from_utf8_slice(body_bytes) ?? ""
-            form = parse_urlencoded(body_str)
-            if form.lookup("_method") is .Some(ov) {
-                if parse_method(ov) is .Some(m) {
-                    if m is .Put | .Patch | .Delete {
-                        method = m
-                    }
-                }
-            }
-        }
-    } else if is_multipart && (method is .Post | .Put | .Patch) {
-        if body_bytes.len() > rt.limits.data {
-            limit_exceeded = true
-        } else {
-            let parsed = parse_multipart(raw_ct, body_bytes)
-            form = parsed.0
-            uploads = parsed.1
-            if method is .Post {
+            let parsed_form = parse_urlencoded_capped(body_str, MAX_FORM_FIELDS)
+            if parsed_form.1 {
+                bad_payload = "too many form fields"
+            } else {
+                form = parsed_form.0
                 if form.lookup("_method") is .Some(ov) {
                     if parse_method(ov) is .Some(m) {
                         if m is .Put | .Patch | .Delete {
@@ -1865,8 +2015,34 @@ pub fn Router.dispatch(
                 }
             }
         }
+    } else if is_multipart && (method is .Post | .Put | .Patch) {
+        if body_bytes.len() > rt.limits.data {
+            limit_exceeded = true
+        } else {
+            let parsed = parse_multipart_capped(raw_ct, body_bytes, MAX_MULTIPART_PARTS)
+            if parsed.2 {
+                bad_payload = "invalid or oversized multipart payload"
+            } else {
+                form = parsed.0
+                uploads = parsed.1
+                if method is .Post {
+                    if form.lookup("_method") is .Some(ov) {
+                        if parse_method(ov) is .Some(m) {
+                            if m is .Put | .Patch | .Delete {
+                                method = m
+                            }
+                        }
+                    }
+                }
+            }
+        }
     } else if body_bytes.len() > rt.limits.data {
         limit_exceeded = true
+    }
+
+    let parsed_query = parse_urlencoded_capped(raw_query, MAX_QUERY_PARAMS)
+    if bad_payload.is_empty() && parsed_query.1 {
+        bad_payload = "too many query parameters"
     }
 
     let req_nonce = if rt.security.csp_nonce {
@@ -1902,12 +2078,13 @@ pub fn Router.dispatch(
         path: raw_path.clone(),
         query: raw_query.clone(),
         params: Map.new<str, str>(),
-        query_params: parse_urlencoded(raw_query),
+        query_params: parsed_query.0,
         form: move form,
         uploads: move uploads,
         client_ip: origin.ip,
         scheme: origin.scheme,
         host: origin.host,
+        raw_host: origin.raw_host,
         trusted_proxy: origin.trusted_proxy,
         stripped_headers: move stripped,
         csp_nonce: req_nonce.clone(),
@@ -1918,6 +2095,10 @@ pub fn Router.dispatch(
     let is_https = ctx.is_https()
     if limit_exceeded {
         let r = error_response(ctx, Error.TooLarge)
+        return apply_security_headers(rt.security, is_https, move r, req_nonce)
+    }
+    if !bad_payload.is_empty() {
+        let r = error_response(ctx, Error.BadRequest { message: bad_payload })
         return apply_security_headers(rt.security, is_https, move r, req_nonce)
     }
 
@@ -1958,7 +2139,8 @@ pub fn Router.dispatch(
         .WrongMethod { allow } => http.Response.wrong_method(allow),
         .Matched(matched) => {
             ctx.params = matched.params
-            if !matched.info.cross_origin_bypass && !check_cross_origin(ctx.method, ctx.req, ctx.host) {
+            let origin_target = if !ctx.raw_host.is_empty() { ctx.raw_host } else { ctx.host }
+            if !matched.info.cross_origin_bypass && !check_cross_origin(ctx.method, ctx.req, origin_target) {
                 error_response(ctx, Error.Forbidden)
             } else if matched.info.id == ROUTE_UP {
                 http.Response.text(200u16, "ok")

@@ -5,6 +5,7 @@
 #include <string.h>
 #include <malloc.h>
 #include <pthread.h>
+#include <time.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -888,6 +889,16 @@ static size_t smtp_read_cb(char *ptr, size_t size, size_t nmemb, void *userdata)
     return n;
 }
 
+static int has_ctl_or_nul(const uint8_t *buf, size_t len) {
+    if (!buf) return 0;
+    for (size_t i = 0; i < len; i++) {
+        if (buf[i] == 0 || buf[i] == '\r' || buf[i] == '\n') {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 int32_t gantry_native_smtp_send(
     const uint8_t *url, size_t url_len,
     const uint8_t *username, size_t username_len,
@@ -899,6 +910,13 @@ int32_t gantry_native_smtp_send(
     uint64_t timeout_ms
 ) {
     if (!ensure_init() || !url || url_len == 0 || !mail_from || mail_from_len == 0 || !mail_to || mail_to_len == 0 || !payload) {
+        return -1;
+    }
+    if (has_ctl_or_nul(url, url_len) ||
+        has_ctl_or_nul(mail_from, mail_from_len) ||
+        has_ctl_or_nul(mail_to, mail_to_len) ||
+        has_ctl_or_nul(username, username_len) ||
+        has_ctl_or_nul(password, password_len)) {
         return -1;
     }
     char *url_c = (char *)malloc(url_len + 1);
@@ -1037,6 +1055,30 @@ int32_t gantry_native_peer_ip(int32_t fd, uint8_t *out, size_t out_len) {
     return (int32_t)n;
 }
 
+typedef struct {
+    char name[256];
+    char addrs[1024];
+    int32_t addrs_len;
+    int64_t fetched_sec;
+    int valid;
+} GantryDnsCacheEntry;
+
+enum {
+    GANTRY_DNS_CACHE_CAP = 64,
+    GANTRY_DNS_CACHE_TTL_SEC = 60
+};
+
+static pthread_mutex_t g_dns_cache_mu = PTHREAD_MUTEX_INITIALIZER;
+static GantryDnsCacheEntry g_dns_cache[GANTRY_DNS_CACHE_CAP];
+
+static int64_t monotonic_sec(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (int64_t)ts.tv_sec;
+}
+
 int32_t gantry_native_resolve_host(
     const uint8_t *host, size_t host_len,
     uint8_t *out, size_t out_len
@@ -1044,31 +1086,90 @@ int32_t gantry_native_resolve_host(
     if (!host || host_len == 0 || host_len > 255 || !out || out_len == 0) {
         return 0;
     }
+    for (size_t i = 0; i < host_len; i++) {
+        if (host[i] == 0) {
+            return 0;
+        }
+    }
     char name[256];
     memcpy(name, host, host_len);
     name[host_len] = '\0';
+
+    int64_t now = monotonic_sec();
+    pthread_mutex_lock(&g_dns_cache_mu);
+    for (size_t i = 0; i < GANTRY_DNS_CACHE_CAP; i++) {
+        if (g_dns_cache[i].valid &&
+            strcmp(g_dns_cache[i].name, name) == 0 &&
+            now >= g_dns_cache[i].fetched_sec &&
+            (now - g_dns_cache[i].fetched_sec) < GANTRY_DNS_CACHE_TTL_SEC) {
+            int32_t n = g_dns_cache[i].addrs_len;
+            if (n > 0 && (size_t)n <= out_len) {
+                memcpy(out, g_dns_cache[i].addrs, (size_t)n);
+            } else {
+                n = 0;
+            }
+            pthread_mutex_unlock(&g_dns_cache_mu);
+            return n;
+        }
+    }
+    pthread_mutex_unlock(&g_dns_cache_mu);
 
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
 
+    char buf[1024];
+    size_t pos = 0;
     struct addrinfo *res = NULL;
-    if (getaddrinfo(name, NULL, &hints, &res) != 0 || !res) {
-        return 0;
+    if (getaddrinfo(name, NULL, &hints, &res) == 0 && res) {
+        for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
+            char tmp[INET6_ADDRSTRLEN];
+            int n = format_sockaddr_ip(ai->ai_addr, tmp, sizeof(tmp));
+            if (n <= 0) continue;
+            size_t need = (pos > 0 ? 1 : 0) + (size_t)n;
+            if (pos + need > sizeof(buf)) break;
+            if (pos > 0) buf[pos++] = '\n';
+            memcpy(buf + pos, tmp, (size_t)n);
+            pos += (size_t)n;
+        }
+        freeaddrinfo(res);
     }
 
-    size_t pos = 0;
-    for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
-        char tmp[INET6_ADDRSTRLEN];
-        int n = format_sockaddr_ip(ai->ai_addr, tmp, sizeof(tmp));
-        if (n <= 0) continue;
-        size_t need = (pos > 0 ? 1 : 0) + (size_t)n;
-        if (pos + need > out_len) break;
-        if (pos > 0) out[pos++] = '\n';
-        memcpy(out + pos, tmp, (size_t)n);
-        pos += (size_t)n;
+    int64_t done = monotonic_sec();
+    pthread_mutex_lock(&g_dns_cache_mu);
+    size_t slot = 0;
+    int64_t oldest = done + 1;
+    int found_slot = 0;
+    for (size_t i = 0; i < GANTRY_DNS_CACHE_CAP; i++) {
+        if (g_dns_cache[i].valid && strcmp(g_dns_cache[i].name, name) == 0) {
+            slot = i;
+            found_slot = 1;
+            break;
+        }
+        if (!g_dns_cache[i].valid) {
+            slot = i;
+            found_slot = 1;
+            break;
+        }
+        if (g_dns_cache[i].fetched_sec < oldest) {
+            oldest = g_dns_cache[i].fetched_sec;
+            slot = i;
+        }
     }
-    freeaddrinfo(res);
+    (void)found_slot;
+    memcpy(g_dns_cache[slot].name, name, host_len + 1);
+    if (pos > 0) {
+        memcpy(g_dns_cache[slot].addrs, buf, pos);
+    }
+    g_dns_cache[slot].addrs_len = (int32_t)pos;
+    g_dns_cache[slot].fetched_sec = done;
+    g_dns_cache[slot].valid = 1;
+    pthread_mutex_unlock(&g_dns_cache_mu);
+
+    if (pos == 0 || pos > out_len) {
+        return 0;
+    }
+    memcpy(out, buf, pos);
     return (int32_t)pos;
 }

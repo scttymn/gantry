@@ -187,14 +187,36 @@ pub fn bearer_token(req: http.Request) -> Option<str> {
 pub struct RateLimiter {
     pub limit: u64
     pub window_ns: u64
+    pub max_keys: u64 = 10_000u64
     priv hits: std.OrderedMap<str, Vec<u64>>
 }
 
-pub fn RateLimiter.new(limit: u64, window_secs: u64) -> RateLimiter {
+pub fn RateLimiter.new(limit: u64, window_secs: u64, max_keys: u64 = 10_000u64) -> RateLimiter {
     RateLimiter {
         limit,
         window_ns: window_secs * 1_000_000_000u64,
+        max_keys: if max_keys == 0u64 { 10_000u64 } else { max_keys },
         hits: std.OrderedMap.new<str, Vec<u64>>(),
+    }
+}
+
+pub fn RateLimiter.len(rl: RateLimiter) -> u64 {
+    rl.hits.len()
+}
+
+priv fn RateLimiter.sweep(mut rl: RateLimiter, now: u64) {
+    let keys = rl.hits.keys()
+    for k in keys {
+        let .Some(prev) = rl.hits.remove(k) else { continue }
+        let kept: Vec<u64> = []
+        for ts in prev {
+            if now >= ts && now - ts < rl.window_ns {
+                kept.push(ts)
+            }
+        }
+        if !kept.is_empty() {
+            rl.hits.insert(k.clone(), move kept)
+        }
     }
 }
 
@@ -212,24 +234,52 @@ pub fn RateLimiter.allow(mut rl: RateLimiter, key: str) -> bool needs { std.sys.
         rl.hits.insert(key.clone(), move kept)
         return false
     }
+    if rl.hits.len() >= rl.max_keys {
+        rl.sweep(now)
+    }
+    while rl.hits.len() >= rl.max_keys && rl.hits.len() > 0u64 {
+        let oldest_opt: Option<str> = try { .Some(rl.hits.key_at(0u64)?) } catch { NotFound { .. } => .None }
+        let .Some(oldest) = oldest_opt else { break }
+        let _ = rl.hits.remove(oldest)
+    }
     kept.push(now)
     rl.hits.insert(key.clone(), move kept)
     true
 }
 
-pub fn parse_listen_addr(addr: str) -> (u32, u16) {
+priv fn parse_port_checked(raw: str, full_addr: str) -> u16 fails { std.sys.IoError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail std.sys.IoError { path: full_addr.clone(), kind: std.sys.IoKind.Invalid }
+    }
+    let parsed = try {
+        std.num.parse_u64(trimmed)?
+    } catch {
+        Malformed { .. } | std.Overflow { .. } => fail std.sys.IoError { path: full_addr.clone(), kind: std.sys.IoKind.Invalid },
+    }
+    if parsed > 65535u64 {
+        fail std.sys.IoError { path: full_addr.clone(), kind: std.sys.IoKind.Invalid }
+    }
+    parsed.to_u16()
+}
+
+pub fn parse_listen_addr(addr: str) -> (u32, u16) fails { std.sys.IoError } {
     let trimmed = addr.trim()
     if trimmed.is_empty() {
         return (0u32, 8080u16)
     }
     let colon_opt: Option<u64> = try { .Some(trimmed.find(":")?) } catch { NotFound { .. } => .None }
     let .Some(idx) = colon_opt else {
-        let p = (std.num.parse_u64(trimmed) ?? 8080u64).to_u16()
+        let p = parse_port_checked(trimmed, addr)?
         return (0u32, p)
     }
+    let second_colon: Option<u64> = try { .Some(trimmed.find_from(":", idx + 1u64)?) } catch { NotFound { .. } => .None }
+    if second_colon.is_some() {
+        fail std.sys.IoError { path: addr.clone(), kind: std.sys.IoKind.Invalid }
+    }
     let host = trimmed[0..idx].trim().clone()
-    let port_str = trimmed[(idx + 1)..trimmed.len()].trim().clone()
-    let port = (std.num.parse_u64(port_str) ?? 8080u64).to_u16()
+    let port_str = trimmed[(idx + 1u64)..trimmed.len()].trim().clone()
+    let port = parse_port_checked(port_str, addr)?
     if host.is_empty() || host == "0.0.0.0" || host == "*" {
         return (0u32, port)
     }
@@ -239,11 +289,11 @@ pub fn parse_listen_addr(addr: str) -> (u32, u16) {
     if parse_ipv4(host) is .Some(ip) {
         return (ip, port)
     }
-    (0u32, port)
+    fail std.sys.IoError { path: addr.clone(), kind: std.sys.IoKind.Invalid }
 }
 
 pub fn serve_addr(addr: str) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict } {
-    let (ip, port) = parse_listen_addr(addr)
+    let (ip, port) = parse_listen_addr(addr)?
     let fd = http.listen_on(ip, port)?
     defer std.sys.Net.close_quiet(move fd)
     http.serve_on(fd, http.ServeOptions {}, { _ms: u64 => http.TickAction.Continue })?

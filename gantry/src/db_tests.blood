@@ -5,6 +5,9 @@ test "parse_url recognizes sqlite and postgres forms" {
     assert parse_url("sqlite:///data/app.sqlite3")? == Target.SqliteFile { path: "/data/app.sqlite3" }
     assert parse_url("sqlite:tmp/dev.sqlite3")? == Target.SqliteFile { path: "tmp/dev.sqlite3" }
     assert parse_url("postgres://u:p@localhost:5432/app")? == Target.Postgres { url: "postgres://u:p@localhost:5432/app" }
+    let shown = std.text.show(parse_url("postgres://u:supersecret@localhost:5432/app")?)
+    assert !shown.contains("supersecret")
+    assert shown.contains("[FILTERED]")
 
     let bad = try {
         let _ = parse_url("mysql://localhost/app")?
@@ -14,6 +17,19 @@ test "parse_url recognizes sqlite and postgres forms" {
         other => fail other,
     }
     assert bad
+}
+
+test "status rejects invalid migration table names" {
+    provide { std.sys.Clock.Fixed, std.sys.SystemStdio, sql.sqlite.Memory } {
+        let bad_tbl = try {
+            let _ = status([], "bad; DROP TABLE users")?
+            false
+        } catch {
+            Error.InvalidTableName { .. } => true,
+            other => fail other,
+        }
+        assert bad_tbl
+    }
 }
 
 test "migrate, status, and rollback run transactionally on sqlite" {

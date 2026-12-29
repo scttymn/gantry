@@ -497,3 +497,147 @@ test "PeerTracker populates real peer IP inside HTTP Exchange and respects TRUST
         assert reply.contains("peer=127.0.0.1|client=127.0.0.1")
     }
 }
+
+test "resolve_origin joins duplicate forwarded headers and rejects non-IPs in TRUSTED_PROXIES" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Null, gantry.native.Live } {
+        let p = Proxies { forwarded_host: true }
+        let req = test_request(
+            "GET",
+            "/ip",
+            [
+                ("Host", "internal:8080"),
+                ("X-Forwarded-For", "198.51.100.1"),
+                ("X-Forwarded-For", "203.0.113.55"),
+                ("X-Forwarded-Proto", "http"),
+                ("X-Forwarded-Proto", "https"),
+                ("X-Forwarded-Host", "spoof.example"),
+                ("X-Forwarded-Host", "real.example:8443"),
+            ],
+        )?
+        let o = p.resolve_origin(req, "10.0.0.5")
+        assert o.trusted_proxy
+        assert o.ip == "203.0.113.55"
+        assert o.scheme == "https"
+        assert o.host == "real.example"
+        assert o.raw_host == "real.example:8443"
+
+        let p_cf = Proxies { client_ip_header: "CF-Connecting-IP" }
+        let req_cf = test_request(
+            "GET",
+            "/ip",
+            [
+                ("CF-Connecting-IP", "198.51.100.1"),
+                ("CF-Connecting-IP", "203.0.113.77"),
+            ],
+        )?
+        let o_cf = p_cf.resolve_origin(req_cf, "10.0.0.5")
+        assert o_cf.ip == "203.0.113.77"
+
+        let bad_map = std.sys.EnvMap.from([("TRUSTED_PROXIES", "cloudflared")])?
+        let bad_env = try {
+            provide { std.sys.Env.Fixed(bad_map) } {
+                let _ = Proxies.from_env()?
+            }
+            false
+        } catch {
+            Error.BadRequest { .. } => true,
+            other => fail other,
+        }
+        assert bad_env
+
+        let good_map = std.sys.EnvMap.from([("TRUSTED_PROXY_NAMES", "cloudflared")])?
+        let good_names = provide { std.sys.Env.Fixed(good_map) } {
+            Proxies.from_env()?
+        }
+        assert good_names.names == ["cloudflared"]
+    }
+}
+
+test "check_cross_origin compares host:port, rejects double slashes and NUL params, and caps form/query/multipart counts" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Null, gantry.native.Live } {
+        let rt = Router.new()
+        rt.proxies.forwarded_host = true
+        rt.post("/act", 1u32)
+        rt.get("/admin", 2u32)
+        rt.get("/users/{id}", 3u32)
+        let cache = PageCache.new()
+
+        let r_diff_port = test_request("POST", "/act", [("Host", "localhost:8080"), ("Origin", "http://localhost:3000")])?
+        let resp_dp = rt.dispatch(move r_diff_port, "198.51.100.1", .None, mut cache) { _id, mut ctx =>
+            .Ok(ctx.text(200u16, "ok"))
+        }
+        assert resp_dp.status == 403u16
+
+        let r_same_port = test_request("POST", "/act", [("Host", "localhost:8080"), ("Origin", "http://localhost:8080")])?
+        let resp_sp = rt.dispatch(move r_same_port, "198.51.100.1", .None, mut cache) { _id, mut ctx =>
+            .Ok(ctx.text(200u16, "ok"))
+        }
+        assert resp_sp.status == 200u16
+
+        let r_def_port = test_request("POST", "/act", [("Host", "example.com:443"), ("Origin", "https://example.com")])?
+        let resp_def = rt.dispatch(move r_def_port, "198.51.100.1", .None, mut cache) { _id, mut ctx =>
+            .Ok(ctx.text(200u16, "ok"))
+        }
+        assert resp_def.status == 200u16
+
+        let r_fh_mismatch = test_request("POST", "/act", [("Host", "internal:8080"), ("X-Forwarded-Host", "app.example:8443"), ("Origin", "https://app.example:9443")])?
+        let resp_fhm = rt.dispatch(move r_fh_mismatch, "10.0.0.5", .None, mut cache) { _id, mut ctx =>
+            .Ok(ctx.text(200u16, "ok"))
+        }
+        assert resp_fhm.status == 403u16
+
+        let r_fh_match = test_request("POST", "/act", [("Host", "internal:8080"), ("X-Forwarded-Host", "app.example:8443"), ("Origin", "https://app.example:8443")])?
+        let resp_fhok = rt.dispatch(move r_fh_match, "10.0.0.5", .None, mut cache) { _id, mut ctx =>
+            .Ok(ctx.text(200u16, "ok"))
+        }
+        assert resp_fhok.status == 200u16
+
+        let r_slash = test_request("GET", "//admin")?
+        let resp_slash = rt.dispatch(move r_slash, "127.0.0.1", .None, mut cache) { _id, mut ctx =>
+            .Ok(ctx.text(200u16, "admin"))
+        }
+        assert resp_slash.status == 404u16
+
+        let r_nul = test_request("GET", "/users/abc%00def")?
+        let resp_nul = rt.dispatch(move r_nul, "127.0.0.1", .None, mut cache) { _id, mut ctx =>
+            .Ok(ctx.text(200u16, ctx.param("id")))
+        }
+        assert resp_nul.status == 404u16
+
+        let big_form = std.bytes.Bytes.new()
+        for i in 0u64..1005u64 {
+            if i > 0u64 { big_form.push_byte('&') }
+            big_form.push_str("k$i=v")
+        }
+        let r_big = test_request(
+            "POST",
+            "/act",
+            [("Host", "example.com"), ("Origin", "https://example.com"), ("Content-Type", "application/x-www-form-urlencoded")],
+            big_form.to_str()?,
+        )?
+        let resp_big = rt.dispatch(move r_big, "127.0.0.1", .None, mut cache) { _id, mut ctx =>
+            .Ok(ctx.text(200u16, "ok"))
+        }
+        assert resp_big.status == 400u16
+
+        let long_b = "01234567890123456789012345678901234567890123456789012345678901234567891"
+        let r_mp = test_request(
+            "POST",
+            "/act",
+            [("Host", "example.com"), ("Origin", "https://example.com"), ("Content-Type", "multipart/form-data; boundary=$long_b")],
+            "--$long_b--\r\n",
+        )?
+        let resp_mp = rt.dispatch(move r_mp, "127.0.0.1", .None, mut cache) { _id, mut ctx =>
+            .Ok(ctx.text(200u16, "ok"))
+        }
+        assert resp_mp.status == 400u16
+
+        let r_clear = test_request("POST", "/act", [("Host", "example.com"), ("Origin", "https://example.com"), ("X-Forwarded-Proto", "https")])?
+        let resp_clear = rt.dispatch(move r_clear, "10.0.0.5", .None, mut cache) { _id, mut ctx =>
+            ctx.clear_cookie("session")
+            .Ok(ctx.text(200u16, "cleared"))
+        }
+        let sc = resp_clear.header("Set-Cookie") ?? ""
+        assert sc.contains("Max-Age=0") && sc.contains("Secure") && sc.contains("HttpOnly")
+    }
+}

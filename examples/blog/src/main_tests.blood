@@ -83,10 +83,16 @@ test "blog end-to-end: signup, cached home, create post, turbo stream, jobs, dev
         assert home2.header("ETag") != home1.header("ETag")
 
         assert process_next_job("worker-1")?
-        let inbox_resp = handle_request(app, gantry.web.test_request("GET", "/dev/inbox")?, "127.0.0.1", mut cache)
+        let inbox_ext = handle_request(app, gantry.web.test_request("GET", "/dev/inbox")?, "127.0.0.1", mut cache)
+        assert inbox_ext.status == 404u16
+        let inbox_resp = handle_request(app, gantry.web.test_request("GET", "/dev/inbox", [("Host", "localhost")])?, "127.0.0.1", mut cache)
         assert inbox_resp.status == 200u16
         let inbox_body = std.text.from_utf8_slice(inbox_resp.body.as_bytes())?
         assert inbox_body.contains("Published: Hello Blood")
+
+        let prod_app = build_app("0123456789abcdef0123456789abcdef", true, false, false)?
+        let inbox_prod = handle_request(prod_app, gantry.web.test_request("GET", "/dev/inbox", [("Host", "localhost")])?, "127.0.0.1", mut cache)
+        assert inbox_prod.status == 404u16
 
         let css_path = app.assets.path("site.css") ?? ""
         let css_resp = handle_request(app, gantry.web.test_request("GET", css_path)?, "127.0.0.1", mut cache)
@@ -115,7 +121,7 @@ test "blog features.yaml verification and migrations up-down-up" {
     provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.SystemStdio, sql.sqlite.Memory, gantry.mail.Mailer.DbInbox, http.SseHub.None, gantry.native.Live } {
         gantry.testkit.test_migrations(post_migrations(), "app_migrations")?
         migrate_all()?
-        let app = build_app("0123456789abcdef0123456789abcdef", true, false, false)?
+        let app = build_app("0123456789abcdef0123456789abcdef", true, true, false)?
         let cache = gantry.web.PageCache.new()
 
         let user = gantry.auth.create_user("tester@example.com", "correct-horse-battery-staple", "correct-horse-battery-staple", app.hash_cfg)?
@@ -157,7 +163,7 @@ features:
 """
         let features = gantry.testkit.parse_features_yaml(features_yaml)?
         let report = gantry.testkit.verify_features(app.router.routes(), features) { role, path, inm =>
-            let hdrs: Vec<(str, str)> = []
+            let hdrs: Vec<(str, str)> = [("Host", "localhost")]
             if role is .SignedIn {
                 hdrs.push(("Cookie", "session=$session_tok"))
             }

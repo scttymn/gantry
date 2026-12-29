@@ -82,14 +82,23 @@ elif ! command -v houston >/dev/null 2>&1; then
   mkdir -p "$cache"
   if [ ! -x "$dest" ]; then
     command -v curl >/dev/null 2>&1 || die "curl is required to fetch houston $houston_version"
+    case $houston_base in
+      https://*) ;;
+      *) die "HOUSTON_RELEASE_BASE ($houston_base) must use https://" ;;
+    esac
     partial="$cache/.$kept.$$"
+    sums="$cache/.$kept.sums.$$"
     printf '%s\n' "bin/gantry: fetching houston $houston_version ($os/$arch)..." >&2
     curl -fsSL --proto =https --retry 3 --retry-delay 1 -o "$partial" "$houston_base/$houston_version/$remote" || { rm -f "$partial"; die "could not download houston $houston_version"; }
-    if [ -n "$houston_pins" ]; then
-      want=$(printf '%s\n' "$houston_pins" | sums_entry "$remote") || { rm -f "$partial"; die "no pinned checksum for $remote"; }
-      got=$(file_sha256 "$partial") || { rm -f "$partial"; die "could not hash $remote"; }
-      [ "$got" = "$want" ] || { rm -f "$partial"; die "$remote from $houston_version failed its checksum"; }
+    if [ -n "$houston_pins" ] && want=$(printf '%s\n' "$houston_pins" | sums_entry "$remote"); then
+      :
+    else
+      curl -fsSL --proto =https --retry 3 --retry-delay 1 -o "$sums" "$houston_base/$houston_version/SHA256SUMS" || { rm -f "$partial" "$sums"; die "no pinned checksum and could not download SHA256SUMS for houston $houston_version"; }
+      want=$(sums_entry "$remote" < "$sums") || { rm -f "$partial" "$sums"; die "SHA256SUMS for houston $houston_version has no entry for $remote"; }
+      rm -f "$sums"
     fi
+    got=$(file_sha256 "$partial") || { rm -f "$partial" "$sums"; die "could not hash $remote"; }
+    [ "$got" = "$want" ] || { rm -f "$partial" "$sums"; die "$remote from $houston_version failed its checksum"; }
     chmod 755 "$partial"
     mv -f "$partial" "$dest"
   fi

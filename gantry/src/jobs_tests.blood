@@ -260,3 +260,44 @@ test "a limited job takes one place, and gives it back however it ends" {
         }
     }
 }
+
+test "per-job limit_max and default limit_key throttling are enforced by run_next without a global arg" {
+    provide { std.sys.Clock.Test, std.sys.SystemStdio, sql.sqlite.Memory, PickyHandler } {
+        migrate()?
+        let a1 = enqueue("good", "{}", EnqueueOpts { limit_key: "deploy", limit_max: 2 })?
+        let a2 = enqueue("good", "{}", EnqueueOpts { limit_key: "deploy", limit_max: 2 })?
+        let a3 = enqueue("good", "{}", EnqueueOpts { limit_key: "deploy", limit_max: 2 })?
+        assert claim_next("w1")? is .Some(j1) && j1.id == a1
+        assert claim_next("w2")? is .Some(j2) && j2.id == a2
+        assert run_next("w3")?.is_none()
+        complete(a1, "w1")?
+        assert run_next("w3")? is .Some(j3) && j3.id == a3
+        complete(a2, "w2")?
+
+        let b1 = enqueue("good", "{}", EnqueueOpts { limit_key: "solo" })?
+        let b2 = enqueue("good", "{}", EnqueueOpts { limit_key: "solo" })?
+        assert claim_next("w1")? is .Some(s1) && s1.id == b1
+        assert run_next("w2")?.is_none()
+        complete(b1, "w1")?
+        assert run_next("w2")? is .Some(s2) && s2.id == b2
+
+        let t1 = enqueue("good", "{}", EnqueueOpts { limit_key: "short-ttl", limit_max: 1, limit_ttl_secs: 30 })?
+        let t2 = enqueue("good", "{}", EnqueueOpts { limit_key: "short-ttl", limit_max: 1, limit_ttl_secs: 30 })?
+        assert claim_next("w1")? is .Some(tj1) && tj1.id == t1
+        assert claim_next("w2")?.is_none()
+        std.sys.Clock.Test.advance(std.time.seconds(31))
+        assert claim_next("w2")? is .Some(tj2) && tj2.id == t2
+        complete(t1, "w1")?
+        complete(t2, "w2")?
+
+        let busy_head = enqueue("good", "{}", EnqueueOpts { limit_key: "crowded", limit_max: 1 })?
+        assert claim_next("w1")? is .Some(bh) && bh.id == busy_head
+        for _ in 0..70 {
+            let _ = enqueue("good", "{}", EnqueueOpts { limit_key: "crowded", limit_max: 1 })?
+        }
+        let tail_free = enqueue("good", "{}")?
+        assert claim_next("w2")? is .Some(tf) && tf.id == tail_free
+        complete(tail_free, "w2")?
+        complete(busy_head, "w1")?
+    }
+}

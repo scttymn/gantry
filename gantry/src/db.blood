@@ -6,11 +6,25 @@ pub enum Engine {
     Postgres
 }
 
-@derive(Eq, Show)
+@derive(Eq)
 pub enum Target {
     SqliteMemory
     SqliteFile { path: str }
     Postgres { url: str }
+}
+
+impl std.Show for Target {
+    fn show(x: Target, mut s: str) {
+        match x {
+            .SqliteMemory => s.push("SqliteMemory"),
+            .SqliteFile { path } => {
+                s.push("SqliteFile { path: \"")
+                s.push(path)
+                s.push("\" }")
+            }
+            .Postgres { .. } => s.push("Postgres { url: \"[FILTERED]\" }"),
+        }
+    }
 }
 
 @derive(Eq, Show)
@@ -355,6 +369,13 @@ pub fn tx_write<T>(body: u64 -> T from { body } fails E) -> T needs { sql.Db, st
     res
 }
 
+priv fn is_applied_true() -> str needs { sql.Db } {
+    match engine() {
+        .Postgres => "TRUE",
+        .Sqlite => "1",
+    }
+}
+
 priv fn ensure_migrations_table(table: str) needs { sql.Db } fails { Error } {
     if !is_valid_ident(table) {
         fail Error.InvalidTableName { table: table.clone() }
@@ -371,11 +392,15 @@ priv fn ensure_migrations_table(table: str) needs { sql.Db } fails { Error } {
         false
     }
     if !has_sentinel {
-        let _ = exec("INSERT INTO $table (version_id, is_applied) VALUES (0, 1)", [])?
+        let applied_lit = is_applied_true()
+        let _ = exec("INSERT INTO $table (version_id, is_applied) VALUES (0, $applied_lit)", [])?
     }
 }
 
 priv fn table_exists(table: str) -> bool needs { sql.Db } fails { Error } {
+    if !is_valid_ident(table) {
+        fail Error.InvalidTableName { table: table.clone() }
+    }
     let rows = match engine() {
         .Postgres => query_rows("SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = $1", [sql.Val.Text(table.clone())])?,
         .Sqlite => query_rows("SELECT name FROM sqlite_master WHERE type = 'table' AND name = $1", [sql.Val.Text(table.clone())])?,
@@ -384,11 +409,15 @@ priv fn table_exists(table: str) -> bool needs { sql.Db } fails { Error } {
 }
 
 priv fn applied_versions(table: str) -> Set<i64> needs { sql.Db } fails { Error } {
+    if !is_valid_ident(table) {
+        fail Error.InvalidTableName { table: table.clone() }
+    }
     let out = Set.new<i64>()
     if !table_exists(table)? {
         return out
     }
-    let q = "SELECT g.version_id FROM $table g WHERE g.version_id <> 0 AND g.is_applied = 1 AND g.id = (SELECT MAX(h.id) FROM $table h WHERE h.version_id = g.version_id)"
+    let applied_lit = is_applied_true()
+    let q = "SELECT g.version_id FROM $table g WHERE g.version_id <> 0 AND g.is_applied = $applied_lit AND g.id = (SELECT MAX(h.id) FROM $table h WHERE h.version_id = g.version_id)"
     let rows = query_rows(q, [])?
     for rec in rows.items {
         if !rec.vals.is_empty() {
@@ -438,9 +467,10 @@ pub fn migrate(sources: [MigrationSource], table: str = "app_migrations") -> u64
         }
         let f_ver = f.version
         let f_up = f.up_sql.clone()
+        let applied_lit = is_applied_true()
         tx_write { tx_id =>
             exec_section_in_tx_id(tx_id, f_up)?
-            let _ = tx_exec_id(tx_id, "INSERT INTO $tbl (version_id, is_applied) VALUES ($1, 1)", [sql.Val.Int(f_ver)])?
+            let _ = tx_exec_id(tx_id, "INSERT INTO $tbl (version_id, is_applied) VALUES ($1, $applied_lit)", [sql.Val.Int(f_ver)])?
         }?
         applied_count += 1
     }
@@ -460,8 +490,9 @@ pub fn rollback(sources: [MigrationSource], table: str = "app_migrations", steps
         return undone
     }
     let tbl = table.clone()
+    let applied_lit = is_applied_true()
     for _ in 0..steps {
-        let q = "SELECT g.version_id FROM $table g WHERE g.version_id <> 0 AND g.is_applied = 1 AND g.id = (SELECT MAX(h.id) FROM $table h WHERE h.version_id = g.version_id) ORDER BY g.id DESC LIMIT 1"
+        let q = "SELECT g.version_id FROM $table g WHERE g.version_id <> 0 AND g.is_applied = $applied_lit AND g.id = (SELECT MAX(h.id) FROM $table h WHERE h.version_id = g.version_id) ORDER BY g.id DESC LIMIT 1"
         let rows = query_rows(q, [])?
         if rows.items.is_empty() {
             break

@@ -454,8 +454,8 @@ pub fn password_errors(password: str, confirmation: str) -> Vec<str> {
             has_special = true
         }
     }
-    if char_count < 7u64 {
-        errs.push("Password is too short (minimum is 7 characters)")
+    if char_count < 12u64 {
+        errs.push("Password is too short (minimum is 12 characters)")
     }
     let missing: Vec<str> = []
     if !has_upper { missing.push("a capital letter") }

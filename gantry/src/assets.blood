@@ -375,8 +375,8 @@ pub fn ImportMap.json(m: ImportMap) -> str {
         if i > 0 {
             b.push_byte(',')
         }
-        let k = std.json.encode<str>(entries[i].0)
-        let v = std.json.encode<str>(entries[i].1)
+        let k = std.json.encode<str>(entries[i].0).replace("<", "\\u003c").replace(">", "\\u003e")
+        let v = std.json.encode<str>(entries[i].1).replace("<", "\\u003c").replace(">", "\\u003e")
         b.push_str("$k:$v")
     }
     b.push_str("}}")

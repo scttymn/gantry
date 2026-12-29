@@ -77,6 +77,14 @@ test "images prepares cached variants in memfs and builds responsive picture tag
         assert tag.contains("fetchpriority=\"high\"")
         assert tag.contains("alt=\"Hero photo\"")
 
+        let quoted = img_tag("/storage/", "bad\"key", 400u32, 200u32, p.widths, Format.WebP, ImgOptions {
+            alt: "x",
+            sizes: "100vw",
+            avif: true,
+        }).into_str()
+        assert !quoted.contains("bad\"key")
+        assert quoted.contains("bad&quot;key")
+
         assert parse_copy_path("/storage/abc123/240w-q80.webp", "/storage/") == .Some(Copy { key: "abc123", width: 240u32, quality: 80u32, format: Format.WebP })
         assert parse_copy_path("/storage/abc123/240w-q50.avif", "/storage/") == .Some(Copy { key: "abc123", width: 240u32, quality: 50u32, format: Format.Avif })
         for odd in ["w240.webp", "0240w-q80.webp", "240w-q080.webp", "240w-q0.webp", "240w-q101.webp", "240w-q80.gif", "240w-q80", "x/240w-q80.webp"] {

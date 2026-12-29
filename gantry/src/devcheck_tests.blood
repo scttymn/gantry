@@ -53,6 +53,99 @@ test "devcheck passes clean app and lists rule catalog" {
     }
 }
 
+test "devcheck enforces development-guard, cached-scope, and cache-set-cookie" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/badcache/src")?
+        std.sys.write_text("/badcache/src/main.blood", """
+namespace badcache
+
+pub const ROUTE_HOME: u32 = 1u32
+pub const ROUTE_DASH: u32 = 2u32
+
+pub fn build(mut rt: gantry.web.Router) {
+    rt.dev_timing = true
+    rt.cached_get("/", ROUTE_HOME)
+    rt.get("/dash", ROUTE_DASH)
+}
+
+pub fn dispatch(id: u32, mut ctx: gantry.web.Context) -> http.Response {
+    match id {
+        ROUTE_HOME => {
+            let _ = ctx.cookie("session")
+            ctx.set_cookie("seen", "1")
+            ctx.text(200u16, "hi")
+        }
+        ROUTE_DASH => {
+            let _ = ctx.cookie("session")
+            ctx.set_cookie("ok", "1")
+            ctx.text(200u16, "dash")
+        }
+        _ => ctx.text(404u16, "no"),
+    }
+}
+""")?
+        let rep = check_dir("/badcache")
+        assert rep.strict_failed()
+        let txt = rep.format_text()
+        assert txt.contains("development-guard")
+        assert txt.contains("cached-scope")
+        assert txt.contains("cache-set-cookie")
+
+        std.sys.Fs.make_dir_all("/okdev/src")?
+        std.sys.write_text("/okdev/src/main.blood", """
+namespace okdev
+
+pub const ROUTE_HOME: u32 = 1u32
+
+pub fn build(mut rt: gantry.web.Router, is_dev: bool) {
+    if is_dev {
+        rt.dev_timing = true
+    }
+    rt.cached_get("/", ROUTE_HOME)
+}
+
+pub fn dispatch(id: u32, ctx: gantry.web.Context) -> http.Response {
+    match id {
+        ROUTE_HOME => ctx.text(200u16, "public"),
+        _ => ctx.text(404u16, "no"),
+    }
+}
+""")?
+        let ok_rep = check_dir("/okdev")
+        assert !ok_rep.strict_failed()
+
+        std.sys.Fs.make_dir_all("/trickydev/src")?
+        std.sys.write_text("/trickydev/src/main.blood", """
+namespace trickydev
+
+pub fn bad_guards(mut rt: gantry.web.Router, is_dev: bool, device: bool) {
+    if is_dev {
+        let _ = device
+    } else {
+        rt.dev_timing = true
+    }
+    if !is_dev {
+        rt.dev_reload = .Some(gantry.web.ReloadState.new())
+    }
+    if device {
+        rt.dev_panel_html = "<div></div>"
+    }
+    if is_dev || device {
+        rt.dev_timing = true
+    }
+}
+""")?
+        let tricky_rep = check_dir("/trickydev")
+        let dev_count: u64 = 0u64
+        for f in tricky_rep.findings {
+            if f.rule == "development-guard" {
+                dev_count += 1u64
+            }
+        }
+        assert dev_count == 4u64
+    }
+}
+
 test "devcheck ignored-error catches bad forms including multi-line and tests, and cannot be excused" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/bad/src")?

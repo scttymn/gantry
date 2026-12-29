@@ -481,6 +481,7 @@ priv fn copy_response(c: gantry.images.Copy, move bytes: Vec<u8>) -> http.Respon
 
 pub fn Store.serve_ready(s: Store, req: http.Request, request_path: str) -> Option<http.Response> needs { std.sys.Fs, std.sys.Stdio } {
     let .Some(wanted) = gantry.images.parse_copy_path(request_path, s.prefix) else { return .None }
+    let .Some(bytes) = s.images.read_copy(wanted) else { return .None }
     if req.header("If-None-Match") is .Some(inm) {
         let trimmed = inm.trim()
         let clean_inm = if trimmed.starts_with("W/") { trimmed[2..trimmed.len()].trim().clone() } else { trimmed }
@@ -493,7 +494,6 @@ pub fn Store.serve_ready(s: Store, req: http.Request, request_path: str) -> Opti
             )
         }
     }
-    let .Some(bytes) = s.images.read_copy(wanted) else { return .None }
     .Some(copy_response(wanted, move bytes))
 }
 
