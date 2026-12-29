@@ -1402,6 +1402,83 @@ pub fn request_login_code_with(
     issued.value
 }
 
+priv fn verify_login_code_tx(
+    tx_id: u64,
+    cfg: EmailCodesConfig,
+    ch_digest: str,
+    trimmed_code: str,
+    verify_quotas: [QuotaSpec],
+    now_s: i64,
+    ver_ts: i64,
+) -> (i64, i64, Option<User>) needs { sql.Db, gantry.native.Native } fails { gantry.db.Error } {
+    let w = check_quotas_tx(tx_id, cfg.key, verify_quotas, now_s)?
+    if w > 0 {
+        return (1, w, .None)
+    }
+    let rows = gantry.db.tx_query_rows_id(
+        tx_id,
+        "SELECT email_address, code_digest, expires_at, attempts FROM auth_login_codes WHERE challenge_digest = $1 LIMIT 1",
+        [sql.Val.Text(ch_digest.clone())],
+    )?
+    if rows.items.is_empty() {
+        return (2, 0, .None)
+    }
+    let email = gantry.db.val_str(rows.items[0].vals[0])
+    let expected = gantry.db.val_str(rows.items[0].vals[1])
+    let exp = rows.items[0].vals[2].as_i64() ?? 0
+    let attempts = rows.items[0].vals[3].as_i64() ?? 0
+    if now_s >= exp {
+        let _ = gantry.db.tx_exec_id(tx_id, "DELETE FROM auth_login_codes WHERE challenge_digest = $1", [sql.Val.Text(ch_digest.clone())])?
+        return (2, 0, .None)
+    }
+    if attempts >= CODE_ATTEMPTS {
+        let _ = gantry.db.tx_exec_id(tx_id, "DELETE FROM auth_login_codes WHERE challenge_digest = $1", [sql.Val.Text(ch_digest.clone())])?
+        return (3, 0, .None)
+    }
+    let actual = code_digest_hmac(cfg.key, "login", "$ch_digest\0$email\0$trimmed_code")
+    let matched = trimmed_code.len() == 6u64 && gantry.native.Native.ct_eq(std.bytes.of_str(expected), std.bytes.of_str(actual))
+    if !matched {
+        let next_attempts = attempts + 1
+        if next_attempts >= CODE_ATTEMPTS {
+            let _ = gantry.db.tx_exec_id(tx_id, "DELETE FROM auth_login_codes WHERE challenge_digest = $1", [sql.Val.Text(ch_digest.clone())])?
+            return (3, 0, .None)
+        }
+        let _ = gantry.db.tx_exec_id(
+            tx_id,
+            "UPDATE auth_login_codes SET attempts = attempts + 1 WHERE challenge_digest = $1",
+            [sql.Val.Text(ch_digest.clone())],
+        )?
+        return (2, 0, .None)
+    }
+    let _ = gantry.db.tx_exec_id(tx_id, "DELETE FROM auth_login_codes WHERE challenge_digest = $1", [sql.Val.Text(ch_digest.clone())])?
+    let urows = gantry.db.tx_query_rows_id(
+        tx_id,
+        "SELECT u.id FROM users u JOIN auth_identities i ON i.user_id = u.id AND i.provider = 'email' WHERE i.subject = $1 LIMIT 1",
+        [sql.Val.Text(email.clone())],
+    )?
+    let uid: i64 = if !urows.items.is_empty() {
+        urows.items[0].vals[0].as_i64() ?? 0
+    } else {
+        if !cfg.signup {
+            return (4, 0, .None)
+        }
+        let new_id = insert_user_row_tx(tx_id, now_s)?
+        let _ = gantry.db.tx_exec_id(
+            tx_id,
+            "INSERT INTO auth_identities (provider, subject, user_id, email_address, password_digest, verified_at) VALUES ('email', $1, $2, $3, '', $4) ON CONFLICT DO NOTHING",
+            [sql.Val.Text(email.clone()), sql.Val.Int(new_id), sql.Val.Text(email.clone()), sql.Val.Int(ver_ts)],
+        )?
+        let r2 = gantry.db.tx_query_rows_id(
+            tx_id,
+            "SELECT user_id FROM auth_identities WHERE provider = 'email' AND subject = $1 LIMIT 1",
+            [sql.Val.Text(email.clone())],
+        )?
+        if !r2.items.is_empty() { r2.items[0].vals[0].as_i64() ?? new_id } else { new_id }
+    }
+    let proved = prove_email_tx(tx_id, uid, now_s)?
+    (0, 0, .Some(proved))
+}
+
 pub fn verify_login_code_with(
     cfg: EmailCodesConfig,
     challenge: str,
@@ -1422,87 +1499,14 @@ pub fn verify_login_code_with(
     let ver_ts = if now_s > 0 { now_s } else { 1 }
     let verify_quotas: Vec<QuotaSpec> = [QuotaSpec { key: "verify-ip:$clean_ip", rate: verify_per_ip_rate() }]
 
-    let outcome: i64 = 2
-    let out_wait: i64 = 0
-    let out_user: Option<User> = .None
-
     let tx_res: Result<(i64, i64, Option<User>), gantry.db.Error> = try {
         gantry.db.tx_write { tx_id =>
-            let w = check_quotas_tx(tx_id, cfg.key, verify_quotas, now_s)?
-            if w > 0 {
-                return (1, w, .None)
-            }
-            let rows = gantry.db.tx_query_rows_id(
-                tx_id,
-                "SELECT email_address, code_digest, expires_at, attempts FROM auth_login_codes WHERE challenge_digest = $1 LIMIT 1",
-                [sql.Val.Text(ch_digest.clone())],
-            )?
-            if rows.items.is_empty() {
-                return (2, 0, .None)
-            }
-            let email = gantry.db.val_str(rows.items[0].vals[0])
-            let expected = gantry.db.val_str(rows.items[0].vals[1])
-            let exp = rows.items[0].vals[2].as_i64() ?? 0
-            let attempts = rows.items[0].vals[3].as_i64() ?? 0
-            if now_s >= exp {
-                let _ = gantry.db.tx_exec_id(tx_id, "DELETE FROM auth_login_codes WHERE challenge_digest = $1", [sql.Val.Text(ch_digest.clone())])?
-                return (2, 0, .None)
-            }
-            if attempts >= CODE_ATTEMPTS {
-                let _ = gantry.db.tx_exec_id(tx_id, "DELETE FROM auth_login_codes WHERE challenge_digest = $1", [sql.Val.Text(ch_digest.clone())])?
-                return (3, 0, .None)
-            }
-            let actual = code_digest_hmac(cfg.key, "login", "$ch_digest\0$email\0$trimmed_code")
-            let matched = trimmed_code.len() == 6u64 && gantry.native.Native.ct_eq(std.bytes.of_str(expected), std.bytes.of_str(actual))
-            if !matched {
-                let next_attempts = attempts + 1
-                if next_attempts >= CODE_ATTEMPTS {
-                    let _ = gantry.db.tx_exec_id(tx_id, "DELETE FROM auth_login_codes WHERE challenge_digest = $1", [sql.Val.Text(ch_digest.clone())])?
-                    return (3, 0, .None)
-                }
-                let _ = gantry.db.tx_exec_id(
-                    tx_id,
-                    "UPDATE auth_login_codes SET attempts = attempts + 1 WHERE challenge_digest = $1",
-                    [sql.Val.Text(ch_digest.clone())],
-                )?
-                return (2, 0, .None)
-            }
-            let _ = gantry.db.tx_exec_id(tx_id, "DELETE FROM auth_login_codes WHERE challenge_digest = $1", [sql.Val.Text(ch_digest.clone())])?
-            let urows = gantry.db.tx_query_rows_id(
-                tx_id,
-                "SELECT u.id FROM users u JOIN auth_identities i ON i.user_id = u.id AND i.provider = 'email' WHERE i.subject = $1 LIMIT 1",
-                [sql.Val.Text(email.clone())],
-            )?
-            let uid: i64 = if !urows.items.is_empty() {
-                urows.items[0].vals[0].as_i64() ?? 0
-            } else {
-                if !cfg.signup {
-                    return (4, 0, .None)
-                }
-                let new_id = insert_user_row_tx(tx_id, now_s)?
-                let _ = gantry.db.tx_exec_id(
-                    tx_id,
-                    "INSERT INTO auth_identities (provider, subject, user_id, email_address, password_digest, verified_at) VALUES ('email', $1, $2, $3, '', $4) ON CONFLICT DO NOTHING",
-                    [sql.Val.Text(email.clone()), sql.Val.Int(new_id), sql.Val.Text(email.clone()), sql.Val.Int(ver_ts)],
-                )?
-                let r2 = gantry.db.tx_query_rows_id(
-                    tx_id,
-                    "SELECT user_id FROM auth_identities WHERE provider = 'email' AND subject = $1 LIMIT 1",
-                    [sql.Val.Text(email.clone())],
-                )?
-                if !r2.items.is_empty() { r2.items[0].vals[0].as_i64() ?? new_id } else { new_id }
-            }
-            let proved = prove_email_tx(tx_id, uid, now_s)?
-            (0, 0, .Some(proved))
+            verify_login_code_tx(tx_id, cfg, ch_digest, trimmed_code, verify_quotas, now_s, ver_ts)?
         }?
     }
-    match tx_res {
+    let (outcome, out_wait, out_user) = match tx_res {
         .Err(e) => fail Error.Db(e),
-        .Ok(tuple) => {
-            outcome = tuple.0
-            out_wait = tuple.1
-            out_user = tuple.2
-        }
+        .Ok(tuple) => tuple,
     }
     if outcome == 1 {
         fail Error.RateLimited { retry_after_secs: out_wait }
@@ -1517,6 +1521,90 @@ pub fn verify_login_code_with(
         .Some(u) => u,
         .None => fail Error.InvalidCredentials,
     }
+}
+
+pub fn sign_in_with_login_code(
+    cfg: EmailCodesConfig,
+    challenge: str,
+    code: str,
+    ip: str,
+    user_agent: str = "",
+    bound_to: str = "",
+) -> SignedIn needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native } fails { Error } {
+    validate_email_codes(cfg)?
+    let clean_ip = ip.trim()
+    if clean_ip.is_empty() {
+        fail Error.InvalidConfig { detail: "auth: login code verification needs a client IP" }
+    }
+    if challenge.is_empty() {
+        fail Error.InvalidCredentials
+    }
+    let issued = try {
+        gantry.token.new("ses_")?
+    } catch {
+        gantry.native.Error.CryptoFailed
+            | gantry.native.Error.AuthFailed
+            | gantry.native.Error.EncodeFailed
+            | gantry.native.Error.InvalidInput => fail Error.RandomFailed,
+    }
+    let ch_digest = gantry.token.digest(challenge)
+    let trimmed_code = code.trim()
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000
+    let ver_ts = if now_s > 0 { now_s } else { 1 }
+    let verify_quotas: Vec<QuotaSpec> = [QuotaSpec { key: "verify-ip:$clean_ip", rate: verify_per_ip_rate() }]
+
+    let tx_res: Result<(i64, i64, Option<User>, i64), gantry.db.Error> = try {
+        gantry.db.tx_write { tx_id =>
+            let (out_code, wait_s, user_opt) = verify_login_code_tx(tx_id, cfg, ch_digest, trimmed_code, verify_quotas, now_s, ver_ts)?
+            let .Some(u) = user_opt else {
+                return (out_code, wait_s, .None, 0i64)
+            }
+            let _ = gantry.db.tx_exec_id(
+                tx_id,
+                "INSERT INTO sessions (user_id, token_digest, ip_address, user_agent, bound_to, created_at, last_seen_at) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                [
+                    sql.Val.Int(u.id),
+                    sql.Val.Text(issued.digest.clone()),
+                    sql.Val.Text(clean_ip.clone()),
+                    sql.Val.Text(user_agent.clone()),
+                    sql.Val.Text(bound_to.clone()),
+                    sql.Val.Int(now_s),
+                    sql.Val.Int(now_s),
+                ],
+            )?
+            let srows = gantry.db.tx_query_rows_id(
+                tx_id,
+                "SELECT id FROM sessions WHERE token_digest = $1",
+                [sql.Val.Text(issued.digest.clone())],
+            )?
+            let sid = if !srows.items.is_empty() { srows.items[0].vals[0].as_i64() ?? 0i64 } else { 0i64 }
+            (0i64, 0i64, .Some(u), sid)
+        }?
+    }
+    let (outcome, out_wait, out_user, sid) = match tx_res {
+        .Err(e) => fail Error.Db(e),
+        .Ok(tuple) => tuple,
+    }
+    if outcome == 1 {
+        fail Error.RateLimited { retry_after_secs: out_wait }
+    }
+    if outcome == 3 {
+        fail Error.TooManyAttempts
+    }
+    if outcome == 4 {
+        fail Error.SignupDisabled
+    }
+    let .Some(u) = out_user else {
+        fail Error.InvalidCredentials
+    }
+    let sess = Session {
+        id: sid,
+        user_id: u.id,
+        bound_to: bound_to.clone(),
+        created_at: now_s,
+        last_seen_at: now_s,
+    }
+    SignedIn { user: u, session: sess, token: issued.value }
 }
 
 pub fn request_email_change_with(
