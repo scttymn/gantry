@@ -11,7 +11,7 @@ require (
 	github.com/PuerkitoBio/goquery v1.14.0 // indirect
 	github.com/adhocore/gronx v1.20.17 // indirect
 	github.com/andybalholm/cascadia v1.3.5 // indirect
-	github.com/ebitengine/purego v0.10.1 // indirect
+	github.com/ebitengine/purego v0.11.3 // indirect
 	github.com/gen2brain/avif v0.6.0 // indirect
 	github.com/gen2brain/webp v0.6.4 // indirect
 	github.com/jackc/pgpassfile v1.0.0 // indirect
