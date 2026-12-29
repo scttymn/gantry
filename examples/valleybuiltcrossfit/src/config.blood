@@ -28,11 +28,7 @@ pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } {
     let data_dir = env_or("DATA_DIR", if dev_mode { ".gantry/data" } else { "/data" })
     let db_path = env_or("DATABASE_PATH", std.path.join(data_dir, "valleybuiltcrossfit.sqlite3"))
     let raw_secret = std.sys.Env.var("SECRET_KEY") ?? ""
-    let secret_key = if raw_secret.is_empty() && dev_mode {
-        "dev-vbc-secret-key-0123456789abcdef0123456789"
-    } else {
-        raw_secret
-    }
+    let secret_key = raw_secret.trim()
     let assets_dir = env_or("ASSETS_DIR", if (try { std.sys.Fs.exists("assets")? } catch { _ => false }) { "assets" } else { "/assets" })
     let seed_photos_dir = env_or("SEED_PHOTOS_DIR", if (try { std.sys.Fs.exists("db/seeds/photos")? } catch { _ => false }) { "db/seeds/photos" } else { "/db/seeds/photos" })
     let site_host = env_or("SITE_HOST", if dev_mode { "valleybuiltcrossfit.localhost" } else { "valleybuiltcrossfit.com" })

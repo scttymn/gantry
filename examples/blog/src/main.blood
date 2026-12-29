@@ -87,11 +87,12 @@ DROP TABLE IF EXISTS posts;
     ]
 }
 
-pub fn migrate_all() needs { sql.Db } fails { gantry.db.Error } {
+pub fn migrate_all() needs { sql.Db, std.sys.Clock } fails { gantry.db.Error } {
     let _ = gantry.db.migrate(gantry.auth.migrations(), "gantry_auth_migrations")?
     let _ = gantry.db.migrate(gantry.jobs.migrations(), "gantry_jobs_migrations")?
     let _ = gantry.db.migrate(gantry.storage.migrations(), "gantry_storage_migrations")?
     let _ = gantry.db.migrate(post_migrations(), "app_migrations")?
+    let _ = try { gantry.auth.migrate_legacy_identities()?; true } catch { _ => false }
     gantry.db.ensure_version_table()?
 }
 
@@ -103,6 +104,16 @@ pub fn build_app(
     dev_panel_html: str = "",
 ) -> App needs { std.sys.Random } fails { gantry.sign.Error } {
     let signer = gantry.sign.Signer.from_str(secret)?
+    build_app_with_signer(move signer, fast_hash, dev_mode, dev_reload, dev_panel_html)
+}
+
+pub fn build_app_with_signer(
+    move signer: gantry.sign.Signer,
+    fast_hash: bool = false,
+    dev_mode: bool = false,
+    dev_reload: bool = false,
+    dev_panel_html: str = "",
+) -> App needs { std.sys.Random } {
     let assets = gantry.assets.Assets.new("/assets/")
     assets.register_text("site.css", "body{font-family:system-ui,sans-serif;max-width:44rem;margin:2rem auto;padding:0 1rem;line-height:1.6}h1{margin-bottom:.5rem}.flash{padding:.75rem;background:#eef;border-radius:6px}")
     assets.register_text("live.js", LIVE_CLIENT_JS.clone())
@@ -447,7 +458,7 @@ priv fn drop_cache_lock(move m: std.sync.Mutex<gantry.web.PageCache>) {
 
 pub const STREAM_ROUTE_LIVE: u32 = 100u32
 
-pub layer BlogExchange(app: App): http.Exchange needs { sql.Db, std.sys.Clock, std.sys.Random, http.SseHub, gantry.native.Native } {
+pub layer BlogExchange(app: App, peers: gantry.web.PeerTracker): http.Exchange needs { sql.Db, std.sys.Clock, std.sys.Random, http.SseHub, gantry.native.Native } {
     let cache_lock: std.sync.Mutex<gantry.web.PageCache> = new_cache_lock()
     defer drop_cache_lock(move cache_lock)
 
@@ -467,14 +478,15 @@ pub layer BlogExchange(app: App): http.Exchange needs { sql.Db, std.sys.Clock, s
         let rx_copy = std.bytes.Bytes.new()
         rx_copy.push_bytes(req.rx.view_of())
         let owned_req = http.Request.from_wire(req.wire(), move rx_copy)
+        let peer_ip = peers.ip_for(meta.conn_id)
         if owned_req.method() is .Get | .Head {
             let resp = cache_lock.with { mut cache =>
-                handle_request(app, move owned_req, "127.0.0.1", mut cache)
+                handle_request(app, move owned_req, peer_ip, mut cache)
             }
             return http.Outcome.Reply(move resp)
         }
         let no_cache = gantry.web.PageCache.new()
-        http.Outcome.Reply(handle_request(app, move owned_req, "127.0.0.1", mut no_cache))
+        http.Outcome.Reply(handle_request(app, move owned_req, peer_ip, mut no_cache))
     }
 
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
@@ -482,7 +494,7 @@ pub layer BlogExchange(app: App): http.Exchange needs { sql.Db, std.sys.Clock, s
     }
 }
 
-priv fn run_db_command(sub: str) -> u8 needs { sql.Db, std.sys.Stdio } {
+priv fn run_db_command(sub: str) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
     match sub {
         "migrate" => {
             try {
@@ -531,23 +543,24 @@ pub fn main() -> u8 {
         } else {
             ""
         }
-        let raw_secret = std.sys.Env.var("SECRET_KEY") ?? ""
-        let secret = if raw_secret.is_empty() && dev_mode {
-            "dev-secret-key-0123456789abcdef0123456789"
-        } else {
-            raw_secret
-        }
-        let app = try {
-            build_app(secret, false, dev_mode, dev_reload, panel_html)?
+        let raw_secret = (std.sys.Env.var("SECRET_KEY") ?? "").trim()
+        let mail_cfg = try {
+            gantry.mail.Config.from_env(gantry_env)?
         } catch {
-            _ => {
-                std.sys.Stdio.eprintln("blog: SECRET_KEY must be at least 32 bytes")
+            e => {
+                std.sys.Stdio.eprintln("blog: invalid mail configuration: $e")
                 return 1u8
             }
         }
+        if mail_cfg.startup_warning(gantry_env) is .Some(warn) {
+            std.sys.Stdio.eprintln("blog: $warn")
+        }
         if !args.is_empty() && args[0] == "--routes" {
+            let tmp_key = Vec.filled<u8>(32u64, 1u8)
+            let tmp_signer = try { gantry.sign.Signer.new(tmp_key)? } catch { _ => return 1u8 }
+            let tmp_app = build_app_with_signer(move tmp_signer, false, dev_mode, dev_reload, panel_html)
             let ok = try {
-                std.sys.Stdio.write_out("${app.router.routes_json()}\n")?
+                std.sys.Stdio.write_out("${tmp_app.router.routes_json()}\n")?
                 true
             } catch {
                 std.sys.IoError { .. } => false,
@@ -563,10 +576,24 @@ pub fn main() -> u8 {
         }
         let db_path = std.sys.Env.var("DATABASE_PATH") ?? "blog.sqlite3"
         try {
-            provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}), gantry.mail.Mailer.DbInbox } {
+            provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}), gantry.mail.Mailer.Configured(mail_cfg) } {
                 if !db_cmd.is_empty() {
                     return run_db_command(db_cmd)
                 }
+                let signer_key = try {
+                    gantry.sign.key_from_db(raw_secret, dev_mode || gantry_env == "test")?
+                } catch {
+                    gantry.sign.Error.BlankSecretInProd => {
+                        std.sys.Stdio.eprintln("blog: SECRET_KEY env var (>= 32 bytes) is required in production")
+                        return 1u8
+                    }
+                    _ => {
+                        std.sys.Stdio.eprintln("blog: SECRET_KEY must be at least 32 bytes")
+                        return 1u8
+                    }
+                }
+                let signer = try { gantry.sign.Signer.new(signer_key)? } catch { _ => return 1u8 }
+                let app = build_app_with_signer(move signer, false, dev_mode, dev_reload, panel_html)
                 try {
                     migrate_all()?
                 } catch {
@@ -630,9 +657,11 @@ pub fn main() -> u8 {
                 }
                 try {
                     provide { http.SseHub.Memory(http.SseHubConfig {}) } {
-                        provide { BlogExchange(app) } {
+                        let peers = gantry.web.PeerTracker.new()
+                        defer peers.release()
+                        provide { BlogExchange(app, peers) } {
                             try {
-                                gantry.web.serve_exchange_addr(addr)?
+                                gantry.web.serve_exchange_addr_with_peers(addr, peers)?
                             } catch {
                                 std.sys.IoError { .. } => {
                                     std.sys.Stdio.eprintln("blog: server I/O error")

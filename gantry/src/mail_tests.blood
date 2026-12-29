@@ -58,3 +58,149 @@ test "mailer rejects invalid addresses" {
         assert bad
     }
 }
+
+test "mail config refuses inbox in prod, defaults to disabled in prod, and emits startup warning" {
+    // Dev defaults to inbox
+    let dev_cfg = Config.from_values("development", "", "", "", "", "", "", "")?
+    assert dev_cfg.driver == Driver.Inbox
+    assert dev_cfg.is_ready()
+    assert dev_cfg.is_capturing()
+    assert dev_cfg.startup_warning("development").is_none()
+
+    // Production without SMTP defaults to Disabled with loud warning (NEVER Inbox!)
+    let prod_disabled = Config.from_values("production", "", "", "", "", "", "", "")?
+    assert prod_disabled.driver == Driver.Disabled
+    assert !prod_disabled.is_ready()
+    assert !prod_disabled.is_capturing()
+    assert prod_disabled.startup_warning("production").is_some()
+
+    // Production with MAIL_DRIVER=inbox MUST fail config
+    let inbox_in_prod = try {
+        let _ = Config.from_values("production", "inbox", "a@b.com", "", "", "", "", "")?
+        false
+    } catch {
+        Error.ConfigError { .. } => true,
+        _ => false,
+    }
+    assert inbox_in_prod
+
+    // Production with SMTP_HOST defaults to Smtp
+    let prod_smtp = Config.from_values("production", "", "FOOTHOLD <noreply@playfoothold.com>", "smtp.example.com", "587", "user", "pass", "mandatory")?
+    assert prod_smtp.driver == Driver.Smtp
+    assert prod_smtp.port == 587u16
+    assert prod_smtp.is_ready()
+    assert !prod_smtp.is_capturing()
+    assert prod_smtp.startup_warning("production").is_none()
+
+    // extract_bare_email handles display names
+    assert extract_bare_email("FOOTHOLD <noreply@playfoothold.com>") == "noreply@playfoothold.com"
+    assert extract_bare_email("plain@example.com") == "plain@example.com"
+
+    // Mailer.Configured(Disabled) fails with DeliveryDisabled and NEVER writes to inbox_messages
+    provide { std.sys.Clock.Test, gantry.native.Live, sql.sqlite.Memory, Mailer.Configured(prod_disabled) } {
+        let refused = try {
+            Mailer.send(Message {
+                from: "noreply@playfoothold.com",
+                to: "player@example.com",
+                subject: "Sign-in code",
+                text: "Your code is 654321",
+            })?
+            false
+        } catch {
+            Error.DeliveryDisabled => true,
+            _ => false,
+        }
+        assert refused
+        assert inbox_messages()?.is_empty()
+    }
+}
+
+test "mailer smtp delivers real RFC-5322 email over TCP via libcurl" {
+    provide { std.sys.Host, gantry.native.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // Bind an ephemeral local TCP listener acting as a minimal SMTP server
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, 0u16),
+            std.sys.ListenOptions { reuse_addr: true },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let captured = std.sync.Shared.new_mutex("")
+        defer std.sync.Shared.release_mutex(move captured)
+
+        let smtp_cfg = Config {
+            driver: Driver.Smtp,
+            from: "FOOTHOLD <noreply@playfoothold.com>",
+            host: "127.0.0.1",
+            port,
+            tls: TlsMode.None,
+        }
+        provide { sql.sqlite.Memory, Mailer.Configured(smtp_cfg) } {
+            let send_ok = false
+            scope {
+                let srv = fork {
+                    let cap_s = captured.share()
+                    defer std.sync.Shared.release_mutex(move cap_s)
+                    let conn_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { _ => .None }
+                    match move conn_opt {
+                        .Some(conn) => {
+                            defer std.sys.Net.close_quiet(move conn)
+                            let _ = try { std.sys.Net.send(conn, std.bytes.of_str("220 localhost ESMTP ready\r\n"))?; true } catch { _ => false }
+                            let acc = std.bytes.Bytes.new()
+                            let in_data = false
+                            for _ in 0..32 {
+                                let buf = std.bytes.Bytes.new()
+                                let n = try { std.sys.Net.recv_upto(conn, mut buf, 4096u64)? } catch { _ => 0u64 }
+                                if n == 0u64 { break }
+                                acc.push_bytes(buf.view_of())
+                                let s = acc.to_str() ?? ""
+                                if in_data {
+                                    if s.contains("\r\n.\r\n") {
+                                        let _ = try { std.sys.Net.send(conn, std.bytes.of_str("250 2.0.0 queued\r\n"))?; true } catch { _ => false }
+                                        in_data = false
+                                    }
+                                } else {
+                                    let chunk = buf.to_str() ?? ""
+                                    let up = std.text.ascii_upper_str(chunk)
+                                    if up.contains("EHLO") || up.contains("HELO") {
+                                        let _ = try { std.sys.Net.send(conn, std.bytes.of_str("250-localhost\r\n250 OK\r\n"))?; true } catch { _ => false }
+                                    } else if up.contains("MAIL FROM") || up.contains("RCPT TO") {
+                                        let _ = try { std.sys.Net.send(conn, std.bytes.of_str("250 OK\r\n"))?; true } catch { _ => false }
+                                    } else if up.contains("DATA") {
+                                        in_data = true
+                                        let _ = try { std.sys.Net.send(conn, std.bytes.of_str("354 Go ahead\r\n"))?; true } catch { _ => false }
+                                    } else if up.contains("QUIT") {
+                                        let _ = try { std.sys.Net.send(conn, std.bytes.of_str("221 Bye\r\n"))?; true } catch { _ => false }
+                                        break
+                                    }
+                                }
+                            }
+                            let full = acc.to_str() ?? ""
+                            cap_s.with_mutex { mut out => out = full.clone() }
+                        }
+                        .None => {}
+                    }
+                }
+                send_ok = try {
+                    Mailer.send(Message {
+                        from: "",
+                        to: "commander@example.com",
+                        subject: "Your Foothold sign-in code",
+                        text: "Your code is 849201.",
+                        html: "<p>Your code is <b>849201</b>.</p>",
+                    })?
+                    true
+                } catch {
+                    _ => false,
+                }
+                let _ = std.tasks.Task.join_ok(move srv)
+            }
+            assert send_ok
+        }
+
+        let wire = captured.with_mutex { mut s => s.clone() }
+        assert wire.contains("MAIL FROM:<noreply@playfoothold.com>")
+        assert wire.contains("RCPT TO:<commander@example.com>")
+        assert wire.contains("Subject: Your Foothold sign-in code")
+        assert wire.contains("849201")
+    }
+}

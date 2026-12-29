@@ -34,6 +34,18 @@ pub shareable extern service Sys {
         mut out_err_code: i32,
     ) -> u64 = "gantry_native_curl_request"
     fn curl_copy_and_free(handle: u64, mut hdr_dst: [u8], mut body_dst: [u8]) -> i32 = "gantry_native_curl_copy_and_free"
+    fn smtp_send(
+        url: [u8],
+        username: [u8],
+        password: [u8],
+        mail_from: [u8],
+        mail_to: [u8],
+        payload: [u8],
+        tls_mode: i32,
+        timeout_ms: u64,
+    ) -> i32 = "gantry_native_smtp_send"
+    fn peer_ip(fd: i32, mut out: [u8]) -> i32 = "gantry_native_peer_ip"
+    fn resolve_host(host: [u8], mut out: [u8]) -> i32 = "gantry_native_resolve_host"
 }
 
 pub shareable service Native {
@@ -47,6 +59,18 @@ pub shareable service Native {
     fn aes256gcm_open(key: [u8], nonce: [u8], aad: [u8], sealed: [u8]) -> Vec<u8> fails { Error }
     fn webp_encode_rgba(rgba: [u8], w: u32, h: u32, quality: u32) -> Vec<u8> fails { Error }
     fn avif_encode_rgba(rgba: [u8], w: u32, h: u32, quality: u32, speed: u32) -> Vec<u8> fails { Error }
+    fn smtp_send(
+        url: str,
+        username: str,
+        password: str,
+        mail_from: str,
+        mail_to: str,
+        payload: [u8],
+        tls_mode: i32,
+        timeout_ms: u64,
+    ) -> i32
+    fn peer_ip(fd: i32) -> str
+    fn resolve_host(host: str) -> Vec<str>
 }
 
 pub layer Native.Live: Native needs { Sys } {
@@ -145,6 +169,57 @@ pub layer Native.Live: Native needs { Sys } {
         let rc = Sys.buf_copy_and_free(hnd, mut out.items.slice_mut(0u64, out_len))
         if rc != 0 {
             fail Error.EncodeFailed
+        }
+        out
+    }
+
+    fn smtp_send(
+        url: str,
+        username: str,
+        password: str,
+        mail_from: str,
+        mail_to: str,
+        payload: [u8],
+        tls_mode: i32,
+        timeout_ms: u64,
+    ) -> i32 {
+        Sys.smtp_send(
+            std.bytes.of_str(url),
+            std.bytes.of_str(username),
+            std.bytes.of_str(password),
+            std.bytes.of_str(mail_from),
+            std.bytes.of_str(mail_to),
+            payload,
+            tls_mode,
+            timeout_ms,
+        )
+    }
+
+    fn peer_ip(fd: i32) -> str {
+        let buf: [u8; 64] = [0u8; 64]
+        let n = Sys.peer_ip(fd, mut buf)
+        if n <= 0 || n > 64 {
+            return ""
+        }
+        std.text.from_utf8_slice(buf[0..n.to_u64()]) ?? ""
+    }
+
+    fn resolve_host(host: str) -> Vec<str> {
+        let out: Vec<str> = []
+        if host.trim().is_empty() {
+            return out
+        }
+        let buf = Vec.filled<u8>(1024u64, 0u8)
+        let n = Sys.resolve_host(std.bytes.of_str(host.trim()), mut buf.items.slice_mut(0u64, 1024u64))
+        if n <= 0 || n.to_u64() > 1024u64 {
+            return out
+        }
+        let text = std.text.from_utf8_slice(buf.view_of()[0..n.to_u64()]) ?? ""
+        for line in text.lines() {
+            let t = line.trim()
+            if !t.is_empty() && !out.contains(t) {
+                out.push(move t)
+            }
         }
         out
     }

@@ -1161,16 +1161,12 @@ pub fn get_faq(id: i64) -> Option<Faq> needs { sql.Db } fails { gantry.db.Error 
 }
 
 pub fn list_users() -> Vec<gantry.auth.User> needs { sql.Db } fails { gantry.db.Error } {
-    let rows = gantry.db.query_rows("SELECT id, email_address, password_digest FROM users ORDER BY email_address ASC", [])?
-    let out: Vec<gantry.auth.User> = []
-    for rec in rows.items {
-        out.push(gantry.auth.User {
-            id: rec.vals[0].as_i64() ?? 0,
-            email_address: gantry.db.val_str(rec.vals[1]),
-            password_digest: gantry.db.val_str(rec.vals[2]),
-        })
+    try {
+        gantry.auth.list_users()?
+    } catch {
+        gantry.auth.Error.Db(e) => fail e,
+        _ => [],
     }
-    out
 }
 
 pub fn list_wods_between(first: str, last: str) -> Map<str, Vec<Wod>> needs { sql.Db } fails { gantry.db.Error } {

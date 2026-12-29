@@ -7,7 +7,207 @@ pub const INBOX_MAX_BYTES: u64 = 2_097_152u64
 pub enum Error {
     InvalidAddress { field: str, value: str }
     MessageTooLarge { size: u64, max: u64 }
+    DeliveryDisabled
+    DeliveryFailed { code: i32, detail: str }
+    ConfigError { detail: str }
     Db(gantry.db.Error)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Driver {
+    Inbox
+    Smtp
+    Log
+    Disabled
+}
+
+@derive(Copy, Eq, Show)
+pub enum TlsMode {
+    Mandatory
+    Opportunistic
+    None
+}
+
+@derive(Eq, Show)
+pub struct Config {
+    pub driver: Driver = Driver.Disabled
+    pub from: str = ""
+    pub host: str = ""
+    pub port: u16 = 587u16
+    pub username: str = ""
+    pub password: str = ""
+    pub tls: TlsMode = TlsMode.Mandatory
+    pub inbox_path: str = ""
+}
+
+pub fn extract_bare_email(addr: str) -> str {
+    let trimmed = addr.trim()
+    let lt_opt: Option<u64> = try { .Some(trimmed.find("<")?) } catch { NotFound { .. } => .None }
+    if lt_opt is .Some(lt) {
+        let gt_opt: Option<u64> = try { .Some(trimmed.find_from(">", lt + 1u64)?) } catch { NotFound { .. } => .None }
+        if gt_opt is .Some(gt) {
+            return trimmed[(lt + 1u64)..gt].trim().clone()
+        }
+    }
+    trimmed
+}
+
+pub fn is_valid_address(addr: str) -> bool {
+    let bare = extract_bare_email(addr)
+    if bare.len() < 3u64 || bare.len() > 254u64 { return false }
+    if bare.contains(" ") || bare.contains("\t") || bare.contains("\r") || bare.contains("\n") { return false }
+    let at_opt: Option<u64> = try { .Some(bare.find("@")?) } catch { NotFound { .. } => .None }
+    let .Some(at) = at_opt else { return false }
+    if at == 0u64 || at + 1u64 >= bare.len() { return false }
+    let dom = bare[(at + 1u64)..bare.len()].clone()
+    if dom.contains("@") || dom.starts_with(".") || dom.ends_with(".") { return false }
+    true
+}
+
+pub fn Config.from_values(
+    environment: str,
+    raw_driver: str,
+    raw_from: str,
+    raw_host: str,
+    raw_port: str,
+    raw_username: str,
+    raw_password: str,
+    raw_tls: str,
+    raw_inbox_path: str = "",
+) -> Config fails { Error } {
+    let env = std.text.ascii_lower_str(environment.trim())
+    let is_dev = env == "development" || env == "dev"
+    let is_test = env == "test"
+    let host = raw_host.trim()
+    let from = raw_from.trim()
+    let driver_str = std.text.ascii_lower_str(raw_driver.trim())
+    let eff_driver = if !driver_str.is_empty() {
+        driver_str
+    } else if is_dev {
+        "inbox"
+    } else if is_test {
+        "disabled"
+    } else if !host.is_empty() {
+        "smtp"
+    } else {
+        "disabled"
+    }
+
+    if eff_driver == "disabled" {
+        return Config {
+            driver: Driver.Disabled,
+            from,
+            host,
+            port: 587u16,
+            username: raw_username.trim(),
+            password: raw_password.clone(),
+            tls: TlsMode.Mandatory,
+            inbox_path: raw_inbox_path.trim(),
+        }
+    }
+    if eff_driver == "log" {
+        return Config {
+            driver: Driver.Log,
+            from,
+            host,
+            port: 587u16,
+            username: raw_username.trim(),
+            password: raw_password.clone(),
+            tls: TlsMode.Mandatory,
+            inbox_path: raw_inbox_path.trim(),
+        }
+    }
+    if eff_driver == "inbox" {
+        if !is_dev {
+            fail Error.ConfigError { detail: "mail: the inbox is only available in development" }
+        }
+        let eff_from = if from.is_empty() { "Gantry <no-reply@example.test>" } else { from }
+        if !is_valid_address(eff_from) {
+            fail Error.ConfigError { detail: "mail: MAIL_FROM must be a valid sender address" }
+        }
+        return Config {
+            driver: Driver.Inbox,
+            from: eff_from,
+            host: "",
+            port: 587u16,
+            username: "",
+            password: "",
+            tls: TlsMode.Mandatory,
+            inbox_path: raw_inbox_path.trim(),
+        }
+    }
+    if eff_driver == "smtp" {
+        if host.is_empty() {
+            fail Error.ConfigError { detail: "mail: SMTP_HOST is required" }
+        }
+        let port: u16 = if raw_port.trim().is_empty() {
+            587u16
+        } else {
+            let parsed = try { std.num.parse_u64(raw_port.trim())? } catch { _ => 0u64 }
+            if parsed < 1u64 || parsed > 65535u64 {
+                fail Error.ConfigError { detail: "mail: SMTP_PORT must be between 1 and 65535" }
+            }
+            parsed.to_u16()
+        }
+        let tls_str = std.text.ascii_lower_str(raw_tls.trim())
+        let tls = if tls_str.is_empty() || tls_str == "mandatory" {
+            TlsMode.Mandatory
+        } else if tls_str == "opportunistic" {
+            TlsMode.Opportunistic
+        } else if tls_str == "none" {
+            TlsMode.None
+        } else {
+            fail Error.ConfigError { detail: "mail: unknown SMTP_TLS '$tls_str' (mandatory, opportunistic or none)" }
+        }
+        if !is_valid_address(from) {
+            fail Error.ConfigError { detail: "mail: MAIL_FROM must be a valid sender address" }
+        }
+        return Config {
+            driver: Driver.Smtp,
+            from,
+            host,
+            port,
+            username: raw_username.trim(),
+            password: raw_password.clone(),
+            tls,
+            inbox_path: raw_inbox_path.trim(),
+        }
+    }
+    fail Error.ConfigError { detail: "mail: unknown MAIL_DRIVER '$eff_driver' (inbox, smtp, log or disabled)" }
+}
+
+pub fn Config.from_env(environment: str) -> Config needs { std.sys.Env } fails { Error } {
+    let from = std.sys.Env.var("MAIL_FROM") ?? (std.sys.Env.var("MAILER_FROM") ?? "")
+    Config.from_values(
+        environment,
+        std.sys.Env.var("MAIL_DRIVER") ?? "",
+        from,
+        std.sys.Env.var("SMTP_HOST") ?? "",
+        std.sys.Env.var("SMTP_PORT") ?? "",
+        std.sys.Env.var("SMTP_USERNAME") ?? "",
+        std.sys.Env.var("SMTP_PASSWORD") ?? "",
+        std.sys.Env.var("SMTP_TLS") ?? "",
+        std.sys.Env.var("MAIL_INBOX_PATH") ?? "",
+    )?
+}
+
+pub fn Config.is_ready(c: Config) -> bool {
+    c.driver is .Inbox | .Smtp
+}
+
+pub fn Config.is_capturing(c: Config) -> bool {
+    c.driver is .Inbox
+}
+
+pub fn Config.startup_warning(c: Config, environment: str) -> Option<str> {
+    let env = std.text.ascii_lower_str(environment.trim())
+    if env == "development" || env == "dev" || env == "test" {
+        return .None
+    }
+    if !c.is_ready() {
+        return .Some("WARNING: mail delivery is disabled in production (set SMTP_HOST and MAIL_FROM to send real email; messages are never captured to the database in production)")
+    }
+    .None
 }
 
 @derive(Eq, Show, std.Json)
@@ -28,18 +228,44 @@ pub struct Captured {
 }
 
 pub fn validate(m: Message) fails { Error } {
-    if m.from.trim().is_empty() || !m.from.contains("@") {
+    if !is_valid_address(m.from) {
         fail Error.InvalidAddress { field: "from", value: m.from.clone() }
     }
-    if m.to.trim().is_empty() || !m.to.contains("@") {
+    if !is_valid_address(m.to) {
         fail Error.InvalidAddress { field: "to", value: m.to.clone() }
     }
-    if !m.reply_to.is_empty() && !m.reply_to.contains("@") {
+    if !m.reply_to.is_empty() && !is_valid_address(m.reply_to) {
         fail Error.InvalidAddress { field: "reply_to", value: m.reply_to.clone() }
+    }
+    if m.subject.contains("\r") || m.subject.contains("\n") {
+        fail Error.InvalidAddress { field: "subject", value: m.subject.clone() }
     }
     let total = m.from.len() + m.to.len() + m.reply_to.len() + m.subject.len() + m.text.len() + m.html.len()
     if total > INBOX_MAX_BYTES {
         fail Error.MessageTooLarge { size: total, max: INBOX_MAX_BYTES }
+    }
+}
+
+priv fn push_crlf_body(mut b: std.bytes.Bytes, s: str) {
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let c = s.byte(i)
+        if c == '\r' {
+            b.push_byte('\r')
+            if i + 1u64 < n && s.byte(i + 1u64) == '\n' {
+                b.push_byte('\n')
+                i += 2u64
+                continue
+            }
+            b.push_byte('\n')
+        } else if c == '\n' {
+            b.push_byte('\r')
+            b.push_byte('\n')
+        } else {
+            b.push_byte(c)
+        }
+        i += 1u64
     }
 }
 
@@ -58,18 +284,58 @@ pub fn format_raw(m: Message, at: std.time.Timestamp) -> str {
     b.push_str("Date: ${http.format_date(at)}\r\n")
     if m.html.is_empty() {
         b.push_str("Content-Type: text/plain; charset=utf-8\r\n\r\n")
-        b.push_str(m.text)
+        push_crlf_body(mut b, m.text)
+        b.push_str("\r\n")
     } else {
         let boundary = "gantry-alt-boundary"
         b.push_str("MIME-Version: 1.0\r\n")
         b.push_str("Content-Type: multipart/alternative; boundary=\"$boundary\"\r\n\r\n")
         b.push_str("--$boundary\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n")
-        b.push_str(m.text)
+        push_crlf_body(mut b, m.text)
         b.push_str("\r\n--$boundary\r\nContent-Type: text/html; charset=utf-8\r\n\r\n")
-        b.push_str(m.html)
+        push_crlf_body(mut b, m.html)
         b.push_str("\r\n--$boundary--\r\n")
     }
     b.to_str() ?? ""
+}
+
+pub fn send_smtp(cfg: Config, m: Message) needs { std.sys.Clock, gantry.native.Native } fails { Error } {
+    let eff = Message {
+        from: if m.from.trim().is_empty() { cfg.from.clone() } else { m.from.clone() },
+        to: m.to.clone(),
+        reply_to: m.reply_to.clone(),
+        subject: m.subject.clone(),
+        text: m.text.clone(),
+        html: m.html.clone(),
+    }
+    validate(eff)?
+    if cfg.host.trim().is_empty() {
+        fail Error.ConfigError { detail: "mail: SMTP_HOST is required" }
+    }
+    let port = if cfg.port == 0u16 { 587u16 } else { cfg.port }
+    let scheme = if port == 465u16 && !(cfg.tls is .None) { "smtps" } else { "smtp" }
+    let url = "$scheme://${cfg.host}:$port"
+    let tls_code: i32 = match cfg.tls {
+        .Mandatory => 0,
+        .Opportunistic => 1,
+        .None => 2,
+    }
+    let bare_from = extract_bare_email(eff.from)
+    let bare_to = extract_bare_email(eff.to)
+    let raw = format_raw(eff, std.sys.Clock.wall())
+    let rc = gantry.native.Native.smtp_send(
+        url,
+        cfg.username,
+        cfg.password,
+        "<$bare_from>",
+        "<$bare_to>",
+        std.bytes.of_str(raw),
+        tls_code,
+        15_000u64,
+    )
+    if rc != 0 {
+        fail Error.DeliveryFailed { code: rc, detail: "SMTP delivery failed (curl error ${-rc})" }
+    }
 }
 
 pub service Mailer {
@@ -126,6 +392,31 @@ pub fn capture_to_inbox(m: Message) needs { sql.Db, std.sys.Clock } fails { Erro
 pub layer Mailer.DbInbox: Mailer needs { sql.Db, std.sys.Clock } {
     fn send(m: Message) fails { Error } {
         capture_to_inbox(m)?
+    }
+}
+
+pub layer Mailer.Disabled: Mailer {
+    fn send(_m: Message) fails { Error } {
+        fail Error.DeliveryDisabled
+    }
+}
+
+pub layer Mailer.Configured(cfg: Config): Mailer needs { sql.Db, std.sys.Clock, gantry.native.Native } {
+    fn send(m: Message) fails { Error } {
+        let eff = Message {
+            from: if m.from.trim().is_empty() { cfg.from.clone() } else { m.from.clone() },
+            to: m.to.clone(),
+            reply_to: m.reply_to.clone(),
+            subject: m.subject.clone(),
+            text: m.text.clone(),
+            html: m.html.clone(),
+        }
+        match cfg.driver {
+            .Inbox => capture_to_inbox(eff)?,
+            .Smtp => send_smtp(cfg, eff)?,
+            .Log => validate(eff)?,
+            .Disabled => fail Error.DeliveryDisabled,
+        }
     }
 }
 

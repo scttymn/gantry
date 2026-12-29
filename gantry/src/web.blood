@@ -206,8 +206,20 @@ pub fn apply_security_headers(
 }
 
 @derive(Copy, Eq, Show)
+pub enum IpAddr {
+    V4(u32)
+    V6 { hi: u64, lo: u64 }
+}
+
+@derive(Copy, Eq, Show)
 pub struct Cidr {
     pub addr: u32
+    pub bits: u8
+}
+
+@derive(Copy, Eq, Show)
+pub struct IpPrefix {
+    pub addr: IpAddr
     pub bits: u8
 }
 
@@ -218,6 +230,9 @@ pub fn parse_ipv4(s: str) -> Option<u32> {
     }
     let acc: u32 = 0u32
     for p in parts {
+        if p.is_empty() || p.len() > 3 {
+            return .None
+        }
         let v = try {
             std.num.parse_u64(p)?
         } catch {
@@ -229,6 +244,156 @@ pub fn parse_ipv4(s: str) -> Option<u32> {
         acc = (acc << 8u32) | v.to_u32()
     }
     .Some(acc)
+}
+
+priv fn parse_hex16(s: str) -> Option<u16> {
+    if s.is_empty() || s.len() > 4 {
+        return .None
+    }
+    let acc: u32 = 0u32
+    for i in 0..s.len() {
+        let .Some(nib) = std.enc.hex_nibble(s.byte(i)) else { return .None }
+        acc = (acc << 4u32) | nib.to_u32()
+    }
+    .Some(acc.to_u16())
+}
+
+pub fn parse_ip(s: str) -> Option<IpAddr> {
+    let clean = strip_port(s)
+    if clean.is_empty() {
+        return .None
+    }
+    if parse_ipv4(clean) is .Some(v4) {
+        return .Some(IpAddr.V4(v4))
+    }
+    if !clean.contains(":") {
+        return .None
+    }
+    // Strip optional IPv6 zone (%eth0)
+    let pct_opt: Option<u64> = try { .Some(clean.find("%")?) } catch { NotFound { .. } => .None }
+    let no_zone = match pct_opt {
+        .Some(pct) => clean[0..pct].clone(),
+        .None => clean.clone(),
+    }
+    let groups: Vec<u16> = []
+    let dcolon_opt: Option<u64> = try { .Some(no_zone.find("::")?) } catch { NotFound { .. } => .None }
+    match dcolon_opt {
+        .Some(dc) => {
+            // Reject multiple ::
+            let second_dc: Option<u64> = try { .Some(no_zone.find_from("::", dc + 2u64)?) } catch { NotFound { .. } => .None }
+            if second_dc.is_some() { return .None }
+            let left_str = no_zone[0..dc].clone()
+            let right_str = no_zone[(dc + 2u64)..no_zone.len()].clone()
+            let left_g: Vec<u16> = []
+            if !left_str.is_empty() {
+                for p in left_str.split(":") {
+                    let .Some(g) = parse_hex16(p) else { return .None }
+                    left_g.push(g)
+                }
+            }
+            let right_g: Vec<u16> = []
+            if !right_str.is_empty() {
+                let rparts = right_str.split(":")
+                for i in 0..rparts.len() {
+                    let p = rparts[i]
+                    if i + 1u64 == rparts.len() && p.contains(".") {
+                        let .Some(v4) = parse_ipv4(p) else { return .None }
+                        right_g.push((v4 >> 16u32).to_u16())
+                        right_g.push((v4 & 0xffffu32).to_u16())
+                    } else {
+                        let .Some(g) = parse_hex16(p) else { return .None }
+                        right_g.push(g)
+                    }
+                }
+            }
+            if left_g.len() + right_g.len() > 7u64 {
+                return .None
+            }
+            let zeros = 8u64 - left_g.len() - right_g.len()
+            for g in left_g { groups.push(g) }
+            for _ in 0..zeros { groups.push(0u16) }
+            for g in right_g { groups.push(g) }
+        }
+        .None => {
+            let parts = no_zone.split(":")
+            for i in 0..parts.len() {
+                let p = parts[i]
+                if i + 1u64 == parts.len() && p.contains(".") {
+                    let .Some(v4) = parse_ipv4(p) else { return .None }
+                    groups.push((v4 >> 16u32).to_u16())
+                    groups.push((v4 & 0xffffu32).to_u16())
+                } else {
+                    let .Some(g) = parse_hex16(p) else { return .None }
+                    groups.push(g)
+                }
+            }
+        }
+    }
+    if groups.len() != 8u64 {
+        return .None
+    }
+    // Unmap IPv4-mapped IPv6 ::ffff:a.b.c.d -> V4
+    if groups[0] == 0u16 && groups[1] == 0u16 && groups[2] == 0u16 && groups[3] == 0u16
+        && groups[4] == 0u16 && groups[5] == 0xffffu16 {
+        let v4 = (groups[6].to_u32() << 16u32) | groups[7].to_u32()
+        return .Some(IpAddr.V4(v4))
+    }
+    let hi: u64 = (groups[0].to_u64() << 48u64)
+        | (groups[1].to_u64() << 32u64)
+        | (groups[2].to_u64() << 16u64)
+        | groups[3].to_u64()
+    let lo: u64 = (groups[4].to_u64() << 48u64)
+        | (groups[5].to_u64() << 32u64)
+        | (groups[6].to_u64() << 16u64)
+        | groups[7].to_u64()
+    .Some(IpAddr.V6 { hi, lo })
+}
+
+pub fn format_ip(ip: IpAddr) -> str {
+    match ip {
+        .V4(v) => {
+            let a = (v >> 24u32) & 255u32
+            let b = (v >> 16u32) & 255u32
+            let c = (v >> 8u32) & 255u32
+            let d = v & 255u32
+            "$a.$b.$c.$d"
+        }
+        .V6 { hi, lo } => {
+            if hi == 0u64 && lo == 1u64 {
+                return "::1"
+            }
+            let gs: [u16; 8] = [
+                ((hi >> 48u64) & 0xffffu64).to_u16(),
+                ((hi >> 32u64) & 0xffffu64).to_u16(),
+                ((hi >> 16u64) & 0xffffu64).to_u16(),
+                (hi & 0xffffu64).to_u16(),
+                ((lo >> 48u64) & 0xffffu64).to_u16(),
+                ((lo >> 32u64) & 0xffffu64).to_u16(),
+                ((lo >> 16u64) & 0xffffu64).to_u16(),
+                (lo & 0xffffu64).to_u16(),
+            ]
+            let parts: Vec<str> = []
+            for g in gs {
+                parts.push(format_hex_u16(g))
+            }
+            std.text.join(parts, ":")
+        }
+    }
+}
+
+priv fn format_hex_u16(v: u16) -> str {
+    if v == 0u16 { return "0" }
+    let digits = "0123456789abcdef"
+    let b = std.bytes.Bytes.with_capacity(4u64)
+    let started = false
+    for shift in [12u16, 8u16, 4u16, 0u16] {
+        let n = ((v >> shift) & 0xfu16).to_u64()
+        if n != 0u64 || started {
+            b.push_byte(digits.byte(n))
+            started = true
+        }
+    }
+    b.to_str() ?? "0"
 }
 
 pub fn parse_cidr(s: str) -> Option<Cidr> {
@@ -252,12 +417,64 @@ pub fn parse_cidr(s: str) -> Option<Cidr> {
     .Some(Cidr { addr, bits: 32u8 })
 }
 
+pub fn parse_ip_prefix(s: str) -> Option<IpPrefix> {
+    let trimmed = s.trim()
+    let slash_opt: Option<u64> = try { .Some(trimmed.find("/")?) } catch { NotFound { .. } => .None }
+    if slash_opt is .Some(idx) {
+        let ip_part = trimmed[0..idx].clone()
+        let bits_part = trimmed[(idx + 1)..trimmed.len()].clone()
+        let .Some(addr) = parse_ip(ip_part) else { return .None }
+        let bits = try {
+            std.num.parse_u64(bits_part)?
+        } catch {
+            Malformed { .. } | std.Overflow { .. } => return .None,
+        }
+        let max_bits: u64 = match addr {
+            .V4(_) => 32u64,
+            .V6 { .. } => 128u64,
+        }
+        if bits > max_bits {
+            return .None
+        }
+        return .Some(IpPrefix { addr, bits: bits.to_u8() })
+    }
+    let .Some(addr) = parse_ip(trimmed) else { return .None }
+    let full_bits: u8 = match addr {
+        .V4(_) => 32u8,
+        .V6 { .. } => 128u8,
+    }
+    .Some(IpPrefix { addr, bits: full_bits })
+}
+
 pub fn Cidr.contains(c: Cidr, ip: u32) -> bool {
     if c.bits == 0u8 {
         return true
     }
     let shift: u32 = 32u32 - c.bits.to_u32()
     (c.addr >> shift) == (ip >> shift)
+}
+
+pub fn IpPrefix.contains(p: IpPrefix, ip: IpAddr) -> bool {
+    match (p.addr, ip) {
+        (.V4(a), .V4(b)) => {
+            if p.bits == 0u8 { return true }
+            let shift: u32 = 32u32 - p.bits.to_u32()
+            (a >> shift) == (b >> shift)
+        }
+        (.V6 { hi: ahi, lo: alo }, .V6 { hi: bhi, lo: blo }) => {
+            if p.bits == 0u8 { return true }
+            if p.bits <= 64u8 {
+                let shift: u64 = 64u64 - p.bits.to_u64()
+                (ahi >> shift) == (bhi >> shift)
+            } else {
+                if ahi != bhi { return false }
+                let lo_bits = p.bits.to_u64() - 64u64
+                let shift: u64 = 64u64 - lo_bits
+                (alo >> shift) == (blo >> shift)
+            }
+        }
+        _ => false,
+    }
 }
 
 pub fn private_networks() -> Vec<Cidr> {
@@ -277,14 +494,34 @@ pub fn private_networks() -> Vec<Cidr> {
     out
 }
 
+pub fn private_ip_prefixes() -> Vec<IpPrefix> {
+    let out: Vec<IpPrefix> = []
+    let specs: Vec<str> = [
+        "127.0.0.0/8",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "169.254.0.0/16",
+        "::1/128",
+        "fc00::/7",
+        "fe80::/10",
+    ]
+    for s in specs {
+        if parse_ip_prefix(s) is .Some(p) {
+            out.push(p)
+        }
+    }
+    out
+}
+
 pub struct Proxies {
-    pub trusted: Option<Vec<Cidr>> = .None
-    pub trust_ipv6_local: bool = true
+    pub trusted: Option<Vec<IpPrefix>> = .None
+    pub names: Vec<str> = []
     pub client_ip_header: str = ""
     pub forwarded_host: bool = false
 }
 
-pub fn parse_proxies(s: str) -> Option<Vec<Cidr>> fails { Error } {
+pub fn parse_proxies(s: str) -> Option<Vec<IpPrefix>> fails { Error } {
     let trimmed = s.trim()
     if trimmed.is_empty() {
         return .None
@@ -292,38 +529,80 @@ pub fn parse_proxies(s: str) -> Option<Vec<Cidr>> fails { Error } {
     if std.text.ascii_lower_str(trimmed) == "none" {
         return .Some([])
     }
-    let out: Vec<Cidr> = []
+    let out: Vec<IpPrefix> = []
     for part in trimmed.split(",") {
         for piece in part.trim().split(" ") {
             let p = piece.trim()
             if p.is_empty() {
                 continue
             }
-            let .Some(cidr) = parse_cidr(p) else {
+            let .Some(pref) = parse_ip_prefix(p) else {
                 fail Error.BadRequest { message: "invalid trusted proxy: $p" }
             }
-            out.push(cidr)
+            out.push(pref)
         }
     }
     .Some(move out)
 }
 
-pub fn Proxies.trusts_ip(p: Proxies, ip: str) -> bool {
-    let clean = strip_port(ip)
-    let lower = std.text.ascii_lower_str(clean)
-    if lower == "::1" || lower.starts_with("fc") || lower.starts_with("fd") || lower.starts_with("fe80:") {
-        if p.trusted is .Some(list) {
-            return !list.is_empty() && p.trust_ipv6_local
+pub fn Proxies.from_env(default_client_ip_header: str = "") -> Proxies needs { std.sys.Env } fails { Error } {
+    let raw_trusted = (std.sys.Env.var("TRUSTED_PROXIES") ?? "").trim()
+    let raw_names = (std.sys.Env.var("TRUSTED_PROXY_NAMES") ?? "").trim()
+    let raw_hdr = (std.sys.Env.var("CLIENT_IP_HEADER") ?? "").trim()
+    let hdr = if !raw_hdr.is_empty() { raw_hdr } else { default_client_ip_header.clone() }
+    let names: Vec<str> = []
+    if !raw_names.is_empty() {
+        for part in raw_names.split(",") {
+            for piece in part.trim().split(" ") {
+                let n = piece.trim()
+                if !n.is_empty() { names.push(move n) }
+            }
         }
-        return p.trust_ipv6_local
     }
-    let .Some(v4) = parse_ipv4(clean) else { return false }
+    let trusted: Option<Vec<IpPrefix>> = if raw_trusted.is_empty() {
+        .None
+    } else if std.text.ascii_lower_str(raw_trusted) == "none" {
+        .Some([])
+    } else {
+        // Allow mixing CIDRs/IPs and DNS hostnames (like "cloudflared") in TRUSTED_PROXIES
+        let prefs: Vec<IpPrefix> = []
+        for part in raw_trusted.split(",") {
+            for piece in part.trim().split(" ") {
+                let p = piece.trim()
+                if p.is_empty() { continue }
+                if parse_ip_prefix(p) is .Some(pref) {
+                    prefs.push(pref)
+                } else {
+                    names.push(move p)
+                }
+            }
+        }
+        if prefs.is_empty() && !names.is_empty() { .Some([]) } else { .Some(move prefs) }
+    }
+    Proxies {
+        trusted,
+        names,
+        client_ip_header: hdr,
+        forwarded_host: false,
+    }
+}
+
+pub fn Proxies.trusts_ip(p: Proxies, ip: str) -> bool needs { gantry.native.Native } {
+    let .Some(addr) = parse_ip(ip) else { return false }
+    for name in p.names {
+        let resolved = gantry.native.Native.resolve_host(name)
+        for r in resolved {
+            if parse_ip(r) is .Some(ra) && ra == addr {
+                return true
+            }
+        }
+    }
     let nets = match p.trusted {
         .Some(ref_nets) => ref_nets.clone(),
-        .None => private_networks(),
+        .None => if p.names.is_empty() { private_ip_prefixes() } else { [] },
     }
     for n in nets {
-        if n.contains(v4) {
+        if n.contains(addr) {
             return true
         }
     }
@@ -382,20 +661,22 @@ pub struct Origin {
     pub trusted_proxy: bool
 }
 
-pub fn Proxies.resolve_origin(p: Proxies, req: http.Request, peer_ip: str) -> Origin {
-    let peer = strip_port(peer_ip)
+pub fn Proxies.resolve_origin(p: Proxies, req: http.Request, peer_ip: str) -> Origin needs { gantry.native.Native } {
+    let peer_clean = strip_port(peer_ip)
+    let origin_ip = match parse_ip(peer_clean) {
+        .Some(a) => format_ip(a),
+        .None => peer_clean.clone(),
+    }
     let host_hdr = req.header("Host") ?? ""
-    let origin_ip = peer.clone()
     let scheme = "http"
     let host = clean_host(host_hdr)
-    if !p.trusts_ip(peer) {
+    if !p.trusts_ip(peer_clean) {
         return Origin { ip: origin_ip, scheme, host, trusted_proxy: false }
     }
     if !p.client_ip_header.is_empty() {
         if req.header(p.client_ip_header) is .Some(val) {
-            let trimmed = val.trim()
-            if !trimmed.is_empty() {
-                origin_ip = strip_port(trimmed)
+            if parse_ip(val.trim()) is .Some(addr) {
+                origin_ip = format_ip(addr)
             }
         }
     } else if req.header("X-Forwarded-For") is .Some(xff) {
@@ -404,9 +685,12 @@ pub fn Proxies.resolve_origin(p: Proxies, req: http.Request, peer_ip: str) -> Or
         while i > 0 {
             i -= 1
             let cand = parts[i].trim()
-            if !cand.is_empty() && !p.trusts_ip(cand) {
-                origin_ip = strip_port(cand)
-                break
+            if parse_ip(cand) is .Some(addr) {
+                let norm = format_ip(addr)
+                if !p.trusts_ip(norm) {
+                    origin_ip = norm
+                    break
+                }
             }
         }
     }
@@ -682,12 +966,20 @@ pub struct Context {
     pub client_ip: str
     pub scheme: str
     pub host: str
+    pub trusted_proxy: bool = false
+    pub stripped_headers: Vec<str> = []
     pub csp_nonce: str = ""
     pub values: Map<str, str>
     pub out_headers: Vec<(str, str)>
 }
 
 pub fn Context.header(ctx: Context, name: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(name.trim())
+    for s in ctx.stripped_headers {
+        if s == lower {
+            return .None
+        }
+    }
     ctx.req.header(name)
 }
 
@@ -1593,6 +1885,21 @@ pub fn Router.dispatch(
     } else {
         ""
     }
+    let stripped: Vec<str> = []
+    if !origin.trusted_proxy {
+        stripped.push("x-forwarded-for")
+        stripped.push("x-forwarded-proto")
+        stripped.push("x-forwarded-host")
+        stripped.push("x-forwarded-port")
+        stripped.push("x-forwarded-ssl")
+        stripped.push("forwarded")
+        stripped.push("x-real-ip")
+        if !rt.proxies.client_ip_header.is_empty() {
+            stripped.push(std.text.ascii_lower_str(rt.proxies.client_ip_header.trim()))
+        }
+    } else if !rt.proxies.forwarded_host {
+        stripped.push("x-forwarded-host")
+    }
     let ctx = Context {
         req: move req,
         method,
@@ -1605,6 +1912,8 @@ pub fn Router.dispatch(
         client_ip: origin.ip,
         scheme: origin.scheme,
         host: origin.host,
+        trusted_proxy: origin.trusted_proxy,
+        stripped_headers: move stripped,
         csp_nonce: req_nonce.clone(),
         values: Map.new<str, str>(),
         out_headers: [],

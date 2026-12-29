@@ -342,3 +342,166 @@ test "strict csp generates unique per-request nonces and bypasses shared page ca
         assert cache.len() == 0u64
     }
 }
+
+test "cloudflare client ip behind trusted proxy cannot be spoofed or poisoned" {
+    provide { std.sys.Clock.Test, gantry.native.Live } {
+        let rt = Router.new()
+        rt.proxies.client_ip_header = "CF-Connecting-IP"
+        rt.proxies.trusted = parse_proxies("10.0.0.1/32")?
+        rt.get("/ip", 1u32)
+        let cache = PageCache.new()
+
+        // Valid Cloudflare IP from trusted proxy is accepted
+        let r_ok = test_request("GET", "/ip", [("CF-Connecting-IP", "203.0.113.42")])?
+        let resp_ok = rt.dispatch(move r_ok, "10.0.0.1", .None, mut cache) { _id, mut ctx =>
+            .Ok(ctx.text(200u16, ctx.client_ip))
+        }
+        assert std.text.from_utf8_slice(resp_ok.body.as_bytes())? == "203.0.113.42"
+
+        // Poisoned non-IP CF-Connecting-IP must be rejected (fall back to peer IP)
+        let r_bad = test_request("GET", "/ip", [("CF-Connecting-IP", "not-an-ip-spoof")])?
+        let resp_bad = rt.dispatch(move r_bad, "10.0.0.1", .None, mut cache) { _id, mut ctx =>
+            .Ok(ctx.text(200u16, ctx.client_ip))
+        }
+        assert std.text.from_utf8_slice(resp_bad.body.as_bytes())? == "10.0.0.1"
+
+        // IPv6 loopback ::1 must NOT be trusted when explicit IPv4-only proxy list is configured
+        let r_v6 = test_request("GET", "/ip", [("CF-Connecting-IP", "198.51.100.9")])?
+        let resp_v6 = rt.dispatch(move r_v6, "::1", .None, mut cache) { _id, mut ctx =>
+            .Ok(ctx.text(200u16, ctx.client_ip))
+        }
+        assert std.text.from_utf8_slice(resp_v6.body.as_bytes())? == "::1"
+
+        // Untrusted peer cannot spoof CF-Connecting-IP and ctx.header hides it
+        let r_spoof = test_request("GET", "/ip", [("CF-Connecting-IP", "8.8.8.8"), ("X-Forwarded-For", "9.9.9.9")])?
+        let resp_spoof = rt.dispatch(move r_spoof, "198.51.100.5", .None, mut cache) { _id, mut ctx =>
+            let seen_cf = ctx.header("CF-Connecting-IP") ?? ""
+            let seen_xff = ctx.header("X-Forwarded-For") ?? ""
+            .Ok(ctx.text(200u16, "${ctx.client_ip}|$seen_cf|$seen_xff"))
+        }
+        assert std.text.from_utf8_slice(resp_spoof.body.as_bytes())? == "198.51.100.5||"
+
+        // TRUSTED_PROXIES=none refuses proxy headers even from 127.0.0.1
+        let rt_none = Router.new()
+        rt_none.proxies.trusted = parse_proxies("none")?
+        rt_none.proxies.client_ip_header = "CF-Connecting-IP"
+        rt_none.get("/ip", 1u32)
+        let r_local = test_request("GET", "/ip", [("CF-Connecting-IP", "203.0.113.99")])?
+        let resp_local = rt_none.dispatch(move r_local, "127.0.0.1", .None, mut cache) { _id, mut ctx =>
+            .Ok(ctx.text(200u16, ctx.client_ip))
+        }
+        assert std.text.from_utf8_slice(resp_local.body.as_bytes())? == "127.0.0.1"
+    }
+}
+
+test "native peer_ip resolves real TCP socket peer address" {
+    provide { std.sys.Host, gantry.native.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, 0u16),
+            std.sys.ListenOptions { reuse_addr: true },
+        )?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let peer_seen = std.sync.Shared.new_mutex("")
+        defer std.sync.Shared.release_mutex(move peer_seen)
+
+        scope {
+            let srv = fork {
+                let ps = peer_seen.share()
+                defer std.sync.Shared.release_mutex(move ps)
+                let conn_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { _ => .None }
+                match move conn_opt {
+                    .Some(conn) => {
+                        defer std.sys.Net.close_quiet(move conn)
+                        let ip = gantry.native.Native.peer_ip(conn.borrow().raw_fd())
+                        ps.with_mutex { mut out => out = ip.clone() }
+                    }
+                    .None => {}
+                }
+            }
+            let client_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port), .None)?) } catch { _ => .None }
+            let _ = std.tasks.Task.join_ok(move srv)
+            match move client_opt {
+                .Some(client) => std.sys.Net.close_quiet(move client),
+                .None => {},
+            }
+        }
+
+        let ip = peer_seen.with_mutex { mut s => s.clone() }
+        assert ip == "127.0.0.1"
+    }
+}
+
+priv layer EchoPeerExchange(rt: Router, peers: PeerTracker): http.Exchange needs { std.sys.Clock, gantry.native.Native } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        rt.register_exchange_routes(mut b, [])?
+    }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let rx_copy = std.bytes.Bytes.new()
+        rx_copy.push_bytes(req.rx.view_of())
+        let owned = http.Request.from_wire(req.wire(), move rx_copy)
+        let peer_ip = peers.ip_for(meta.conn_id)
+        let no_cache = PageCache.new()
+        let resp = rt.dispatch(move owned, peer_ip, .None, mut no_cache) { _id, mut ctx =>
+            .Ok(ctx.text(200u16, "peer=$peer_ip|client=${ctx.client_ip}"))
+        }
+        http.Outcome.Reply(move resp)
+    }
+}
+
+test "PeerTracker populates real peer IP inside HTTP Exchange and respects TRUSTED_PROXIES=none" {
+    provide { std.sys.Host, gantry.native.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let rt = Router.new()
+        rt.proxies.trusted = parse_proxies("none")?
+        rt.proxies.client_ip_header = "CF-Connecting-IP"
+        rt.get("/ip", 1u32)
+
+        let peers = PeerTracker.new()
+        defer peers.release()
+        let reply_box = std.sync.Shared.new_mutex("")
+        defer std.sync.Shared.release_mutex(move reply_box)
+        provide { http.SseHub.Memory(http.SseHubConfig {}) } {
+            let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: 0x7f00_0001u32, port: 0u16, drain_ms: 500u64 })?
+            let port = handle.port()
+            defer handle.release()
+            scope {
+                let t_cli = fork {
+                    let rb = reply_box.share()
+                    defer std.sync.Shared.release_mutex(move rb)
+                    let h_stop = handle.share()
+                    defer h_stop.release()
+                    let conn_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port), .None)?) } catch { _ => .None }
+                    match move conn_opt {
+                        .Some(conn) => {
+                            defer std.sys.Net.close_quiet(move conn)
+                            let req_raw = "GET /ip HTTP/1.1\r\nHost: 127.0.0.1\r\nCF-Connecting-IP: 8.8.8.8\r\nConnection: close\r\n\r\n"
+                            let _ = try { std.sys.Net.send(conn, std.bytes.of_str(req_raw))?; true } catch { _ => false }
+                            let acc = std.bytes.Bytes.new()
+                            for _ in 0..8 {
+                                let buf = std.bytes.Bytes.new()
+                                let n = try { std.sys.Net.recv_upto(conn, mut buf, 4096u64)? } catch { _ => 0u64 }
+                                if n == 0u64 { break }
+                                acc.push_bytes(buf.view_of())
+                            }
+                            let s = acc.to_str() ?? ""
+                            rb.with_mutex { mut out => out = s.clone() }
+                        }
+                        .None => {}
+                    }
+                    h_stop.shutdown()
+                }
+                let _ = try {
+                    provide { EchoPeerExchange(rt, peers), http.Ticker.None, http.WorkerLane.None } {
+                        run_bound_with_peers(move srv, peers)?
+                    }
+                    true
+                } catch {
+                    _ => false,
+                }
+                let _ = std.tasks.Task.join_ok(move t_cli)
+            }
+        }
+        let reply = reply_box.with_mutex { mut s => s.clone() }
+        assert reply.contains("peer=127.0.0.1|client=127.0.0.1")
+    }
+}

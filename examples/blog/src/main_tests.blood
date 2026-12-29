@@ -339,7 +339,9 @@ test "live SSE stream stays open and receives created and deleted posts on same 
                 h_cli.shutdown()
                 r
             }
-            let s_ok: bool = provide { BlogExchange(app), http.Ticker.None } {
+            let peers = gantry.web.PeerTracker.new()
+            defer peers.release()
+            let s_ok: bool = provide { BlogExchange(app, peers), http.Ticker.None } {
                 let res: Option<()> = try srv.run()
                 res is .Some
             }

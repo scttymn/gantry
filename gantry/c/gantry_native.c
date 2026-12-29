@@ -4,6 +4,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <netdb.h>
 
 #include <sodium.h>
 #include <openssl/evp.h>
@@ -740,4 +744,194 @@ int32_t gantry_native_curl_copy_and_free(
     free(resp->body.data);
     free(resp);
     return rc;
+}
+
+/* -------------------------------------------------------------------------- */
+/* SMTP Delivery (libcurl)                                                    */
+/* -------------------------------------------------------------------------- */
+
+typedef struct {
+    const uint8_t *data;
+    size_t len;
+    size_t pos;
+} GantrySmtpBuf;
+
+static size_t smtp_read_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
+    GantrySmtpBuf *b = (GantrySmtpBuf *)userdata;
+    if (!b || b->pos >= b->len) {
+        return 0;
+    }
+    size_t cap = size * nmemb;
+    size_t rem = b->len - b->pos;
+    size_t n = rem < cap ? rem : cap;
+    memcpy(ptr, b->data + b->pos, n);
+    b->pos += n;
+    return n;
+}
+
+int32_t gantry_native_smtp_send(
+    const uint8_t *url, size_t url_len,
+    const uint8_t *username, size_t username_len,
+    const uint8_t *password, size_t password_len,
+    const uint8_t *mail_from, size_t mail_from_len,
+    const uint8_t *mail_to, size_t mail_to_len,
+    const uint8_t *payload, size_t payload_len,
+    int32_t tls_mode,
+    uint64_t timeout_ms
+) {
+    if (!ensure_init() || !url || url_len == 0 || !mail_from || mail_from_len == 0 || !mail_to || mail_to_len == 0 || !payload) {
+        return -1;
+    }
+    char *url_c = (char *)malloc(url_len + 1);
+    char *from_c = (char *)malloc(mail_from_len + 1);
+    char *to_c = (char *)malloc(mail_to_len + 1);
+    char *user_c = username && username_len > 0 ? (char *)malloc(username_len + 1) : NULL;
+    char *pass_c = password && password_len > 0 ? (char *)malloc(password_len + 1) : NULL;
+    if (!url_c || !from_c || !to_c || (username_len > 0 && !user_c) || (password_len > 0 && !pass_c)) {
+        free(url_c); free(from_c); free(to_c);
+        if (user_c) { sodium_memzero(user_c, username_len + 1); free(user_c); }
+        if (pass_c) { sodium_memzero(pass_c, password_len + 1); free(pass_c); }
+        return -2;
+    }
+    memcpy(url_c, url, url_len); url_c[url_len] = '\0';
+    memcpy(from_c, mail_from, mail_from_len); from_c[mail_from_len] = '\0';
+    memcpy(to_c, mail_to, mail_to_len); to_c[mail_to_len] = '\0';
+    if (user_c) { memcpy(user_c, username, username_len); user_c[username_len] = '\0'; }
+    if (pass_c) { memcpy(pass_c, password, password_len); pass_c[password_len] = '\0'; }
+
+    CURL *curl = curl_easy_init();
+    if (!curl) {
+        free(url_c); free(from_c); free(to_c);
+        if (user_c) { sodium_memzero(user_c, username_len + 1); free(user_c); }
+        if (pass_c) { sodium_memzero(pass_c, password_len + 1); free(pass_c); }
+        return -3;
+    }
+
+    struct curl_slist *recipients = curl_slist_append(NULL, to_c);
+    GantrySmtpBuf sbuf = { payload, payload_len, 0 };
+
+    curl_easy_setopt(curl, CURLOPT_URL, url_c);
+    curl_easy_setopt(curl, CURLOPT_MAIL_FROM, from_c);
+    curl_easy_setopt(curl, CURLOPT_MAIL_RCPT, recipients);
+    curl_easy_setopt(curl, CURLOPT_READFUNCTION, smtp_read_cb);
+    curl_easy_setopt(curl, CURLOPT_READDATA, &sbuf);
+    curl_easy_setopt(curl, CURLOPT_UPLOAD, 1L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    long tms = timeout_ms > 0 ? (long)timeout_ms : 15000L;
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, tms < 10000L ? tms : 10000L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, tms);
+
+    if (tls_mode == 0) {
+        curl_easy_setopt(curl, CURLOPT_USE_SSL, (long)CURLUSESSL_ALL);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+    } else if (tls_mode == 1) {
+        curl_easy_setopt(curl, CURLOPT_USE_SSL, (long)CURLUSESSL_TRY);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+    } else {
+        curl_easy_setopt(curl, CURLOPT_USE_SSL, (long)CURLUSESSL_NONE);
+    }
+    if (user_c) curl_easy_setopt(curl, CURLOPT_USERNAME, user_c);
+    if (pass_c) curl_easy_setopt(curl, CURLOPT_PASSWORD, pass_c);
+
+    CURLcode res = curl_easy_perform(curl);
+
+    curl_slist_free_all(recipients);
+    curl_easy_cleanup(curl);
+    free(url_c); free(from_c); free(to_c);
+    if (user_c) { sodium_memzero(user_c, username_len + 1); free(user_c); }
+    if (pass_c) { sodium_memzero(pass_c, password_len + 1); free(pass_c); }
+
+    return (res == CURLE_OK) ? 0 : -(int32_t)res;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Socket Peer IP & Host Resolution                                           */
+/* -------------------------------------------------------------------------- */
+
+static int format_sockaddr_ip(const struct sockaddr *sa, char *buf, size_t cap) {
+    if (!sa || !buf || cap < INET6_ADDRSTRLEN) {
+        return 0;
+    }
+    if (sa->sa_family == AF_INET) {
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)sa;
+        if (inet_ntop(AF_INET, &sin->sin_addr, buf, (socklen_t)cap)) {
+            return (int)strlen(buf);
+        }
+        return 0;
+    }
+    if (sa->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)sa;
+        const uint8_t *b = sin6->sin6_addr.s6_addr;
+        /* Unmap IPv4-mapped IPv6 ::ffff:a.b.c.d -> a.b.c.d */
+        if (b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 0 &&
+            b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0 &&
+            b[8] == 0 && b[9] == 0 && b[10] == 0xff && b[11] == 0xff) {
+            struct in_addr v4;
+            memcpy(&v4, b + 12, 4);
+            if (inet_ntop(AF_INET, &v4, buf, (socklen_t)cap)) {
+                return (int)strlen(buf);
+            }
+            return 0;
+        }
+        if (inet_ntop(AF_INET6, &sin6->sin6_addr, buf, (socklen_t)cap)) {
+            return (int)strlen(buf);
+        }
+    }
+    return 0;
+}
+
+int32_t gantry_native_peer_ip(int32_t fd, uint8_t *out, size_t out_len) {
+    if (fd < 0 || !out || out_len < INET6_ADDRSTRLEN) {
+        return 0;
+    }
+    struct sockaddr_storage ss;
+    socklen_t slen = sizeof(ss);
+    if (getpeername(fd, (struct sockaddr *)&ss, &slen) != 0) {
+        return 0;
+    }
+    char tmp[INET6_ADDRSTRLEN];
+    int n = format_sockaddr_ip((const struct sockaddr *)&ss, tmp, sizeof(tmp));
+    if (n <= 0 || (size_t)n > out_len) {
+        return 0;
+    }
+    memcpy(out, tmp, (size_t)n);
+    return (int32_t)n;
+}
+
+int32_t gantry_native_resolve_host(
+    const uint8_t *host, size_t host_len,
+    uint8_t *out, size_t out_len
+) {
+    if (!host || host_len == 0 || host_len > 255 || !out || out_len == 0) {
+        return 0;
+    }
+    char name[256];
+    memcpy(name, host, host_len);
+    name[host_len] = '\0';
+
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+
+    struct addrinfo *res = NULL;
+    if (getaddrinfo(name, NULL, &hints, &res) != 0 || !res) {
+        return 0;
+    }
+
+    size_t pos = 0;
+    for (struct addrinfo *ai = res; ai != NULL; ai = ai->ai_next) {
+        char tmp[INET6_ADDRSTRLEN];
+        int n = format_sockaddr_ip(ai->ai_addr, tmp, sizeof(tmp));
+        if (n <= 0) continue;
+        size_t need = (pos > 0 ? 1 : 0) + (size_t)n;
+        if (pos + need > out_len) break;
+        if (pos > 0) out[pos++] = '\n';
+        memcpy(out + pos, tmp, (size_t)n);
+        pos += (size_t)n;
+    }
+    freeaddrinfo(res);
+    return (int32_t)pos;
 }

@@ -4,15 +4,24 @@ pub const DEFAULT_IDLE_SECS: i64 = 2_592_000
 pub const DEFAULT_LIFETIME_SECS: i64 = 7_776_000
 pub const RESET_VALIDITY_SECS: i64 = 900
 pub const CODE_VALIDITY_SECS: i64 = 600
+pub const CODE_ATTEMPTS: i64 = 5
+pub const CODE_WINDOW_SECS: i64 = 900
+pub const DAILY_WINDOW_SECS: i64 = 86_400
 
 @derive(Eq, Show)
 pub enum Error {
     InvalidCredentials
+    InvalidEmail
     EmailAlreadyTaken
+    EmailUnchanged
     WeakPassword { reasons: Vec<str> }
     InvalidToken
     ExpiredToken
-    RateLimited
+    RateLimited { retry_after_secs: i64 }
+    TooManyAttempts
+    DeliveryFailed
+    InvalidConfig { detail: str }
+    NoSession
     SignupDisabled
     SetupAlreadyDone
     UnverifiedEmail
@@ -22,11 +31,67 @@ pub enum Error {
     Mail(gantry.mail.Error)
 }
 
+@derive(Copy, Eq, Show)
+pub struct Rate {
+    pub max: i64
+    pub window_secs: i64
+    pub cooldown_secs: i64 = 0
+}
+
+pub fn send_per_ip_rate() -> Rate {
+    Rate { max: 20, window_secs: CODE_WINDOW_SECS, cooldown_secs: 0 }
+}
+
+pub fn send_per_email_rate() -> Rate {
+    Rate { max: 3, window_secs: CODE_WINDOW_SECS, cooldown_secs: 60 }
+}
+
+pub fn verify_per_ip_rate() -> Rate {
+    Rate { max: 50, window_secs: CODE_WINDOW_SECS, cooldown_secs: 0 }
+}
+
+pub fn change_per_user_rate() -> Rate {
+    Rate { max: 5, window_secs: CODE_WINDOW_SECS, cooldown_secs: 0 }
+}
+
+pub struct EmailCodesConfig {
+    pub key: Vec<u8>
+    pub from: str
+    pub signup: bool = false
+    pub daily_limit: i64 = 0
+}
+
+pub fn derive_code_key(explicit: str, signing_key: [u8]) -> Vec<u8> needs { gantry.native.Native } {
+    let raw = std.bytes.of_str(explicit.trim())
+    if raw.len() >= 32u64 {
+        return raw
+    }
+    let mac = gantry.native.Native.hmac_sha256(signing_key, std.bytes.of_str("gantry.auth.email_code_key"))
+    let out: Vec<u8> = []
+    for b in mac {
+        out.push(b)
+    }
+    out
+}
+
+pub fn validate_email_codes(cfg: EmailCodesConfig) fails { Error } {
+    if cfg.key.len() < 32u64 {
+        fail Error.InvalidConfig { detail: "auth: email codes need an external secret of at least 32 bytes" }
+    }
+    if cfg.daily_limit < 0 {
+        fail Error.InvalidConfig { detail: "auth: email-code daily limit cannot be negative" }
+    }
+    if !gantry.mail.is_valid_address(cfg.from) {
+        fail Error.InvalidConfig { detail: "auth: email codes need a valid From address" }
+    }
+}
+
 @derive(Eq, Show, std.Json)
 pub struct User {
     pub id: i64
     pub email_address: str
     pub password_digest: str
+    pub verified_at: i64 = 0
 }
 
 @derive(Eq, Show, std.Json)
@@ -63,14 +128,24 @@ pub fn migrations() -> Vec<gantry.db.MigrationSource> {
 -- migrate:up
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    email_address TEXT NOT NULL UNIQUE,
-    password_digest TEXT NOT NULL DEFAULT '',
     created_at BIGINT NOT NULL,
     updated_at BIGINT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS auth_identities (
+    provider TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    email_address TEXT NOT NULL DEFAULT '',
+    password_digest TEXT NOT NULL DEFAULT '',
+    verified_at BIGINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (provider, subject),
+    UNIQUE (provider, user_id),
+    CHECK (provider <> 'email' OR subject = email_address),
+    CHECK (provider = 'email' OR password_digest = '')
+);
 CREATE TABLE IF NOT EXISTS sessions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     token_digest TEXT NOT NULL UNIQUE,
     ip_address TEXT NOT NULL DEFAULT '',
     user_agent TEXT NOT NULL DEFAULT '',
@@ -78,31 +153,36 @@ CREATE TABLE IF NOT EXISTS sessions (
     created_at BIGINT NOT NULL,
     last_seen_at BIGINT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS gantry_login_codes (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+CREATE TABLE IF NOT EXISTS auth_login_codes (
+    challenge_digest TEXT PRIMARY KEY,
     email_address TEXT NOT NULL,
     code_digest TEXT NOT NULL,
     expires_at BIGINT NOT NULL,
-    used INTEGER NOT NULL DEFAULT 0,
-    created_at BIGINT NOT NULL
+    attempts INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS auth_login_codes_email_idx ON auth_login_codes (email_address);
+CREATE TABLE IF NOT EXISTS auth_email_changes (
+    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    challenge_digest TEXT NOT NULL UNIQUE,
+    email_address TEXT NOT NULL,
+    code_digest TEXT NOT NULL,
+    expires_at BIGINT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS auth_rate_limits (
+    bucket TEXT PRIMARY KEY,
+    hits TEXT NOT NULL DEFAULT '',
+    last_at BIGINT NOT NULL DEFAULT 0,
+    expires_at BIGINT NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS gantry_auth_throttles (
     key TEXT NOT NULL,
     at BIGINT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS gantry_auth_throttles_key_at ON gantry_auth_throttles (key, at);
-CREATE TABLE IF NOT EXISTS gantry_email_changes (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL,
-    new_email TEXT NOT NULL,
-    code_digest TEXT NOT NULL,
-    expires_at BIGINT NOT NULL,
-    used INTEGER NOT NULL DEFAULT 0,
-    created_at BIGINT NOT NULL
-);
 CREATE TABLE IF NOT EXISTS social_identities (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     provider TEXT NOT NULL,
     subject TEXT NOT NULL,
     email_address TEXT NOT NULL DEFAULT '',
@@ -111,7 +191,7 @@ CREATE TABLE IF NOT EXISTS social_identities (
 );
 CREATE TABLE IF NOT EXISTS api_tokens (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     name TEXT NOT NULL,
     token_digest TEXT NOT NULL UNIQUE,
     last_used_at BIGINT NOT NULL DEFAULT 0,
@@ -120,18 +200,213 @@ CREATE TABLE IF NOT EXISTS api_tokens (
 -- migrate:down
 DROP TABLE IF EXISTS api_tokens;
 DROP TABLE IF EXISTS social_identities;
-DROP TABLE IF EXISTS gantry_email_changes;
 DROP TABLE IF EXISTS gantry_auth_throttles;
-DROP TABLE IF EXISTS gantry_login_codes;
+DROP TABLE IF EXISTS auth_rate_limits;
+DROP TABLE IF EXISTS auth_email_changes;
+DROP TABLE IF EXISTS auth_login_codes;
 DROP TABLE IF EXISTS sessions;
+DROP TABLE IF EXISTS auth_identities;
 DROP TABLE IF EXISTS users;
 """,
         },
     ]
 }
 
+priv fn table_has_column(table: str, col: str) -> bool needs { sql.Db } fails { Error } {
+    let rows = try {
+        gantry.db.query_rows("PRAGMA table_info($table)", [])?
+    } catch {
+        e => fail Error.Db(e),
+    }
+    for rec in rows.items {
+        if rec.vals.len() >= 2 && gantry.db.val_str(rec.vals[1]) == col {
+            return true
+        }
+    }
+    false
+}
+
+priv fn table_column_notnull(table: str, col: str) -> bool needs { sql.Db } fails { Error } {
+    let rows = try {
+        gantry.db.query_rows("PRAGMA table_info($table)", [])?
+    } catch {
+        e => fail Error.Db(e),
+    }
+    for rec in rows.items {
+        if rec.vals.len() >= 4 && gantry.db.val_str(rec.vals[1]) == col {
+            return (rec.vals[3].as_i64() ?? 0) != 0
+        }
+    }
+    false
+}
+
+/// Ensures auth_identities, auth_login_codes, auth_email_changes, auth_rate_limits,
+/// and sessions.bound_to exist, and migrates any legacy users.email_address/password_digest
+/// rows into auth_identities without losing any accounts.
+pub fn migrate_legacy_identities() needs { sql.Db, std.sys.Clock } fails { Error } {
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000
+    let verified_ts = if now_s > 0 { now_s } else { 1 }
+    try {
+        let _ = gantry.db.exec(
+            """
+CREATE TABLE IF NOT EXISTS auth_identities (
+    provider TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    email_address TEXT NOT NULL DEFAULT '',
+    password_digest TEXT NOT NULL DEFAULT '',
+    verified_at BIGINT NOT NULL DEFAULT 0,
+    PRIMARY KEY (provider, subject),
+    UNIQUE (provider, user_id),
+    CHECK (provider <> 'email' OR subject = email_address),
+    CHECK (provider = 'email' OR password_digest = '')
+)
+""",
+            [],
+        )?
+        let _ = gantry.db.exec(
+            """
+CREATE TABLE IF NOT EXISTS auth_login_codes (
+    challenge_digest TEXT PRIMARY KEY,
+    email_address TEXT NOT NULL,
+    code_digest TEXT NOT NULL,
+    expires_at BIGINT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0
+)
+""",
+            [],
+        )?
+        let _ = gantry.db.exec("CREATE INDEX IF NOT EXISTS auth_login_codes_email_idx ON auth_login_codes (email_address)", [])?
+        let _ = gantry.db.exec(
+            """
+CREATE TABLE IF NOT EXISTS auth_email_changes (
+    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    challenge_digest TEXT NOT NULL UNIQUE,
+    email_address TEXT NOT NULL,
+    code_digest TEXT NOT NULL,
+    expires_at BIGINT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0
+)
+""",
+            [],
+        )?
+        let _ = gantry.db.exec(
+            """
+CREATE TABLE IF NOT EXISTS auth_rate_limits (
+    bucket TEXT PRIMARY KEY,
+    hits TEXT NOT NULL DEFAULT '',
+    last_at BIGINT NOT NULL DEFAULT 0,
+    expires_at BIGINT NOT NULL DEFAULT 0
+)
+""",
+            [],
+        )?
+        let _ = gantry.db.exec("CREATE TABLE IF NOT EXISTS gantry_auth_throttles (key TEXT NOT NULL, at BIGINT NOT NULL)", [])?
+        let _ = gantry.db.exec("CREATE INDEX IF NOT EXISTS gantry_auth_throttles_key_at ON gantry_auth_throttles (key, at)", [])?
+    } catch {
+        e => fail Error.Db(e),
+    }
+
+    if !table_has_column("sessions", "bound_to")? {
+        try {
+            let _ = gantry.db.exec("ALTER TABLE sessions ADD COLUMN bound_to TEXT NOT NULL DEFAULT ''", [])?
+        } catch {
+            e => fail Error.Db(e),
+        }
+    }
+
+    // Check if auth_login_codes still has a legacy UNIQUE constraint on email_address;
+    // if so, rebuild it without UNIQUE so a stranger can never cancel someone else's code.
+    let idx_rows = try {
+        gantry.db.query_rows("PRAGMA index_list(auth_login_codes)", [])?
+    } catch {
+        e => fail Error.Db(e),
+    }
+    let has_unique_email_idx = false
+    for ir in idx_rows.items {
+        if ir.vals.len() >= 3 {
+            let is_uniq = (ir.vals[2].as_i64() ?? 0) != 0
+            if is_uniq {
+                let iname = gantry.db.val_str(ir.vals[1])
+                let info = try { gantry.db.query_rows("PRAGMA index_info($iname)", [])? } catch { _ => sql.Rows { columns: [], items: [] } }
+                if info.items.len() == 1u64 && info.items[0].vals.len() >= 3 && gantry.db.val_str(info.items[0].vals[2]) == "email_address" {
+                    has_unique_email_idx = true
+                }
+            }
+        }
+    }
+    if has_unique_email_idx {
+        try {
+            gantry.db.tx_write { tx_id =>
+                let _ = gantry.db.tx_exec_id(tx_id, "CREATE TABLE auth_login_codes_new (challenge_digest TEXT PRIMARY KEY, email_address TEXT NOT NULL, code_digest TEXT NOT NULL, expires_at BIGINT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0)", [])?
+                let _ = gantry.db.tx_exec_id(tx_id, "INSERT INTO auth_login_codes_new (challenge_digest, email_address, code_digest, expires_at, attempts) SELECT challenge_digest, email_address, code_digest, expires_at, attempts FROM auth_login_codes", [])?
+                let _ = gantry.db.tx_exec_id(tx_id, "DROP TABLE auth_login_codes", [])?
+                let _ = gantry.db.tx_exec_id(tx_id, "ALTER TABLE auth_login_codes_new RENAME TO auth_login_codes", [])?
+                let _ = gantry.db.tx_exec_id(tx_id, "CREATE INDEX IF NOT EXISTS auth_login_codes_email_idx ON auth_login_codes (email_address)", [])?
+            }?
+        } catch {
+            e => fail Error.Db(e),
+        }
+    }
+
+    // Backfill legacy users(email_address, password_digest) -> auth_identities without losing anyone
+    let has_email_col = table_has_column("users", "email_address")?
+    if has_email_col {
+        let has_pwd_col = table_has_column("users", "password_digest")?
+        let select_sql = if has_pwd_col {
+            "SELECT id, COALESCE(email_address, ''), COALESCE(password_digest, '') FROM users WHERE email_address IS NOT NULL AND TRIM(email_address) <> ''"
+        } else {
+            "SELECT id, COALESCE(email_address, ''), '' FROM users WHERE email_address IS NOT NULL AND TRIM(email_address) <> ''"
+        }
+        let legacy_rows = try { gantry.db.query_rows(select_sql, [])? } catch { e => fail Error.Db(e) }
+        for rec in legacy_rows.items {
+            if rec.vals.len() < 3 { continue }
+            let uid = rec.vals[0].as_i64() ?? 0
+            let raw_email = gantry.db.val_str(rec.vals[1])
+            let pwd = gantry.db.val_str(rec.vals[2])
+            let norm = normalize_email(raw_email)
+            if norm.is_empty() || norm == "no-email-$uid" { continue }
+            try {
+                let _ = gantry.db.exec(
+                    "INSERT INTO auth_identities (provider, subject, user_id, email_address, password_digest, verified_at) VALUES ('email', $1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
+                    [sql.Val.Text(norm.clone()), sql.Val.Int(uid), sql.Val.Text(norm), sql.Val.Text(pwd), sql.Val.Int(verified_ts)],
+                )?
+            } catch {
+                e => fail Error.Db(e),
+            }
+        }
+        // Clear legacy columns when nullable so emails & passwords live only in auth_identities
+        let email_nn = table_column_notnull("users", "email_address")?
+        if !email_nn {
+            let pwd_nn = if has_pwd_col { table_column_notnull("users", "password_digest")? } else { true }
+            try {
+                if has_pwd_col && !pwd_nn {
+                    let _ = gantry.db.exec("UPDATE users SET email_address = NULL, password_digest = NULL WHERE email_address IS NOT NULL OR password_digest IS NOT NULL", [])?
+                } else {
+                    let _ = gantry.db.exec("UPDATE users SET email_address = NULL WHERE email_address IS NOT NULL", [])?
+                }
+            } catch {
+                e => fail Error.Db(e),
+            }
+        }
+    }
+}
+
 pub fn normalize_email(email: str) -> str {
     std.text.ascii_lower_str(email.trim())
+}
+
+pub fn is_valid_email(email: str) -> bool {
+    let norm = normalize_email(email)
+    if norm.len() < 3u64 || norm.len() > 254u64 { return false }
+    if norm.contains(" ") || norm.contains("\t") || norm.contains("\r") || norm.contains("\n") || norm.contains("<") || norm.contains(">") {
+        return false
+    }
+    let at_opt: Option<u64> = try { .Some(norm.find("@")?) } catch { NotFound { .. } => .None }
+    let .Some(at) = at_opt else { return false }
+    if at == 0u64 || at + 1u64 >= norm.len() { return false }
+    let dom = norm[(at + 1u64)..norm.len()].clone()
+    dom.contains(".") && !dom.starts_with(".") && !dom.ends_with(".") && !dom.contains("@") && !dom.contains("..")
 }
 
 pub fn validate_password(password: str, confirmation: str) -> Vec<str> {
@@ -183,7 +458,6 @@ pub fn verify_password(password: str, stored: str) -> bool needs { gantry.native
         return false
     }
     let parts = stored.split("$")
-    // ["", "argon2id", "v=19", "m=...,t=...,p=...", salt, hash]
     if parts.len() != 6 {
         return false
     }
@@ -226,6 +500,143 @@ pub fn verify_password(password: str, stored: str) -> bool needs { gantry.native
     gantry.native.Native.ct_eq(actual, expected)
 }
 
+priv fn parse_ts_secs(v: sql.Val) -> i64 {
+    if v.as_i64() is .Some(n) {
+        return n
+    }
+    let raw = gantry.db.val_str(v).trim()
+    if raw.is_empty() {
+        return 0
+    }
+    let int_opt: Option<i64> = try { .Some(std.num.parse_i64(raw)?) } catch { _ => .None }
+    if int_opt is .Some(n) {
+        return n
+    }
+    let normalized = if raw.len() >= 19u64 && raw.byte(10) == ' ' {
+        "${raw[0..10]}T${raw[11..raw.len()]}"
+    } else {
+        raw.clone()
+    }
+    let with_tz = if normalized.len() == 19u64 {
+        "${normalized}Z"
+    } else {
+        normalized
+    }
+    try {
+        std.time.parse_rfc3339(with_tz)?.ns / 1_000_000_000
+    } catch {
+        _ => 0,
+    }
+}
+
+priv fn insert_user_row_tx(tx_id: u64, now_s: i64) -> i64 needs { sql.Db } fails { gantry.db.Error } {
+    // Support both clean v0.21.2 users(id, created_at, updated_at) and legacy DBs with NOT NULL email_address
+    let cols = gantry.db.tx_query_rows_id(tx_id, "PRAGMA table_info(users)", [])?
+    let legacy_nn_email = false
+    let has_pwd = false
+    let created_is_text = false
+    for rec in cols.items {
+        if rec.vals.len() >= 4 {
+            let cname = gantry.db.val_str(rec.vals[1])
+            let ctype = std.text.ascii_upper_str(gantry.db.val_str(rec.vals[2]))
+            let nn = (rec.vals[3].as_i64() ?? 0) != 0
+            if cname == "email_address" && nn { legacy_nn_email = true }
+            if cname == "password_digest" { has_pwd = true }
+            if cname == "created_at" && ctype.contains("TEXT") { created_is_text = true }
+        }
+    }
+    let ts_val = if created_is_text {
+        sql.Val.Text(std.time.format_rfc3339(std.time.Timestamp { ns: now_s * 1_000_000_000 }))
+    } else {
+        sql.Val.Int(now_s)
+    }
+    if legacy_nn_email {
+        let placeholder = "no-email-tmp-$now_s"
+        if has_pwd {
+            let _ = gantry.db.tx_exec_id(
+                tx_id,
+                "INSERT INTO users (email_address, password_digest, created_at, updated_at) VALUES ($1, '', $2, $3)",
+                [sql.Val.Text(placeholder), ts_val.clone(), ts_val],
+            )?
+        } else {
+            let _ = gantry.db.tx_exec_id(
+                tx_id,
+                "INSERT INTO users (email_address, created_at, updated_at) VALUES ($1, $2, $3)",
+                [sql.Val.Text(placeholder), ts_val.clone(), ts_val],
+            )?
+        }
+        let id_rows = gantry.db.tx_query_rows_id(tx_id, "SELECT last_insert_rowid()", [])?
+        let uid = if !id_rows.items.is_empty() { id_rows.items[0].vals[0].as_i64() ?? 0 } else { 0 }
+        let _ = gantry.db.tx_exec_id(tx_id, "UPDATE users SET email_address = $1 WHERE id = $2", [sql.Val.Text("no-email-$uid"), sql.Val.Int(uid)])?
+        return uid
+    }
+    let _ = gantry.db.tx_exec_id(
+        tx_id,
+        "INSERT INTO users (created_at, updated_at) VALUES ($1, $2)",
+        [ts_val.clone(), ts_val],
+    )?
+    let id_rows = gantry.db.tx_query_rows_id(tx_id, "SELECT last_insert_rowid()", [])?
+    if !id_rows.items.is_empty() { id_rows.items[0].vals[0].as_i64() ?? 0 } else { 0 }
+}
+
+priv fn scan_user_row(vals: [sql.Val]) -> User {
+    let id = vals[0].as_i64() ?? 0
+    let addr = gantry.db.val_str(vals[1])
+    let pwd = gantry.db.val_str(vals[2])
+    let ver = vals[3].as_i64() ?? 0
+    User { id, email_address: addr, password_digest: pwd, verified_at: ver }
+}
+
+pub fn find_user_by_email(email: str) -> Option<User> needs { sql.Db } fails { Error } {
+    let norm = normalize_email(email)
+    if norm.is_empty() {
+        return .None
+    }
+    let rows = try {
+        gantry.db.query_rows(
+            "SELECT u.id, COALESCE(i.email_address, ''), COALESCE(i.password_digest, ''), COALESCE(i.verified_at, 0) FROM users u JOIN auth_identities i ON i.user_id = u.id AND i.provider = 'email' WHERE i.subject = $1 LIMIT 1",
+            [sql.Val.Text(norm)],
+        )?
+    } catch {
+        e => fail Error.Db(e),
+    }
+    if rows.items.is_empty() {
+        return .None
+    }
+    .Some(scan_user_row(rows.items[0].vals))
+}
+
+pub fn find_user_by_id(id: i64) -> Option<User> needs { sql.Db } fails { Error } {
+    let rows = try {
+        gantry.db.query_rows(
+            "SELECT u.id, COALESCE(i.email_address, ''), COALESCE(i.password_digest, ''), COALESCE(i.verified_at, 0) FROM users u LEFT JOIN auth_identities i ON i.user_id = u.id AND i.provider = 'email' WHERE u.id = $1 LIMIT 1",
+            [sql.Val.Int(id)],
+        )?
+    } catch {
+        e => fail Error.Db(e),
+    }
+    if rows.items.is_empty() {
+        return .None
+    }
+    .Some(scan_user_row(rows.items[0].vals))
+}
+
+pub fn list_users() -> Vec<User> needs { sql.Db } fails { Error } {
+    let rows = try {
+        gantry.db.query_rows(
+            "SELECT u.id, COALESCE(i.email_address, ''), COALESCE(i.password_digest, ''), COALESCE(i.verified_at, 0) FROM users u LEFT JOIN auth_identities i ON i.user_id = u.id AND i.provider = 'email' ORDER BY COALESCE(i.email_address, '') ASC, u.id ASC",
+            [],
+        )?
+    } catch {
+        e => fail Error.Db(e),
+    }
+    let out: Vec<User> = []
+    for rec in rows.items {
+        out.push(scan_user_row(rec.vals))
+    }
+    out
+}
+
 pub fn create_user(
     email: str,
     password: str,
@@ -236,66 +647,121 @@ pub fn create_user(
     if !reasons.is_empty() {
         fail Error.WeakPassword { reasons }
     }
+    create_user_direct(email, password, cfg)?
+}
+
+/// Creates a user with a verified email identity and password hash without enforcing
+/// `validate_password` (for admin forms that run their own validation rules, matching Go Gantry v0.21.2).
+pub fn create_user_direct(
+    email: str,
+    password: str,
+    cfg: HashConfig = HashConfig {},
+) -> User needs { sql.Db, std.sys.Clock, gantry.native.Native } fails { Error } {
     let norm = normalize_email(email)
     if find_user_by_email(norm)?.is_some() {
         fail Error.EmailAlreadyTaken
     }
     let digest = hash_password(password, cfg)?
     let now_s = std.sys.Clock.wall().ns / 1_000_000_000
-    try {
-        let _ = gantry.db.exec(
-            "INSERT INTO users (email_address, password_digest, created_at, updated_at) VALUES ($1, $2, $3, $4)",
-            [
-                sql.Val.Text(norm.clone()),
-                sql.Val.Text(digest),
-                sql.Val.Int(now_s),
-                sql.Val.Int(now_s),
-            ],
-        )?
+    let ver_ts = if now_s > 0 { now_s } else { 1 }
+    let uid = try {
+        gantry.db.tx_write { tx_id =>
+            let new_id = insert_user_row_tx(tx_id, now_s)?
+            let changed = gantry.db.tx_exec_id(
+                tx_id,
+                "INSERT INTO auth_identities (provider, subject, user_id, email_address, password_digest, verified_at) VALUES ('email', $1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
+                [
+                    sql.Val.Text(norm.clone()),
+                    sql.Val.Int(new_id),
+                    sql.Val.Text(norm.clone()),
+                    sql.Val.Text(digest.clone()),
+                    sql.Val.Int(ver_ts),
+                ],
+            )?
+            if changed == 0 {
+                0
+            } else {
+                new_id
+            }
+        }?
     } catch {
         e => fail Error.Db(e),
     }
-    let .Some(u) = find_user_by_email(norm)? else { fail Error.InvalidCredentials }
+    if uid == 0 {
+        fail Error.EmailAlreadyTaken
+    }
+    let .Some(u) = find_user_by_id(uid)? else { fail Error.InvalidCredentials }
     u
 }
 
-pub fn find_user_by_email(email: str) -> Option<User> needs { sql.Db } fails { Error } {
+pub fn add_email(
+    user_id: i64,
+    email: str,
+    password_digest: str = "",
+    verified: bool = true,
+) needs { sql.Db, std.sys.Clock } fails { Error } {
     let norm = normalize_email(email)
-    let rows = try {
-        gantry.db.query_rows(
-            "SELECT id, email_address, password_digest FROM users WHERE email_address = $1",
-            [sql.Val.Text(norm)],
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000
+    let ver_ts = if verified { if now_s > 0 { now_s } else { 1 } } else { 0 }
+    let changed = try {
+        gantry.db.exec(
+            "INSERT INTO auth_identities (provider, subject, user_id, email_address, password_digest, verified_at) VALUES ('email', $1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
+            [sql.Val.Text(norm.clone()), sql.Val.Int(user_id), sql.Val.Text(norm), sql.Val.Text(password_digest.clone()), sql.Val.Int(ver_ts)],
         )?
     } catch {
         e => fail Error.Db(e),
     }
-    if rows.items.is_empty() {
-        return .None
+    if changed == 0 {
+        fail Error.EmailAlreadyTaken
     }
-    let rec = rows.items[0]
-    let id = rec.vals[0].as_i64() ?? 0
-    let addr = gantry.db.val_str(rec.vals[1])
-    let pwd = gantry.db.val_str(rec.vals[2])
-    .Some(User { id, email_address: addr, password_digest: pwd })
 }
 
-pub fn find_user_by_id(id: i64) -> Option<User> needs { sql.Db } fails { Error } {
-    let rows = try {
-        gantry.db.query_rows(
-            "SELECT id, email_address, password_digest FROM users WHERE id = $1",
-            [sql.Val.Int(id)],
+pub fn set_email(user_id: i64, email: str) needs { sql.Db, std.sys.Clock } fails { Error } {
+    let norm = normalize_email(email)
+    if !is_valid_email(norm) {
+        fail Error.InvalidEmail
+    }
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000
+    let ver_ts = if now_s > 0 { now_s } else { 1 }
+    if find_user_by_email(norm)? is .Some(other) {
+        if other.id != user_id {
+            fail Error.EmailAlreadyTaken
+        }
+    }
+    try {
+        let _ = gantry.db.exec(
+            "INSERT INTO auth_identities (provider, subject, user_id, email_address, password_digest, verified_at) VALUES ('email', $1, $2, $3, '', $4) ON CONFLICT (provider, user_id) DO UPDATE SET subject = excluded.subject, email_address = excluded.email_address, verified_at = excluded.verified_at",
+            [sql.Val.Text(norm.clone()), sql.Val.Int(user_id), sql.Val.Text(norm), sql.Val.Int(ver_ts)],
         )?
     } catch {
         e => fail Error.Db(e),
     }
-    if rows.items.is_empty() {
-        return .None
+}
+
+pub fn set_password(
+    user_id: i64,
+    password: str,
+    cfg: HashConfig = HashConfig {},
+) needs { sql.Db, std.sys.Clock, gantry.native.Native } fails { Error } {
+    let digest = hash_password(password, cfg)?
+    let changed = try {
+        gantry.db.tx_write { tx_id =>
+            let n = gantry.db.tx_exec_id(
+                tx_id,
+                "UPDATE auth_identities SET password_digest = $1 WHERE provider = 'email' AND user_id = $2",
+                [sql.Val.Text(digest.clone()), sql.Val.Int(user_id)],
+            )?
+            if n > 0 {
+                let _ = gantry.db.tx_exec_id(tx_id, "DELETE FROM sessions WHERE user_id = $1", [sql.Val.Int(user_id)])?
+            }
+            n
+        }?
+    } catch {
+        e => fail Error.Db(e),
     }
-    let rec = rows.items[0]
-    let uid = rec.vals[0].as_i64() ?? 0
-    let addr = gantry.db.val_str(rec.vals[1])
-    let pwd = gantry.db.val_str(rec.vals[2])
-    .Some(User { id: uid, email_address: addr, password_digest: pwd })
+    if changed == 0 {
+        fail Error.InvalidCredentials
+    }
 }
 
 pub fn create_session(
@@ -345,6 +811,45 @@ pub fn create_session(
     (sess, issued.value)
 }
 
+pub fn renew_session(session: Session) -> str needs { sql.Db, std.sys.Clock, gantry.native.Native } fails { Error } {
+    let issued = try {
+        gantry.token.new("ses_")?
+    } catch {
+        _ => fail Error.RandomFailed,
+    }
+    let changed = try {
+        gantry.db.exec(
+            "UPDATE sessions SET token_digest = $1 WHERE id = $2 AND user_id = $3",
+            [sql.Val.Text(issued.digest), sql.Val.Int(session.id), sql.Val.Int(session.user_id)],
+        )?
+    } catch {
+        e => fail Error.Db(e),
+    }
+    if changed == 0 {
+        fail Error.NoSession
+    }
+    issued.value
+}
+
+pub fn end_session(session_id: i64) needs { sql.Db } fails { Error } {
+    try {
+        let _ = gantry.db.exec("DELETE FROM sessions WHERE id = $1", [sql.Val.Int(session_id)])?
+    } catch {
+        e => fail Error.Db(e),
+    }
+}
+
+pub fn end_other_sessions(keep: Session) needs { sql.Db } fails { Error } {
+    try {
+        let _ = gantry.db.exec(
+            "DELETE FROM sessions WHERE user_id = $1 AND id <> $2",
+            [sql.Val.Int(keep.user_id), sql.Val.Int(keep.id)],
+        )?
+    } catch {
+        e => fail Error.Db(e),
+    }
+}
+
 pub fn sign_in_with_password(
     email: str,
     password: str,
@@ -359,7 +864,11 @@ pub fn sign_in_with_password(
         let _ = hash_password(password, dummy_cfg) ?? ""
         fail Error.InvalidCredentials
     }
-    if !verify_password(password, user.password_digest) {
+    if user.password_digest.is_empty() || !verify_password(password, user.password_digest) {
+        fail Error.InvalidCredentials
+    }
+    // Unverified email identities cannot sign in with a password (Go Gantry v0.21.2)
+    if user.verified_at == 0 {
         fail Error.InvalidCredentials
     }
     // Seamlessly upgrade legacy bcrypt ($2a$/$2b$/$2y$) hashes to Argon2id on login
@@ -367,11 +876,10 @@ pub fn sign_in_with_password(
     if needs_rehash(active_user.password_digest) {
         let upgraded_opt: Option<str> = try { .Some(hash_password(password, dummy_cfg)?) } catch { _ => .None }
         if upgraded_opt is .Some(new_digest) {
-            let now_s = std.sys.Clock.wall().ns / 1_000_000_000
             let ok = try {
                 let _ = gantry.db.exec(
-                    "UPDATE users SET password_digest = $1, updated_at = $2 WHERE id = $3",
-                    [sql.Val.Text(new_digest.clone()), sql.Val.Int(now_s), sql.Val.Int(active_user.id)],
+                    "UPDATE auth_identities SET password_digest = $1 WHERE provider = 'email' AND user_id = $2",
+                    [sql.Val.Text(new_digest.clone()), sql.Val.Int(active_user.id)],
                 )?
                 true
             } catch {
@@ -382,6 +890,7 @@ pub fn sign_in_with_password(
                     id: active_user.id,
                     email_address: active_user.email_address,
                     password_digest: new_digest,
+                    verified_at: active_user.verified_at,
                 }
             }
         }
@@ -402,7 +911,7 @@ pub fn authenticate(
     let d = gantry.token.digest(raw_token)
     let rows = try {
         gantry.db.query_rows(
-            "SELECT id, user_id, bound_to, created_at, last_seen_at FROM sessions WHERE token_digest = $1",
+            "SELECT s.id, s.user_id, COALESCE(s.bound_to, ''), s.created_at, s.last_seen_at, COALESCE(i.email_address, ''), COALESCE(i.password_digest, ''), COALESCE(i.verified_at, 0) FROM sessions s LEFT JOIN auth_identities i ON i.user_id = s.user_id AND i.provider = 'email' WHERE s.token_digest = $1 LIMIT 1",
             [sql.Val.Text(d)],
         )?
     } catch {
@@ -415,8 +924,11 @@ pub fn authenticate(
     let sid = rec.vals[0].as_i64() ?? 0
     let uid = rec.vals[1].as_i64() ?? 0
     let stored_bound = gantry.db.val_str(rec.vals[2])
-    let created_at = rec.vals[3].as_i64() ?? 0
-    let last_seen_at = rec.vals[4].as_i64() ?? 0
+    let created_at = parse_ts_secs(rec.vals[3])
+    let last_seen_at = parse_ts_secs(rec.vals[4])
+    let email = gantry.db.val_str(rec.vals[5])
+    let pwd = gantry.db.val_str(rec.vals[6])
+    let ver = rec.vals[7].as_i64() ?? 0
 
     let now_s = std.sys.Clock.wall().ns / 1_000_000_000
     let expired_idle = idle_secs > 0 && now_s - last_seen_at > idle_secs
@@ -432,18 +944,18 @@ pub fn authenticate(
     if !stored_bound.is_empty() && !gantry.token.equal(bound_to, stored_bound) {
         return .None
     }
-    // Touch last_seen_at at most hourly
     let new_seen = if now_s - last_seen_at >= 3600 {
-        try {
+        let _ = try {
             let _ = gantry.db.exec("UPDATE sessions SET last_seen_at = $1 WHERE id = $2", [sql.Val.Int(now_s), sql.Val.Int(sid)])?
+            true
         } catch {
-            e => fail Error.Db(e),
+            _ => false,
         }
         now_s
     } else {
         last_seen_at
     }
-    let .Some(user) = find_user_by_id(uid)? else { return .None }
+    let user = User { id: uid, email_address: email, password_digest: pwd, verified_at: ver }
     .Some((user, Session { id: sid, user_id: uid, bound_to: stored_bound, created_at, last_seen_at: new_seen }))
 }
 
@@ -497,6 +1009,189 @@ pub fn verify_reset_token(signer: gantry.sign.Signer, tok: str) -> User needs { 
     user
 }
 
+// ---------------------------------------------------------------------------
+// Sliding-window + cooldown rate limiter (matches Go Gantry v0.21.2 limits.go)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct Hit {
+    at: i64
+    n: i64
+}
+
+priv fn parse_hits(s: str) -> Vec<Hit> {
+    let out: Vec<Hit> = []
+    if s.trim().is_empty() {
+        return out
+    }
+    for field in s.split(" ") {
+        let f = field.trim()
+        if f.is_empty() { continue }
+        let colon_opt: Option<u64> = try { .Some(f.find(":")?) } catch { NotFound { .. } => .None }
+        if colon_opt is .Some(c) {
+            let at = std.num.parse_i64(f[0..c].clone()) ?? 0
+            let n = std.num.parse_i64(f[(c + 1u64)..f.len()].clone()) ?? 0
+            if n >= 1 {
+                out.push(Hit { at, n })
+            }
+        }
+    }
+    out
+}
+
+priv fn format_hits(log: [Hit]) -> str {
+    let parts: Vec<str> = []
+    for h in log {
+        parts.push("${h.at}:${h.n}")
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn rate_take(rate: Rate, prev: [Hit], last: i64, now: i64) -> (Vec<Hit>, i64) {
+    let kept: Vec<Hit> = []
+    for h in prev {
+        if h.at + rate.window_secs > now {
+            kept.push(h)
+        }
+    }
+    let wait: i64 = 0
+    if rate.cooldown_secs > 0 && last > 0 && last + rate.cooldown_secs > now {
+        wait = last + rate.cooldown_secs - now
+    }
+    let count: i64 = 0
+    for h in kept {
+        count += h.n
+    }
+    for h in kept {
+        if count < rate.max {
+            break
+        }
+        count -= h.n
+        let need = h.at + rate.window_secs - now
+        if need > wait {
+            wait = need
+        }
+    }
+    if wait > 0 {
+        return (move kept, wait)
+    }
+    let step: i64 = if rate.window_secs / 60 > 1 { rate.window_secs / 60 } else { 1 }
+    let at: i64 = ((now + step - 1) / step) * step
+    let nlen = kept.len()
+    if nlen > 0u64 && kept[nlen - 1u64].at >= at {
+        let cur = kept[nlen - 1u64]
+        kept[nlen - 1u64] = Hit { at: cur.at, n: cur.n + 1 }
+    } else {
+        kept.push(Hit { at, n: 1 })
+    }
+    (move kept, 0)
+}
+
+priv fn code_digest_hmac(key: [u8], purpose: str, value: str) -> str needs { gantry.native.Native } {
+    let msg = std.bytes.Bytes.with_capacity(12u64 + purpose.len() + 1u64 + value.len())
+    msg.push_str("gantry.auth.")
+    msg.push_str(purpose)
+    msg.push_byte(0u8)
+    msg.push_str(value)
+    let tag = gantry.native.Native.hmac_sha256(key, msg.view_of())
+    std.enc.hex_32(tag)
+}
+
+priv struct QuotaSpec {
+    key: str
+    rate: Rate
+}
+
+priv fn peek_bucket_tx(tx_id: u64, bucket: str, rate: Rate, now: i64) -> i64 needs { sql.Db } fails { gantry.db.Error } {
+    let rows = gantry.db.tx_query_rows_id(
+        tx_id,
+        "SELECT hits, last_at FROM auth_rate_limits WHERE bucket = $1",
+        [sql.Val.Text(bucket.clone())],
+    )?
+    if rows.items.is_empty() {
+        return 0
+    }
+    let log = parse_hits(gantry.db.val_str(rows.items[0].vals[0]))
+    let last = rows.items[0].vals[1].as_i64() ?? 0
+    let (_, wait) = rate_take(rate, log, last, now)
+    wait
+}
+
+priv fn count_bucket_tx(tx_id: u64, bucket: str, rate: Rate, now: i64) -> i64 needs { sql.Db } fails { gantry.db.Error } {
+    let _ = gantry.db.tx_exec_id(
+        tx_id,
+        "INSERT INTO auth_rate_limits (bucket, hits, last_at, expires_at) VALUES ($1, '', 0, 0) ON CONFLICT (bucket) DO NOTHING",
+        [sql.Val.Text(bucket.clone())],
+    )?
+    let rows = gantry.db.tx_query_rows_id(
+        tx_id,
+        "SELECT hits, last_at FROM auth_rate_limits WHERE bucket = $1",
+        [sql.Val.Text(bucket.clone())],
+    )?
+    let prev = if !rows.items.is_empty() { parse_hits(gantry.db.val_str(rows.items[0].vals[0])) } else { [] }
+    let last = if !rows.items.is_empty() { rows.items[0].vals[1].as_i64() ?? 0 } else { 0 }
+    let (next_log, wait) = rate_take(rate, prev, last, now)
+    if wait > 0 {
+        return wait
+    }
+    let last_hit_at = if !next_log.is_empty() { next_log[next_log.len() - 1u64].at } else { now }
+    let exp_w = last_hit_at + rate.window_secs
+    let exp_c = now + rate.cooldown_secs
+    let expires = if exp_w > exp_c { exp_w } else { exp_c }
+    let _ = gantry.db.tx_exec_id(
+        tx_id,
+        "UPDATE auth_rate_limits SET hits = $1, last_at = $2, expires_at = $3 WHERE bucket = $4",
+        [sql.Val.Text(format_hits(next_log)), sql.Val.Int(now), sql.Val.Int(expires), sql.Val.Text(bucket.clone())],
+    )?
+    0
+}
+
+/// Checks ALL quotas atomically: if any quota refuses, NONE of the quotas are incremented,
+/// and the maximum wait seconds is returned (> 0).
+priv fn check_quotas_tx(
+    tx_id: u64,
+    key: [u8],
+    quotas: [QuotaSpec],
+    now: i64,
+) -> i64 needs { sql.Db, gantry.native.Native } fails { gantry.db.Error } {
+    let max_wait: i64 = 0
+    for q in quotas {
+        let bucket = code_digest_hmac(key, "limit", q.key)
+        let w = peek_bucket_tx(tx_id, bucket, q.rate, now)?
+        if w > max_wait {
+            max_wait = w
+        }
+    }
+    if max_wait > 0 {
+        return max_wait
+    }
+    for q in quotas {
+        let bucket = code_digest_hmac(key, "limit", q.key)
+        let _ = count_bucket_tx(tx_id, bucket, q.rate, now)?
+    }
+    0
+}
+
+pub fn throttle_rate(
+    code_key: [u8],
+    key: str,
+    rate: Rate,
+) -> Option<i64> needs { sql.Db, std.sys.Clock, gantry.native.Native } fails { Error } {
+    if code_key.len() < 32u64 {
+        fail Error.InvalidConfig { detail: "auth: throttle_rate needs a >= 32-byte key" }
+    }
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000
+    let bucket = code_digest_hmac(code_key, "app-limit", key)
+    let wait = try {
+        gantry.db.tx_write { tx_id =>
+            count_bucket_tx(tx_id, bucket, rate, now_s)?
+        }?
+    } catch {
+        e => fail Error.Db(e),
+    }
+    if wait > 0 { .Some(wait) } else { .None }
+}
+
 pub fn throttle(key: str, limit: i64, window_secs: i64) -> bool needs { sql.Db, std.sys.Clock } fails { Error } {
     let now_s = std.sys.Clock.wall().ns / 1_000_000_000
     let cutoff = now_s - window_secs
@@ -528,6 +1223,19 @@ pub fn throttle(key: str, limit: i64, window_secs: i64) -> bool needs { sql.Db, 
     }
 }
 
+pub fn prune_login_codes() needs { sql.Db, std.sys.Clock } fails { Error } {
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000
+    try {
+        gantry.db.tx_write { tx_id =>
+            let _ = gantry.db.tx_exec_id(tx_id, "DELETE FROM auth_rate_limits WHERE expires_at <= $1", [sql.Val.Int(now_s)])?
+            let _ = gantry.db.tx_exec_id(tx_id, "DELETE FROM auth_login_codes WHERE expires_at <= $1", [sql.Val.Int(now_s)])?
+            let _ = gantry.db.tx_exec_id(tx_id, "DELETE FROM auth_email_changes WHERE expires_at <= $1", [sql.Val.Int(now_s)])?
+        }?
+    } catch {
+        e => fail Error.Db(e),
+    }
+}
+
 priv fn generate_6_digit_code() -> str needs { gantry.native.Native } fails { Error } {
     let raw = try {
         gantry.native.Native.random_bytes(4u64)?
@@ -546,97 +1254,536 @@ priv fn generate_6_digit_code() -> str needs { gantry.native.Native } fails { Er
     s
 }
 
-pub fn request_login_code(
-    email: str,
-    from: str,
-    allow_signup: bool = false,
-    max_per_window: i64 = 5,
-    window_secs: i64 = 900,
-) -> Option<str> needs { sql.Db, std.sys.Clock, gantry.native.Native, gantry.mail.Mailer } fails { Error } {
-    let norm = normalize_email(email)
-    if !throttle("code:$norm", max_per_window, window_secs)? {
-        fail Error.RateLimited
+priv fn send_quotas(cfg: EmailCodesConfig, email: str, ip: str, extra: Option<QuotaSpec>) -> Vec<QuotaSpec> {
+    let qs: Vec<QuotaSpec> = [
+        QuotaSpec { key: "send-ip:$ip", rate: send_per_ip_rate() },
+        QuotaSpec { key: "send-email:$email", rate: send_per_email_rate() },
+    ]
+    if extra is .Some(ex) {
+        qs.push(QuotaSpec { key: ex.key.clone(), rate: ex.rate })
     }
-    let exists = find_user_by_email(norm)?.is_some()
-    if !exists && !allow_signup {
-        return .None
+    if cfg.daily_limit > 0 {
+        qs.push(QuotaSpec {
+            key: "daily",
+            rate: Rate { max: cfg.daily_limit, window_secs: DAILY_WINDOW_SECS, cooldown_secs: 0 },
+        })
+    }
+    qs
+}
+
+priv fn prove_email_tx(tx_id: u64, user_id: i64, now_s: i64) -> User needs { sql.Db } fails { gantry.db.Error } {
+    let ver_ts = if now_s > 0 { now_s } else { 1 }
+    let unverified_cleared = gantry.db.tx_exec_id(
+        tx_id,
+        "UPDATE auth_identities SET password_digest = '' WHERE provider = 'email' AND user_id = $1 AND verified_at = 0",
+        [sql.Val.Int(user_id)],
+    )?
+    if unverified_cleared > 0 {
+        let _ = gantry.db.tx_exec_id(tx_id, "DELETE FROM sessions WHERE user_id = $1", [sql.Val.Int(user_id)])?
+    }
+    let _ = gantry.db.tx_exec_id(
+        tx_id,
+        "UPDATE auth_identities SET verified_at = $1 WHERE provider = 'email' AND user_id = $2",
+        [sql.Val.Int(ver_ts), sql.Val.Int(user_id)],
+    )?
+    let rows = gantry.db.tx_query_rows_id(
+        tx_id,
+        "SELECT u.id, COALESCE(i.email_address, ''), COALESCE(i.password_digest, ''), COALESCE(i.verified_at, 0) FROM users u LEFT JOIN auth_identities i ON i.user_id = u.id AND i.provider = 'email' WHERE u.id = $1 LIMIT 1",
+        [sql.Val.Int(user_id)],
+    )?
+    if rows.items.is_empty() {
+        User { id: user_id, email_address: "", password_digest: "", verified_at: ver_ts }
+    } else {
+        scan_user_row(rows.items[0].vals)
+    }
+}
+
+/// Emails a 6-digit login code using the caller's custom message builder (`compose(email, code)`)
+/// and returns the random challenge to keep in an HttpOnly signed cookie.
+/// Enforces per-IP (20/15m), per-email (3/15m + 60s cooldown), and optional daily limits.
+/// Does NOT overwrite or cancel any other unexpired challenge for that email.
+pub fn request_login_code_with(
+    cfg: EmailCodesConfig,
+    email: str,
+    ip: str,
+    compose: (str, str) -> gantry.mail.Message,
+) -> str needs { sql.Db, std.sys.Clock, gantry.native.Native, gantry.mail.Mailer } fails { Error } {
+    validate_email_codes(cfg)?
+    let norm = normalize_email(email)
+    if !is_valid_email(norm) {
+        fail Error.InvalidEmail
+    }
+    let clean_ip = ip.trim()
+    if clean_ip.is_empty() {
+        fail Error.InvalidConfig { detail: "auth: login code requests need a client IP" }
     }
     let code = generate_6_digit_code()?
-    let digest = gantry.token.digest("$norm:$code")
+    let issued = try {
+        gantry.token.new("")?
+    } catch {
+        _ => fail Error.RandomFailed,
+    }
     let now_s = std.sys.Clock.wall().ns / 1_000_000_000
     let exp = now_s + CODE_VALIDITY_SECS
-    try {
-        let _ = gantry.db.exec(
-            "INSERT INTO gantry_login_codes (email_address, code_digest, expires_at, used, created_at) VALUES ($1, $2, $3, 0, $4)",
-            [sql.Val.Text(norm.clone()), sql.Val.Text(digest), sql.Val.Int(exp), sql.Val.Int(now_s)],
-        )?
+    let digest = code_digest_hmac(cfg.key, "login", "${issued.digest}\0$norm\0$code")
+    let quotas = send_quotas(cfg, norm, clean_ip, .None)
+
+    let wait = try {
+        gantry.db.tx_write { tx_id =>
+            let w = check_quotas_tx(tx_id, cfg.key, quotas, now_s)?
+            if w > 0 {
+                return w
+            }
+            let _ = gantry.db.tx_exec_id(
+                tx_id,
+                "DELETE FROM auth_login_codes WHERE email_address = $1 AND expires_at <= $2",
+                [sql.Val.Text(norm.clone()), sql.Val.Int(now_s)],
+            )?
+            let _ = gantry.db.tx_exec_id(
+                tx_id,
+                "INSERT INTO auth_login_codes (challenge_digest, email_address, code_digest, expires_at, attempts) VALUES ($1, $2, $3, $4, 0)",
+                [
+                    sql.Val.Text(issued.digest.clone()),
+                    sql.Val.Text(norm.clone()),
+                    sql.Val.Text(digest.clone()),
+                    sql.Val.Int(exp),
+                ],
+            )?
+            0
+        }?
     } catch {
         e => fail Error.Db(e),
     }
-    try {
-        gantry.mail.Mailer.send(gantry.mail.Message {
-            from: from.clone(),
-            to: norm,
-            subject: "Your login code",
-            text: "Enter this code to sign in: $code\nIt expires in 10 minutes.",
-        })?
-    } catch {
-        e => fail Error.Mail(e),
+    if wait > 0 {
+        fail Error.RateLimited { retry_after_secs: wait }
     }
-    .Some(code)
+
+    let msg = compose(norm.clone(), code)
+    let delivered = try {
+        gantry.mail.Mailer.send(msg)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !delivered {
+        let _ = try {
+            let _ = gantry.db.exec("DELETE FROM auth_login_codes WHERE challenge_digest = $1", [sql.Val.Text(issued.digest)])?
+            true
+        } catch {
+            _ => false,
+        }
+        fail Error.DeliveryFailed
+    }
+    issued.value
+}
+
+/// Verifies a challenge + 6-digit code once, enforcing verify-per-IP (50/15m) and 5 attempts
+/// per challenge. Creates the user + verified email identity when `cfg.signup` is true.
+pub fn verify_login_code_with(
+    cfg: EmailCodesConfig,
+    challenge: str,
+    code: str,
+    ip: str,
+) -> User needs { sql.Db, std.sys.Clock, gantry.native.Native } fails { Error } {
+    validate_email_codes(cfg)?
+    let clean_ip = ip.trim()
+    if clean_ip.is_empty() {
+        fail Error.InvalidConfig { detail: "auth: login code verification needs a client IP" }
+    }
+    if challenge.is_empty() {
+        fail Error.InvalidCredentials
+    }
+    let ch_digest = gantry.token.digest(challenge)
+    let trimmed_code = code.trim()
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000
+    let ver_ts = if now_s > 0 { now_s } else { 1 }
+    let verify_quotas: Vec<QuotaSpec> = [QuotaSpec { key: "verify-ip:$clean_ip", rate: verify_per_ip_rate() }]
+
+    // Outcome codes from tx:
+    // 0 = ok, 1 = rate limited (wait in out_wait), 2 = bad code, 3 = too many attempts, 4 = signup disabled
+    let outcome: i64 = 2
+    let out_wait: i64 = 0
+    let out_user: Option<User> = .None
+
+    let tx_res: Result<(i64, i64, Option<User>), gantry.db.Error> = try {
+        gantry.db.tx_write { tx_id =>
+            let w = check_quotas_tx(tx_id, cfg.key, verify_quotas, now_s)?
+            if w > 0 {
+                return (1, w, .None)
+            }
+            let rows = gantry.db.tx_query_rows_id(
+                tx_id,
+                "SELECT email_address, code_digest, expires_at, attempts FROM auth_login_codes WHERE challenge_digest = $1 LIMIT 1",
+                [sql.Val.Text(ch_digest.clone())],
+            )?
+            if rows.items.is_empty() {
+                return (2, 0, .None)
+            }
+            let email = gantry.db.val_str(rows.items[0].vals[0])
+            let expected = gantry.db.val_str(rows.items[0].vals[1])
+            let exp = rows.items[0].vals[2].as_i64() ?? 0
+            let attempts = rows.items[0].vals[3].as_i64() ?? 0
+            if now_s >= exp {
+                let _ = gantry.db.tx_exec_id(tx_id, "DELETE FROM auth_login_codes WHERE challenge_digest = $1", [sql.Val.Text(ch_digest.clone())])?
+                return (2, 0, .None)
+            }
+            if attempts >= CODE_ATTEMPTS {
+                let _ = gantry.db.tx_exec_id(tx_id, "DELETE FROM auth_login_codes WHERE challenge_digest = $1", [sql.Val.Text(ch_digest.clone())])?
+                return (3, 0, .None)
+            }
+            let actual = code_digest_hmac(cfg.key, "login", "$ch_digest\0$email\0$trimmed_code")
+            let matched = trimmed_code.len() == 6u64 && gantry.native.Native.ct_eq(std.bytes.of_str(expected), std.bytes.of_str(actual))
+            if !matched {
+                let next_attempts = attempts + 1
+                if next_attempts >= CODE_ATTEMPTS {
+                    let _ = gantry.db.tx_exec_id(tx_id, "DELETE FROM auth_login_codes WHERE challenge_digest = $1", [sql.Val.Text(ch_digest.clone())])?
+                    return (3, 0, .None)
+                }
+                let _ = gantry.db.tx_exec_id(
+                    tx_id,
+                    "UPDATE auth_login_codes SET attempts = attempts + 1 WHERE challenge_digest = $1",
+                    [sql.Val.Text(ch_digest.clone())],
+                )?
+                return (2, 0, .None)
+            }
+            // Correct code: consume challenge
+            let _ = gantry.db.tx_exec_id(tx_id, "DELETE FROM auth_login_codes WHERE challenge_digest = $1", [sql.Val.Text(ch_digest.clone())])?
+            let urows = gantry.db.tx_query_rows_id(
+                tx_id,
+                "SELECT u.id FROM users u JOIN auth_identities i ON i.user_id = u.id AND i.provider = 'email' WHERE i.subject = $1 LIMIT 1",
+                [sql.Val.Text(email.clone())],
+            )?
+            let uid: i64 = if !urows.items.is_empty() {
+                urows.items[0].vals[0].as_i64() ?? 0
+            } else {
+                if !cfg.signup {
+                    return (4, 0, .None)
+                }
+                let new_id = insert_user_row_tx(tx_id, now_s)?
+                let _ = gantry.db.tx_exec_id(
+                    tx_id,
+                    "INSERT INTO auth_identities (provider, subject, user_id, email_address, password_digest, verified_at) VALUES ('email', $1, $2, $3, '', $4) ON CONFLICT DO NOTHING",
+                    [sql.Val.Text(email.clone()), sql.Val.Int(new_id), sql.Val.Text(email.clone()), sql.Val.Int(ver_ts)],
+                )?
+                let r2 = gantry.db.tx_query_rows_id(
+                    tx_id,
+                    "SELECT user_id FROM auth_identities WHERE provider = 'email' AND subject = $1 LIMIT 1",
+                    [sql.Val.Text(email.clone())],
+                )?
+                if !r2.items.is_empty() { r2.items[0].vals[0].as_i64() ?? new_id } else { new_id }
+            }
+            let proved = prove_email_tx(tx_id, uid, now_s)?
+            (0, 0, .Some(proved))
+        }?
+    }
+    match tx_res {
+        .Err(e) => fail Error.Db(e),
+        .Ok(tuple) => {
+            outcome = tuple.0
+            out_wait = tuple.1
+            out_user = tuple.2
+        }
+    }
+    if outcome == 1 {
+        fail Error.RateLimited { retry_after_secs: out_wait }
+    }
+    if outcome == 3 {
+        fail Error.TooManyAttempts
+    }
+    if outcome == 4 {
+        fail Error.SignupDisabled
+    }
+    match out_user {
+        .Some(u) => u,
+        .None => fail Error.InvalidCredentials,
+    }
+}
+
+/// Emails a 6-digit confirmation code for changing a signed-in user's email address.
+/// Does NOT change auth_identities until `confirm_email_change_with` succeeds.
+/// Enforces per-IP, per-email (cooldown + 3/15m), per-user (5/15m), and optional daily limits.
+pub fn request_email_change_with(
+    cfg: EmailCodesConfig,
+    user_id: i64,
+    new_email: str,
+    ip: str,
+    compose: (str, str) -> gantry.mail.Message,
+) -> str needs { sql.Db, std.sys.Clock, gantry.native.Native, gantry.mail.Mailer } fails { Error } {
+    validate_email_codes(cfg)?
+    let norm = normalize_email(new_email)
+    if !is_valid_email(norm) {
+        fail Error.InvalidEmail
+    }
+    let clean_ip = ip.trim()
+    if clean_ip.is_empty() {
+        fail Error.InvalidConfig { detail: "auth: email change requests need a client IP" }
+    }
+    let code = generate_6_digit_code()?
+    let issued = try {
+        gantry.token.new("")?
+    } catch {
+        _ => fail Error.RandomFailed,
+    }
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000
+    let exp = now_s + CODE_VALIDITY_SECS
+    let digest = code_digest_hmac(cfg.key, "email-change", "${issued.digest}\0$user_id\0$norm\0$code")
+    let quotas = send_quotas(cfg, norm, clean_ip, .Some(QuotaSpec { key: "change-user:$user_id", rate: change_per_user_rate() }))
+
+    // status: 0 = ok, 1 = rate limited, 2 = no user, 3 = unchanged
+    let tx_res: Result<(i64, i64), gantry.db.Error> = try {
+        gantry.db.tx_write { tx_id =>
+            let w = check_quotas_tx(tx_id, cfg.key, quotas, now_s)?
+            if w > 0 {
+                return (1, w)
+            }
+            let urows = gantry.db.tx_query_rows_id(
+                tx_id,
+                "SELECT u.id, COALESCE(i.email_address, '') FROM users u LEFT JOIN auth_identities i ON i.user_id = u.id AND i.provider = 'email' WHERE u.id = $1 LIMIT 1",
+                [sql.Val.Int(user_id)],
+            )?
+            if urows.items.is_empty() {
+                return (2, 0)
+            }
+            let cur_email = normalize_email(gantry.db.val_str(urows.items[0].vals[1]))
+            if cur_email == norm {
+                return (3, 0)
+            }
+            let _ = gantry.db.tx_exec_id(
+                tx_id,
+                "INSERT INTO auth_email_changes (user_id, challenge_digest, email_address, code_digest, expires_at, attempts) VALUES ($1, $2, $3, $4, $5, 0) ON CONFLICT (user_id) DO UPDATE SET challenge_digest = excluded.challenge_digest, email_address = excluded.email_address, code_digest = excluded.code_digest, expires_at = excluded.expires_at, attempts = 0",
+                [
+                    sql.Val.Int(user_id),
+                    sql.Val.Text(issued.digest.clone()),
+                    sql.Val.Text(norm.clone()),
+                    sql.Val.Text(digest.clone()),
+                    sql.Val.Int(exp),
+                ],
+            )?
+            (0, 0)
+        }?
+    }
+    let (st, wait) = match tx_res {
+        .Err(e) => fail Error.Db(e),
+        .Ok(p) => p,
+    }
+    if st == 1 { fail Error.RateLimited { retry_after_secs: wait } }
+    if st == 2 { fail Error.InvalidCredentials }
+    if st == 3 { fail Error.EmailUnchanged }
+
+    let msg = compose(norm.clone(), code)
+    let delivered = try {
+        gantry.mail.Mailer.send(msg)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !delivered {
+        let _ = try {
+            let _ = gantry.db.exec("DELETE FROM auth_email_changes WHERE challenge_digest = $1", [sql.Val.Text(issued.digest)])?
+            true
+        } catch {
+            _ => false,
+        }
+        fail Error.DeliveryFailed
+    }
+    issued.value
+}
+
+/// Verifies an email-change challenge + code once, updates auth_identities to the verified
+/// new email, ends all other sessions for the user (keeping `session.id`), and sends a
+/// security notice to the old email address.
+pub fn confirm_email_change_with(
+    cfg: EmailCodesConfig,
+    session: Session,
+    challenge: str,
+    code: str,
+    ip: str,
+    compose_notice: (str) -> gantry.mail.Message,
+) -> User needs { sql.Db, std.sys.Clock, gantry.native.Native, gantry.mail.Mailer } fails { Error } {
+    validate_email_codes(cfg)?
+    let clean_ip = ip.trim()
+    if clean_ip.is_empty() {
+        fail Error.InvalidConfig { detail: "auth: email change verification needs a client IP" }
+    }
+    if challenge.is_empty() {
+        fail Error.InvalidCredentials
+    }
+    let ch_digest = gantry.token.digest(challenge)
+    let trimmed_code = code.trim()
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000
+    let ver_ts = if now_s > 0 { now_s } else { 1 }
+    let verify_quotas: Vec<QuotaSpec> = [QuotaSpec { key: "verify-ip:$clean_ip", rate: verify_per_ip_rate() }]
+
+    // status: 0=ok, 1=rate_limited, 2=bad_code, 3=too_many, 4=taken, 5=unchanged, 6=no_session
+    let tx_res: Result<(i64, i64, str, Option<User>), gantry.db.Error> = try {
+        gantry.db.tx_write { tx_id =>
+            let w = check_quotas_tx(tx_id, cfg.key, verify_quotas, now_s)?
+            if w > 0 {
+                return (1, w, "", .None)
+            }
+            if session.id != 0 {
+                let srows = gantry.db.tx_query_rows_id(
+                    tx_id,
+                    "SELECT id FROM sessions WHERE id = $1 AND user_id = $2 LIMIT 1",
+                    [sql.Val.Int(session.id), sql.Val.Int(session.user_id)],
+                )?
+                if srows.items.is_empty() {
+                    return (6, 0, "", .None)
+                }
+            }
+            let old_rows = gantry.db.tx_query_rows_id(
+                tx_id,
+                "SELECT COALESCE(i.email_address, '') FROM users u LEFT JOIN auth_identities i ON i.user_id = u.id AND i.provider = 'email' WHERE u.id = $1 LIMIT 1",
+                [sql.Val.Int(session.user_id)],
+            )?
+            let old_email = if !old_rows.items.is_empty() { gantry.db.val_str(old_rows.items[0].vals[0]) } else { "" }
+
+            let rows = gantry.db.tx_query_rows_id(
+                tx_id,
+                "SELECT email_address, code_digest, expires_at, attempts FROM auth_email_changes WHERE user_id = $1 AND challenge_digest = $2 LIMIT 1",
+                [sql.Val.Int(session.user_id), sql.Val.Text(ch_digest.clone())],
+            )?
+            if rows.items.is_empty() {
+                return (2, 0, "", .None)
+            }
+            let new_email = gantry.db.val_str(rows.items[0].vals[0])
+            let expected = gantry.db.val_str(rows.items[0].vals[1])
+            let exp = rows.items[0].vals[2].as_i64() ?? 0
+            let attempts = rows.items[0].vals[3].as_i64() ?? 0
+            if now_s >= exp {
+                let _ = gantry.db.tx_exec_id(tx_id, "DELETE FROM auth_email_changes WHERE user_id = $1", [sql.Val.Int(session.user_id)])?
+                return (2, 0, "", .None)
+            }
+            if attempts >= CODE_ATTEMPTS {
+                let _ = gantry.db.tx_exec_id(tx_id, "DELETE FROM auth_email_changes WHERE user_id = $1", [sql.Val.Int(session.user_id)])?
+                return (3, 0, "", .None)
+            }
+            let actual = code_digest_hmac(cfg.key, "email-change", "$ch_digest\0${session.user_id}\0$new_email\0$trimmed_code")
+            let matched = trimmed_code.len() == 6u64 && gantry.native.Native.ct_eq(std.bytes.of_str(expected), std.bytes.of_str(actual))
+            if !matched {
+                let next_attempts = attempts + 1
+                if next_attempts >= CODE_ATTEMPTS {
+                    let _ = gantry.db.tx_exec_id(tx_id, "DELETE FROM auth_email_changes WHERE user_id = $1", [sql.Val.Int(session.user_id)])?
+                    return (3, 0, "", .None)
+                }
+                let _ = gantry.db.tx_exec_id(
+                    tx_id,
+                    "UPDATE auth_email_changes SET attempts = attempts + 1 WHERE user_id = $1 AND challenge_digest = $2",
+                    [sql.Val.Int(session.user_id), sql.Val.Text(ch_digest.clone())],
+                )?
+                return (2, 0, "", .None)
+            }
+            // Consume code
+            let _ = gantry.db.tx_exec_id(tx_id, "DELETE FROM auth_email_changes WHERE user_id = $1", [sql.Val.Int(session.user_id)])?
+            if normalize_email(old_email) == new_email {
+                return (5, 0, "", .None)
+            }
+            let taken = gantry.db.tx_query_rows_id(
+                tx_id,
+                "SELECT user_id FROM auth_identities WHERE provider = 'email' AND subject = $1 AND user_id <> $2 LIMIT 1",
+                [sql.Val.Text(new_email.clone()), sql.Val.Int(session.user_id)],
+            )?
+            if !taken.items.is_empty() {
+                return (4, 0, "", .None)
+            }
+            let _ = gantry.db.tx_exec_id(
+                tx_id,
+                "INSERT INTO auth_identities (provider, subject, user_id, email_address, password_digest, verified_at) VALUES ('email', $1, $2, $3, '', $4) ON CONFLICT (provider, user_id) DO UPDATE SET subject = excluded.subject, email_address = excluded.email_address, verified_at = excluded.verified_at",
+                [sql.Val.Text(new_email.clone()), sql.Val.Int(session.user_id), sql.Val.Text(new_email.clone()), sql.Val.Int(ver_ts)],
+            )?
+            let _ = gantry.db.tx_exec_id(
+                tx_id,
+                "DELETE FROM sessions WHERE user_id = $1 AND id <> $2",
+                [sql.Val.Int(session.user_id), sql.Val.Int(session.id)],
+            )?
+            let urows = gantry.db.tx_query_rows_id(
+                tx_id,
+                "SELECT u.id, COALESCE(i.email_address, ''), COALESCE(i.password_digest, ''), COALESCE(i.verified_at, 0) FROM users u LEFT JOIN auth_identities i ON i.user_id = u.id AND i.provider = 'email' WHERE u.id = $1 LIMIT 1",
+                [sql.Val.Int(session.user_id)],
+            )?
+            let updated = if !urows.items.is_empty() {
+                scan_user_row(urows.items[0].vals)
+            } else {
+                User { id: session.user_id, email_address: new_email, password_digest: "", verified_at: ver_ts }
+            }
+            (0, 0, old_email, .Some(updated))
+        }?
+    }
+    let (st, wait, old_email, updated_opt) = match tx_res {
+        .Err(e) => fail Error.Db(e),
+        .Ok(q) => q,
+    }
+    if st == 1 { fail Error.RateLimited { retry_after_secs: wait } }
+    if st == 3 { fail Error.TooManyAttempts }
+    if st == 4 { fail Error.EmailAlreadyTaken }
+    if st == 5 { fail Error.EmailUnchanged }
+    if st == 6 { fail Error.NoSession }
+    let .Some(updated) = updated_opt else { fail Error.InvalidCredentials }
+    if !old_email.is_empty() {
+        let notice = compose_notice(old_email)
+        let _ = try { gantry.mail.Mailer.send(notice)?; true } catch { _ => false }
+    }
+    updated
+}
+
+pub fn request_login_code(
+    cfg: EmailCodesConfig,
+    email: str,
+    ip: str,
+) -> str needs { sql.Db, std.sys.Clock, gantry.native.Native, gantry.mail.Mailer } fails { Error } {
+    let from = cfg.from.clone()
+    request_login_code_with(cfg, email, ip, { to_addr, code =>
+        gantry.mail.Message {
+            from: from.clone(),
+            to: to_addr.clone(),
+            subject: "Your sign-in code",
+            text: "Your sign-in code is: $code\n\nIt expires in 10 minutes and can be used only once.\nIf you didn't request this code, you can ignore this email.\n",
+        }
+    })?
 }
 
 pub fn verify_login_code(
-    email: str,
+    cfg: EmailCodesConfig,
+    challenge: str,
     code: str,
-    allow_signup: bool = false,
-    ip_address: str = "",
-    user_agent: str = "",
-) -> SignedIn needs { sql.Db, std.sys.Clock, gantry.native.Native } fails { Error } {
-    let norm = normalize_email(email)
-    let digest = gantry.token.digest("$norm:${code.trim()}")
-    let now_s = std.sys.Clock.wall().ns / 1_000_000_000
-    let rows = try {
-        gantry.db.query_rows(
-            "SELECT id, expires_at FROM gantry_login_codes WHERE email_address = $1 AND code_digest = $2 AND used = 0 ORDER BY id DESC LIMIT 1",
-            [sql.Val.Text(norm.clone()), sql.Val.Text(digest)],
-        )?
-    } catch {
-        e => fail Error.Db(e),
-    }
-    if rows.items.is_empty() {
-        fail Error.InvalidCredentials
-    }
-    let code_id = rows.items[0].vals[0].as_i64() ?? 0
-    let exp = rows.items[0].vals[1].as_i64() ?? 0
-    if now_s > exp {
-        fail Error.ExpiredToken
-    }
-    try {
-        let _ = gantry.db.exec("UPDATE gantry_login_codes SET used = 1 WHERE id = $1", [sql.Val.Int(code_id)])?
-    } catch {
-        e => fail Error.Db(e),
-    }
-    let user = match find_user_by_email(norm)? {
-        .Some(u) => u,
-        .None => {
-            if !allow_signup {
-                fail Error.SignupDisabled
-            }
-            try {
-                let _ = gantry.db.exec(
-                    "INSERT INTO users (email_address, password_digest, created_at, updated_at) VALUES ($1, '', $2, $3)",
-                    [sql.Val.Text(norm.clone()), sql.Val.Int(now_s), sql.Val.Int(now_s)],
-                )?
-            } catch {
-                e => fail Error.Db(e),
-            }
-            let .Some(created) = find_user_by_email(norm)? else { fail Error.InvalidCredentials }
-            created
+    ip: str,
+) -> User needs { sql.Db, std.sys.Clock, gantry.native.Native } fails { Error } {
+    verify_login_code_with(cfg, challenge, code, ip)?
+}
+
+pub fn request_email_change(
+    cfg: EmailCodesConfig,
+    user_id: i64,
+    new_email: str,
+    ip: str,
+) -> str needs { sql.Db, std.sys.Clock, gantry.native.Native, gantry.mail.Mailer } fails { Error } {
+    let from = cfg.from.clone()
+    request_email_change_with(cfg, user_id, new_email, ip, { to_addr, code =>
+        gantry.mail.Message {
+            from: from.clone(),
+            to: to_addr.clone(),
+            subject: "Confirm your new email address",
+            text: "Your code to confirm this email address is: $code\n\nIt expires in 10 minutes and can be used only once.\nIf you didn't ask to use this address, you can ignore this email.\n",
         }
-    }
-    let (session, raw_tok) = create_session(user.id, ip_address, user_agent, "")?
-    SignedIn { user, session, token: raw_tok }
+    })?
+}
+
+pub fn confirm_email_change(
+    cfg: EmailCodesConfig,
+    session: Session,
+    challenge: str,
+    code: str,
+    ip: str,
+) -> User needs { sql.Db, std.sys.Clock, gantry.native.Native, gantry.mail.Mailer } fails { Error } {
+    let from = cfg.from.clone()
+    confirm_email_change_with(cfg, session, challenge, code, ip, { old_addr =>
+        gantry.mail.Message {
+            from: from.clone(),
+            to: old_addr.clone(),
+            subject: "Your email address was changed",
+            text: "The email address you sign in with was changed, and your account was signed out everywhere else.\n\nIf you didn't make this change, contact support right away: someone else may have taken over your account.\n",
+        }
+    })?
 }
 
 pub fn needs_setup() -> bool needs { sql.Db } fails { Error } {
@@ -659,88 +1806,6 @@ pub fn setup_first_user(
         fail Error.SetupAlreadyDone
     }
     create_user(email, password, confirmation, cfg)?
-}
-
-pub fn request_email_change(
-    user_id: i64,
-    new_email: str,
-    from: str,
-    max_per_window: i64 = 5,
-    window_secs: i64 = 900,
-) -> str needs { sql.Db, std.sys.Clock, gantry.native.Native, gantry.mail.Mailer } fails { Error } {
-    let norm = normalize_email(new_email)
-    if !throttle("email_change:$user_id", max_per_window, window_secs)? {
-        fail Error.RateLimited
-    }
-    if find_user_by_email(norm)?.is_some() {
-        fail Error.EmailAlreadyTaken
-    }
-    let code = generate_6_digit_code()?
-    let digest = gantry.token.digest("$user_id:$norm:$code")
-    let now_s = std.sys.Clock.wall().ns / 1_000_000_000
-    let exp = now_s + CODE_VALIDITY_SECS
-    try {
-        let _ = gantry.db.exec(
-            "INSERT INTO gantry_email_changes (user_id, new_email, code_digest, expires_at, used, created_at) VALUES ($1, $2, $3, $4, 0, $5)",
-            [sql.Val.Int(user_id), sql.Val.Text(norm.clone()), sql.Val.Text(digest), sql.Val.Int(exp), sql.Val.Int(now_s)],
-        )?
-    } catch {
-        e => fail Error.Db(e),
-    }
-    try {
-        gantry.mail.Mailer.send(gantry.mail.Message {
-            from: from.clone(),
-            to: norm,
-            subject: "Confirm your new email address",
-            text: "Enter this code to confirm your email change: $code",
-        })?
-    } catch {
-        e => fail Error.Mail(e),
-    }
-    code
-}
-
-pub fn confirm_email_change(
-    user_id: i64,
-    new_email: str,
-    code: str,
-) -> User needs { sql.Db, std.sys.Clock, gantry.native.Native } fails { Error } {
-    let norm = normalize_email(new_email)
-    let digest = gantry.token.digest("$user_id:$norm:${code.trim()}")
-    let now_s = std.sys.Clock.wall().ns / 1_000_000_000
-    let rows = try {
-        gantry.db.query_rows(
-            "SELECT id, expires_at FROM gantry_email_changes WHERE user_id = $1 AND new_email = $2 AND code_digest = $3 AND used = 0 ORDER BY id DESC LIMIT 1",
-            [sql.Val.Int(user_id), sql.Val.Text(norm.clone()), sql.Val.Text(digest)],
-        )?
-    } catch {
-        e => fail Error.Db(e),
-    }
-    if rows.items.is_empty() {
-        fail Error.InvalidToken
-    }
-    let cid = rows.items[0].vals[0].as_i64() ?? 0
-    let exp = rows.items[0].vals[1].as_i64() ?? 0
-    if now_s > exp {
-        fail Error.ExpiredToken
-    }
-    if find_user_by_email(norm)?.is_some() {
-        fail Error.EmailAlreadyTaken
-    }
-    try {
-        gantry.db.tx_write { tx_id =>
-            let _ = gantry.db.tx_exec_id(tx_id, "UPDATE gantry_email_changes SET used = 1 WHERE id = $1", [sql.Val.Int(cid)])?
-            let _ = gantry.db.tx_exec_id(
-                tx_id,
-                "UPDATE users SET email_address = $1, updated_at = $2 WHERE id = $3",
-                [sql.Val.Text(norm.clone()), sql.Val.Int(now_s), sql.Val.Int(user_id)],
-            )?
-        }?
-    } catch {
-        e => fail Error.Db(e),
-    }
-    let .Some(updated) = find_user_by_id(user_id)? else { fail Error.InvalidToken }
-    updated
 }
 
 pub fn oauth_state(signer: gantry.sign.Signer, provider: str, return_to: str) -> str needs { std.sys.Clock, gantry.native.Native } {
@@ -776,6 +1841,7 @@ pub fn sign_in_social(
     let norm_provider = std.text.ascii_lower_str(provider.trim())
     let norm_email = normalize_email(email)
     let now_s = std.sys.Clock.wall().ns / 1_000_000_000
+    let ver_ts = if now_s > 0 { now_s } else { 1 }
 
     let linked_rows = try {
         gantry.db.query_rows(
@@ -799,15 +1865,20 @@ pub fn sign_in_social(
                 if !allow_signup {
                     fail Error.SignupDisabled
                 }
-                try {
-                    let _ = gantry.db.exec(
-                        "INSERT INTO users (email_address, password_digest, created_at, updated_at) VALUES ($1, '', $2, $3)",
-                        [sql.Val.Text(norm_email.clone()), sql.Val.Int(now_s), sql.Val.Int(now_s)],
-                    )?
+                let uid = try {
+                    gantry.db.tx_write { tx_id =>
+                        let new_id = insert_user_row_tx(tx_id, now_s)?
+                        let _ = gantry.db.tx_exec_id(
+                            tx_id,
+                            "INSERT INTO auth_identities (provider, subject, user_id, email_address, password_digest, verified_at) VALUES ('email', $1, $2, $3, '', $4) ON CONFLICT DO NOTHING",
+                            [sql.Val.Text(norm_email.clone()), sql.Val.Int(new_id), sql.Val.Text(norm_email.clone()), sql.Val.Int(ver_ts)],
+                        )?
+                        new_id
+                    }?
                 } catch {
                     e => fail Error.Db(e),
                 }
-                let .Some(created) = find_user_by_email(norm_email)? else { fail Error.InvalidCredentials }
+                let .Some(created) = find_user_by_id(uid)? else { fail Error.InvalidCredentials }
                 created
             }
         }

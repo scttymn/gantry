@@ -189,11 +189,12 @@ DROP TABLE IF EXISTS sites;
     ]
 }
 
-pub fn migrate_all() needs { sql.Db } fails { gantry.db.Error } {
+pub fn migrate_all() needs { sql.Db, std.sys.Clock } fails { gantry.db.Error } {
     let _ = gantry.db.migrate(gantry.auth.migrations(), "gantry_auth_migrations")?
     let _ = gantry.db.migrate(gantry.jobs.migrations(), "gantry_blood_jobs_migrations")?
     let _ = gantry.db.migrate(gantry.storage.migrations(), "gantry_storage_migrations")?
     let _ = gantry.db.migrate(app_migrations(), "vbc_app_migrations")?
+    let _ = try { gantry.auth.migrate_legacy_identities()?; true } catch { _ => false }
     ensure_sessions_bound_to()?
     gantry.db.ensure_version_table()?
 }
