@@ -1,0 +1,86 @@
+namespace gantry.web
+
+priv layer PlainPages: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/quick", 1u32)?
+        b.add_with_plan(http.Method.Get, "/slow", 2u32, http.BodyPlan.Worker { max_bytes: .Some(0u64) })?
+    }
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let owned = copy_request(req)
+        http.Outcome.Reply(http.Response.text(200u16, "answer from ${std.text.from_utf8_slice(owned.path()) ?? ""};"))
+    }
+}
+
+priv layer PlainWorker: http.WorkerHandler {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let owned = take_request(mut req)
+        http.Outcome.Reply(http.Response.text(200u16, "answer from ${std.text.from_utf8_slice(owned.path()) ?? ""};"))
+    }
+}
+
+priv fn answers_on_one_connection(port: u16, paths: [str]) -> Vec<str> needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.tasks.Cancelled } {
+    let at = std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port)
+    let tries = 0u64
+    let conn = loop {
+        let got: Result<std.os.Fd, std.sys.IoError> = try { std.sys.Net.connect(at, .None)? }
+        match move got {
+            .Ok(fd) => break(move fd),
+            .Err(e) => {
+                tries += 1u64
+                if tries > 100u64 { fail e }
+                std.tasks.sleep(std.time.millis(20))?
+            }
+        }
+    }
+    defer std.sys.Net.close_quiet(move conn)
+    let out: Vec<str> = []
+    for path in paths {
+        std.sys.Net.send(conn, std.bytes.of_str("GET $path HTTP/1.1\r\nHost: a.test\r\n\r\n"))?
+        let acc = std.bytes.Bytes.new()
+        while !(acc.to_str() ?? "").contains(";") {
+            if std.sys.Net.recv_upto(conn, mut acc, 4096u64)? == 0u64 { return out }
+        }
+        out.push(acc.to_str() ?? "")
+    }
+    out
+}
+
+priv fn spare_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, 0u16), std.sys.ListenOptions { reuse_addr: true })?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.local_port(listener)?
+}
+
+test "a browser can ask for many pages over one connection" {
+    provide { std.sys.Host, gantry.native.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let port = spare_port()?
+        let paths = ["/quick", "/quick", "/slow", "/quick", "/slow"]
+        let stop = std.sync.WaitFlag.new()
+        let answers: Vec<str> = []
+        scope {
+            let serving = fork {
+                try {
+                    provide { http.SseHub.Memory(http.SseHubConfig {}), PeerBook, PlainPages, PlainWorker } {
+                        serve_until(stop, "127.0.0.1:$port", ServeOptions { workers: 1u64, drain_ms: 100u64 })?
+                    }
+                } catch {
+                    std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("serving: $kind"),
+                    ServeError.Io(e) => std.sys.Stdio.eprintln("serving: $e"),
+                    ServeError.Routes(e) => std.sys.Stdio.eprintln("serving: $e"),
+                    ServeError.TooManyWorkers => std.sys.Stdio.eprintln("serving: too many workers"),
+                }
+            }
+            answers = try {
+                answers_on_one_connection(port, paths)?
+            } catch {
+                std.sys.IoError { kind, .. } => ["broken: $kind"],
+                std.tasks.Cancelled { .. } => ["cancelled"],
+            }
+            stop.notify_all()
+            std.tasks.Task.join_ok(move serving)
+        }
+        std.sync.WaitFlag.close(move stop)
+        assert answers.len() == paths.len()
+        for i in 0u64..paths.len() { assert answers[i].contains("answer from ${paths[i]};") }
+    }
+}

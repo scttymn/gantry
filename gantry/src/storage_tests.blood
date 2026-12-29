@@ -26,14 +26,14 @@ test "storage attaches image blobs in rails disk layout, serves webp variants an
         let found = st.find(ref1)?
         assert found is .Some(b) && b.key == blob.key
 
-        let var_path = "/storage/${blob.key}/w160.webp"
+        let var_path = "/storage/${blob.key}/160w-q80.webp"
         let req = gantry.web.test_request("GET", var_path)?
         let .Some(resp) = st.serve(req, var_path) else { assert false; return }
         assert resp.status == 200u16
         assert resp.content_type == "image/webp"
         assert (resp.header("Cache-Control") ?? "").contains("immutable")
 
-        let avif_path = "/storage/${blob.key}/w160.avif"
+        let avif_path = "/storage/${blob.key}/160w-q50.avif"
         let avif_req = gantry.web.test_request("GET", avif_path)?
         let .Some(avif_resp) = st.serve(avif_req, avif_path) else { assert false; return }
         assert avif_resp.status == 200u16
@@ -71,7 +71,7 @@ test "storage keeps unreadable pictures out of pages and answers 404 for their s
         let bad = st.attach(at, UploadFile { filename: "holiday.jpg", data: std.bytes.of_str("this is not a picture") })?
         assert !bad.is_image()
         assert st.img(bad).into_str() == ""
-        let bad_path = "/photos/${bad.key}/w160.webp"
+        let bad_path = "/photos/${bad.key}/160w-q80.webp"
         assert st.serve(gantry.web.test_request("GET", bad_path)?, bad_path).is_none()
 
         let empty = st.attach(at, UploadFile { filename: "empty.png", data: [] })?
@@ -79,7 +79,7 @@ test "storage keeps unreadable pictures out of pages and answers 404 for their s
 
         let good = st.attach(at, UploadFile { filename: "good.png", data: sample_png(320u32, 200u32) })?
         std.sys.Fs.write(st.disk_path(good.key), b"broken on disk")?
-        let good_path = "/photos/${good.key}/w160.webp"
+        let good_path = "/photos/${good.key}/160w-q80.webp"
         assert st.serve(gantry.web.test_request("GET", good_path)?, good_path).is_none()
         assert st.warm()? == 0u64
         std.sys.Fs.remove(st.disk_path(good.key))?
@@ -93,7 +93,7 @@ test "storage only makes the sizes a page can ask for" {
         let st = Store.new("/data/storage", "/photos/")
         let blob = st.attach(Ref { record_type: "Service", record_id: 1, name: "photo" }, UploadFile { filename: "a.png", data: sample_png(320u32, 200u32) })?
         for w in [161u32, 360u32, 99_999u32] {
-            let path = "/photos/${blob.key}/w$w.webp"
+            let path = "/photos/${blob.key}/${w}w-q80.webp"
             assert st.serve(gantry.web.test_request("GET", path)?, path).is_none()
         }
     }
@@ -111,7 +111,7 @@ test "storage warms every size once and measures photos an older app left unmeas
         let .Some(again) = st.find(at)? else { assert false; return }
         assert again.width == 320u32 && again.content_type == "image/png"
         assert st.images.placeholder(blob.key) != ""
-        let path = "/photos/${blob.key}/w240.webp"
+        let path = "/photos/${blob.key}/240w-q80.webp"
         assert st.serve_ready(gantry.web.test_request("GET", path)?, path) is .Some(_)
     }
 }
@@ -123,4 +123,23 @@ test "storage keeps only the last part of an uploaded filename" {
     assert base_name("..") == "file"
     assert base_name("a/") == "file"
     assert base_name("") == "file"
+}
+
+test "a new photo quality gives new addresses, new copies and no leftovers" {
+    provide { std.sys.Clock.Test, std.sys.SystemStdio, std.sys.MemFs, sql.sqlite.Memory, gantry.native.Live } {
+        let _ = gantry.db.migrate(migrations(), "gantry_storage_migrations")?
+        let st = Store.new("/data/storage", "/photos/")
+        let blob = st.attach(Ref { record_type: "Service", record_id: 1, name: "photo" }, UploadFile { filename: "a.png", data: sample_png(320u32, 200u32) })?
+        assert st.warm()? > 0u64
+        let crisp = st.with_quality(95u32)
+        assert crisp.img(blob).into_str().contains("/photos/${blob.key}/240w-q95.webp 240w")
+        let old = "/photos/${blob.key}/240w-q80.webp"
+        let new = "/photos/${blob.key}/240w-q95.webp"
+        assert st.serve(gantry.web.test_request("GET", new)?, new).is_none()
+        assert crisp.serve(gantry.web.test_request("GET", new)?, new).is_some()
+        assert crisp.warm()? > 0u64
+        assert crisp.warm()? == 0u64
+        assert crisp.serve(gantry.web.test_request("GET", old)?, old).is_none()
+        assert st.images.placeholder(blob.key) != ""
+    }
 }

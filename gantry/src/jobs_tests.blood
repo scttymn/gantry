@@ -205,6 +205,6 @@ test "a lane picks up new work from another connection at once and stops when to
             std.tasks.Task.join_ok(move lane)
         }
         std.sync.WaitFlag.close(move stop)
-        assert took_ms < 900u64
+        assert took_ms < 400u64
     }
 }

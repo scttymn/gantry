@@ -459,7 +459,9 @@ priv fn dispatch_route(
         R_PRIVACY => ctx.html(200u16, render_legal_page(app.assets, app.origin, now_s, true)?),
         R_TERMS => ctx.html(200u16, render_legal_page(app.assets, app.origin, now_s, false)?),
         R_PHOTOS => {
-            let .Some(resp) = app.photos.serve(ctx.req, ctx.path) else { fail gantry.web.Error.NotFound }
+            if app.photos.serve_ready(ctx.req, ctx.path) is .Some(ready) { return ready }
+            let photos = app.photos.with_quality(get_or_create_site()?.quality())
+            let .Some(resp) = photos.serve(ctx.req, ctx.path) else { fail gantry.web.Error.NotFound }
             resp
         }
         R_FAVICON => render_favicon_response(app.assets, ctx.query_value("v"))?,
@@ -492,6 +494,7 @@ priv fn dispatch_route(
         }
 
         R_LOGIN_FORM => {
+            ctx.add_header("Cache-Control", "no-store")
             if current_admin(ctx)?.is_some() { return ctx.redirect("/admin") }
             let p = admin_page_meta(app.assets, app.signer, mut ctx, "Sign in", false)?
             ctx.html(200u16, render_login_page(app.assets, p))
@@ -503,11 +506,11 @@ priv fn dispatch_route(
             let email = ctx.form_value("email_address")
             let pwd = ctx.form_value("password")
             let res: Result<gantry.auth.SignedIn, gantry.auth.Error> = try {
-                gantry.auth.sign_in_with_password(email, pwd, ctx.client_ip, "", "", app.hash_cfg)?
+                gantry.auth.sign_in_with_password(email, pwd, ctx.client_ip, ctx.req.header("User-Agent") ?? "", "", app.hash_cfg)?
             }
             match res {
                 .Ok(signed) => {
-                    ctx.set_cookie("session", signed.token, .Some(gantry.auth.DEFAULT_IDLE_SECS.to_u64()))
+                    set_session_cookie(mut ctx, signed.token)
                     ctx.redirect_see_other("/admin")
                 }
                 .Err(gantry.auth.Error.InvalidCredentials)
@@ -533,10 +536,12 @@ priv fn dispatch_route(
             ctx.redirect_see_other("/login")
         }
         R_PWD_NEW => {
+            keep_reset_link_secret(mut ctx)
             let p = admin_page_meta(app.assets, app.signer, mut ctx, "Forgot password", false)?
             ctx.html(200u16, render_forgot_password_page(app.assets, p))
         }
         R_PWD_CREATE => {
+            keep_reset_link_secret(mut ctx)
             if !gantry.auth.throttle("passwords:${ctx.client_ip}", FORM_TRIES, FORM_TRIES_SECS)? {
                 return ctx.flash_redirect(app.signer, "/passwords/new", "alert", "Try again later.")
             }
@@ -544,6 +549,7 @@ priv fn dispatch_route(
             ctx.flash_redirect(app.signer, "/login", "notice", "Password reset instructions sent (if user with that email address exists).")
         }
         R_PWD_EDIT => {
+            keep_reset_link_secret(mut ctx)
             let tok = ctx.param("token")
             let verified: Option<gantry.auth.User> = try {
                 .Some(gantry.auth.verify_reset_token(app.signer, tok)?)
@@ -560,6 +566,7 @@ priv fn dispatch_route(
             ctx.html(200u16, render_edit_password_page(app.assets, p, tok))
         }
         R_PWD_UPDATE => {
+            keep_reset_link_secret(mut ctx)
             let tok = ctx.param("token")
             let user_opt: Option<gantry.auth.User> = try {
                 .Some(gantry.auth.verify_reset_token(app.signer, tok)?)
@@ -586,6 +593,15 @@ priv fn dispatch_route(
     }
 }
 
+priv fn set_session_cookie(mut ctx: gantry.web.Context, token: str) {
+    ctx.set_cookie("session", token, .Some(gantry.auth.DEFAULT_LIFETIME_SECS.to_u64()))
+}
+
+priv fn keep_reset_link_secret(mut ctx: gantry.web.Context) {
+    ctx.add_header("Cache-Control", "no-store")
+    ctx.add_header("Referrer-Policy", "no-referrer")
+}
+
 priv fn dispatch_admin_route(
     app: App,
     route_id: u32,
@@ -596,6 +612,8 @@ priv fn dispatch_admin_route(
         .Ok(u) => u,
         .Err(redir) => return redir,
     }
+
+    let photos = app.photos.with_quality(get_or_create_site()?.quality())
 
     match route_id {
         R_ADMIN_DASH => {
@@ -622,7 +640,7 @@ priv fn dispatch_admin_route(
         R_PILLARS_NEW => {
             let p = admin_page_meta(app.assets, app.signer, mut ctx, "New pillar", true)?
             let f = AdminForm { param: "pillar", action: "/admin/pillars", method: "post", values: Map.new(), errors: [], fields: pillar_fields(), cancel: "/admin/pillars" }
-            ctx.html(200u16, render_resource_form_page(app.assets, app.photos, p, "New pillar", f))
+            ctx.html(200u16, render_resource_form_page(app.assets, photos, p, "New pillar", f))
         }
         R_PILLARS_CREATE => {
             let v = ctx.sent("pillar")
@@ -630,7 +648,7 @@ priv fn dispatch_admin_route(
             if !errs.is_empty() {
                 let p = admin_page_meta(app.assets, app.signer, mut ctx, "New pillar", true)?
                 let f = AdminForm { param: "pillar", action: "/admin/pillars", method: "post", values: v, errors: errs, fields: pillar_fields(), cancel: "/admin/pillars" }
-                return ctx.html(422u16, render_resource_form_page(app.assets, app.photos, p, "New pillar", f))
+                return ctx.html(422u16, render_resource_form_page(app.assets, photos, p, "New pillar", f))
             }
             ctx.flash_redirect(app.signer, "/admin/pillars", "notice", "Pillar created.")
         }
@@ -639,7 +657,7 @@ priv fn dispatch_admin_route(
             let .Some(item) = get_pillar(id)? else { fail gantry.web.Error.NotFound }
             let p = admin_page_meta(app.assets, app.signer, mut ctx, "Edit pillar", true)?
             let f = AdminForm { param: "pillar", action: "/admin/pillars/$id", method: "patch", values: pillar_values(item), errors: [], fields: pillar_fields(), cancel: "/admin/pillars" }
-            ctx.html(200u16, render_resource_form_page(app.assets, app.photos, p, "Edit pillar", f))
+            ctx.html(200u16, render_resource_form_page(app.assets, photos, p, "Edit pillar", f))
         }
         R_PILLARS_UPDATE => {
             let id = ctx.param_i64("id")?
@@ -649,7 +667,7 @@ priv fn dispatch_admin_route(
             if !errs.is_empty() {
                 let p = admin_page_meta(app.assets, app.signer, mut ctx, "Edit pillar", true)?
                 let f = AdminForm { param: "pillar", action: "/admin/pillars/$id", method: "patch", values: v, errors: errs, fields: pillar_fields(), cancel: "/admin/pillars" }
-                return ctx.html(422u16, render_resource_form_page(app.assets, app.photos, p, "Edit pillar", f))
+                return ctx.html(422u16, render_resource_form_page(app.assets, photos, p, "Edit pillar", f))
             }
             ctx.flash_redirect(app.signer, "/admin/pillars", "notice", "Pillar saved.")
         }
@@ -668,7 +686,7 @@ priv fn dispatch_admin_route(
         R_SERVICES_NEW => {
             let p = admin_page_meta(app.assets, app.signer, mut ctx, "New service", true)?
             let f = AdminForm { param: "service", action: "/admin/services", method: "post", values: Map.new(), errors: [], fields: service_fields(), cancel: "/admin/services" }
-            ctx.html(200u16, render_resource_form_page(app.assets, app.photos, p, "New service", f))
+            ctx.html(200u16, render_resource_form_page(app.assets, photos, p, "New service", f))
         }
         R_SERVICES_CREATE => {
             let v = ctx.sent("service")
@@ -676,18 +694,18 @@ priv fn dispatch_admin_route(
             if !errs.is_empty() {
                 let p = admin_page_meta(app.assets, app.signer, mut ctx, "New service", true)?
                 let f = AdminForm { param: "service", action: "/admin/services", method: "post", values: v, errors: errs, fields: service_fields(), cancel: "/admin/services" }
-                return ctx.html(422u16, render_resource_form_page(app.assets, app.photos, p, "New service", f))
+                return ctx.html(422u16, render_resource_form_page(app.assets, photos, p, "New service", f))
             }
-            save_uploaded_photo(app.photos, ctx, "service", "photo", "Service", new_id)?
+            save_uploaded_photo(photos, ctx, "service", "photo", "Service", new_id)?
             ctx.flash_redirect(app.signer, "/admin/services", "notice", "Service created.")
         }
         R_SERVICES_EDIT => {
             let id = ctx.param_i64("id")?
             let .Some(item) = get_service(id)? else { fail gantry.web.Error.NotFound }
             let p = admin_page_meta(app.assets, app.signer, mut ctx, "Edit service", true)?
-            let blob = app.photos.find(gantry.storage.Ref { record_type: "Service", record_id: id, name: "photo" })?
+            let blob = photos.find(gantry.storage.Ref { record_type: "Service", record_id: id, name: "photo" })?
             let f = AdminForm { param: "service", action: "/admin/services/$id", method: "patch", values: service_values(item), errors: [], fields: service_fields(), photo_blob: blob, cancel: "/admin/services" }
-            ctx.html(200u16, render_resource_form_page(app.assets, app.photos, p, "Edit service", f))
+            ctx.html(200u16, render_resource_form_page(app.assets, photos, p, "Edit service", f))
         }
         R_SERVICES_UPDATE => {
             let id = ctx.param_i64("id")?
@@ -697,16 +715,16 @@ priv fn dispatch_admin_route(
             let (_, errs) = create_or_update_service(.Some(id), mut v, removed)?
             if !errs.is_empty() {
                 let p = admin_page_meta(app.assets, app.signer, mut ctx, "Edit service", true)?
-                let blob = app.photos.find(gantry.storage.Ref { record_type: "Service", record_id: id, name: "photo" })?
+                let blob = photos.find(gantry.storage.Ref { record_type: "Service", record_id: id, name: "photo" })?
                 let f = AdminForm { param: "service", action: "/admin/services/$id", method: "patch", values: v, errors: errs, fields: service_fields(), photo_blob: blob, cancel: "/admin/services" }
-                return ctx.html(422u16, render_resource_form_page(app.assets, app.photos, p, "Edit service", f))
+                return ctx.html(422u16, render_resource_form_page(app.assets, photos, p, "Edit service", f))
             }
-            save_uploaded_photo(app.photos, ctx, "service", "photo", "Service", id)?
+            save_uploaded_photo(photos, ctx, "service", "photo", "Service", id)?
             ctx.flash_redirect(app.signer, "/admin/services", "notice", "Service saved.")
         }
         R_SERVICES_DELETE => {
             let id = ctx.param_i64("id")?
-            app.photos.purge_slot(gantry.storage.Ref { record_type: "Service", record_id: id, name: "photo" })?
+            photos.purge_slot(gantry.storage.Ref { record_type: "Service", record_id: id, name: "photo" })?
             let _ = gantry.db.exec("DELETE FROM services WHERE id = $1", [sql.Val.Int(id)])?
             bump_version_logged("delete service")
             ctx.flash_redirect(app.signer, "/admin/services", "notice", "Service deleted.")
@@ -720,7 +738,7 @@ priv fn dispatch_admin_route(
         R_STEPS_NEW => {
             let p = admin_page_meta(app.assets, app.signer, mut ctx, "New what to expect step", true)?
             let f = AdminForm { param: "step", action: "/admin/steps", method: "post", values: Map.new(), errors: [], fields: step_fields(), cancel: "/admin/steps" }
-            ctx.html(200u16, render_resource_form_page(app.assets, app.photos, p, "New what to expect step", f))
+            ctx.html(200u16, render_resource_form_page(app.assets, photos, p, "New what to expect step", f))
         }
         R_STEPS_CREATE => {
             let v = ctx.sent("step")
@@ -728,7 +746,7 @@ priv fn dispatch_admin_route(
             if !errs.is_empty() {
                 let p = admin_page_meta(app.assets, app.signer, mut ctx, "New what to expect step", true)?
                 let f = AdminForm { param: "step", action: "/admin/steps", method: "post", values: v, errors: errs, fields: step_fields(), cancel: "/admin/steps" }
-                return ctx.html(422u16, render_resource_form_page(app.assets, app.photos, p, "New what to expect step", f))
+                return ctx.html(422u16, render_resource_form_page(app.assets, photos, p, "New what to expect step", f))
             }
             ctx.flash_redirect(app.signer, "/admin/steps", "notice", "What to expect step created.")
         }
@@ -737,7 +755,7 @@ priv fn dispatch_admin_route(
             let .Some(item) = get_step(id)? else { fail gantry.web.Error.NotFound }
             let p = admin_page_meta(app.assets, app.signer, mut ctx, "Edit what to expect step", true)?
             let f = AdminForm { param: "step", action: "/admin/steps/$id", method: "patch", values: step_values(item), errors: [], fields: step_fields(), cancel: "/admin/steps" }
-            ctx.html(200u16, render_resource_form_page(app.assets, app.photos, p, "Edit what to expect step", f))
+            ctx.html(200u16, render_resource_form_page(app.assets, photos, p, "Edit what to expect step", f))
         }
         R_STEPS_UPDATE => {
             let id = ctx.param_i64("id")?
@@ -747,7 +765,7 @@ priv fn dispatch_admin_route(
             if !errs.is_empty() {
                 let p = admin_page_meta(app.assets, app.signer, mut ctx, "Edit what to expect step", true)?
                 let f = AdminForm { param: "step", action: "/admin/steps/$id", method: "patch", values: v, errors: errs, fields: step_fields(), cancel: "/admin/steps" }
-                return ctx.html(422u16, render_resource_form_page(app.assets, app.photos, p, "Edit what to expect step", f))
+                return ctx.html(422u16, render_resource_form_page(app.assets, photos, p, "Edit what to expect step", f))
             }
             ctx.flash_redirect(app.signer, "/admin/steps", "notice", "What to expect step saved.")
         }
@@ -766,7 +784,7 @@ priv fn dispatch_admin_route(
         R_MEMOPTS_NEW => {
             let p = admin_page_meta(app.assets, app.signer, mut ctx, "New membership option", true)?
             let f = AdminForm { param: "membership_option", action: "/admin/membership_options", method: "post", values: Map.new(), errors: [], fields: membership_option_fields(), cancel: "/admin/membership_options" }
-            ctx.html(200u16, render_resource_form_page(app.assets, app.photos, p, "New membership option", f))
+            ctx.html(200u16, render_resource_form_page(app.assets, photos, p, "New membership option", f))
         }
         R_MEMOPTS_CREATE => {
             let v = ctx.sent("membership_option")
@@ -774,7 +792,7 @@ priv fn dispatch_admin_route(
             if !errs.is_empty() {
                 let p = admin_page_meta(app.assets, app.signer, mut ctx, "New membership option", true)?
                 let f = AdminForm { param: "membership_option", action: "/admin/membership_options", method: "post", values: v, errors: errs, fields: membership_option_fields(), cancel: "/admin/membership_options" }
-                return ctx.html(422u16, render_resource_form_page(app.assets, app.photos, p, "New membership option", f))
+                return ctx.html(422u16, render_resource_form_page(app.assets, photos, p, "New membership option", f))
             }
             ctx.flash_redirect(app.signer, "/admin/membership_options", "notice", "Membership option created.")
         }
@@ -783,7 +801,7 @@ priv fn dispatch_admin_route(
             let .Some(item) = get_membership_option(id)? else { fail gantry.web.Error.NotFound }
             let p = admin_page_meta(app.assets, app.signer, mut ctx, "Edit membership option", true)?
             let f = AdminForm { param: "membership_option", action: "/admin/membership_options/$id", method: "patch", values: membership_option_values(item), errors: [], fields: membership_option_fields(), cancel: "/admin/membership_options" }
-            ctx.html(200u16, render_resource_form_page(app.assets, app.photos, p, "Edit membership option", f))
+            ctx.html(200u16, render_resource_form_page(app.assets, photos, p, "Edit membership option", f))
         }
         R_MEMOPTS_UPDATE => {
             let id = ctx.param_i64("id")?
@@ -793,7 +811,7 @@ priv fn dispatch_admin_route(
             if !errs.is_empty() {
                 let p = admin_page_meta(app.assets, app.signer, mut ctx, "Edit membership option", true)?
                 let f = AdminForm { param: "membership_option", action: "/admin/membership_options/$id", method: "patch", values: v, errors: errs, fields: membership_option_fields(), cancel: "/admin/membership_options" }
-                return ctx.html(422u16, render_resource_form_page(app.assets, app.photos, p, "Edit membership option", f))
+                return ctx.html(422u16, render_resource_form_page(app.assets, photos, p, "Edit membership option", f))
             }
             ctx.flash_redirect(app.signer, "/admin/membership_options", "notice", "Membership option saved.")
         }
@@ -814,7 +832,7 @@ priv fn dispatch_admin_route(
             let defaults = Map.new<str, str>()
             defaults.insert("kind", "coach")
             let f = AdminForm { param: "staff_member", action: "/admin/staff_members", method: "post", values: defaults, errors: [], fields: staff_member_fields(), cancel: "/admin/staff_members" }
-            ctx.html(200u16, render_resource_form_page(app.assets, app.photos, p, "New staff", f))
+            ctx.html(200u16, render_resource_form_page(app.assets, photos, p, "New staff", f))
         }
         R_STAFF_CREATE => {
             let defaults = Map.new<str, str>()
@@ -824,18 +842,18 @@ priv fn dispatch_admin_route(
             if !errs.is_empty() {
                 let p = admin_page_meta(app.assets, app.signer, mut ctx, "New staff", true)?
                 let f = AdminForm { param: "staff_member", action: "/admin/staff_members", method: "post", values: v, errors: errs, fields: staff_member_fields(), cancel: "/admin/staff_members" }
-                return ctx.html(422u16, render_resource_form_page(app.assets, app.photos, p, "New staff", f))
+                return ctx.html(422u16, render_resource_form_page(app.assets, photos, p, "New staff", f))
             }
-            save_uploaded_photo(app.photos, ctx, "staff_member", "photo", "StaffMember", new_id)?
+            save_uploaded_photo(photos, ctx, "staff_member", "photo", "StaffMember", new_id)?
             ctx.flash_redirect(app.signer, "/admin/staff_members", "notice", "Staff created.")
         }
         R_STAFF_EDIT => {
             let id = ctx.param_i64("id")?
             let .Some(item) = get_staff_member(id)? else { fail gantry.web.Error.NotFound }
             let p = admin_page_meta(app.assets, app.signer, mut ctx, "Edit staff", true)?
-            let blob = app.photos.find(gantry.storage.Ref { record_type: "StaffMember", record_id: id, name: "photo" })?
+            let blob = photos.find(gantry.storage.Ref { record_type: "StaffMember", record_id: id, name: "photo" })?
             let f = AdminForm { param: "staff_member", action: "/admin/staff_members/$id", method: "patch", values: staff_member_values(item), errors: [], fields: staff_member_fields(), photo_blob: blob, cancel: "/admin/staff_members" }
-            ctx.html(200u16, render_resource_form_page(app.assets, app.photos, p, "Edit staff", f))
+            ctx.html(200u16, render_resource_form_page(app.assets, photos, p, "Edit staff", f))
         }
         R_STAFF_UPDATE => {
             let id = ctx.param_i64("id")?
@@ -845,16 +863,16 @@ priv fn dispatch_admin_route(
             let (_, errs) = create_or_update_staff_member(.Some(id), v.clone(), removed)?
             if !errs.is_empty() {
                 let p = admin_page_meta(app.assets, app.signer, mut ctx, "Edit staff", true)?
-                let blob = app.photos.find(gantry.storage.Ref { record_type: "StaffMember", record_id: id, name: "photo" })?
+                let blob = photos.find(gantry.storage.Ref { record_type: "StaffMember", record_id: id, name: "photo" })?
                 let f = AdminForm { param: "staff_member", action: "/admin/staff_members/$id", method: "patch", values: v, errors: errs, fields: staff_member_fields(), photo_blob: blob, cancel: "/admin/staff_members" }
-                return ctx.html(422u16, render_resource_form_page(app.assets, app.photos, p, "Edit staff", f))
+                return ctx.html(422u16, render_resource_form_page(app.assets, photos, p, "Edit staff", f))
             }
-            save_uploaded_photo(app.photos, ctx, "staff_member", "photo", "StaffMember", id)?
+            save_uploaded_photo(photos, ctx, "staff_member", "photo", "StaffMember", id)?
             ctx.flash_redirect(app.signer, "/admin/staff_members", "notice", "Staff saved.")
         }
         R_STAFF_DELETE => {
             let id = ctx.param_i64("id")?
-            app.photos.purge_slot(gantry.storage.Ref { record_type: "StaffMember", record_id: id, name: "photo" })?
+            photos.purge_slot(gantry.storage.Ref { record_type: "StaffMember", record_id: id, name: "photo" })?
             let _ = gantry.db.exec("DELETE FROM staff_members WHERE id = $1", [sql.Val.Int(id)])?
             bump_version_logged("delete staff member")
             ctx.flash_redirect(app.signer, "/admin/staff_members", "notice", "Staff deleted.")
@@ -868,7 +886,7 @@ priv fn dispatch_admin_route(
         R_FAQS_NEW => {
             let p = admin_page_meta(app.assets, app.signer, mut ctx, "New faq", true)?
             let f = AdminForm { param: "faq", action: "/admin/faqs", method: "post", values: Map.new(), errors: [], fields: faq_fields(), cancel: "/admin/faqs" }
-            ctx.html(200u16, render_resource_form_page(app.assets, app.photos, p, "New faq", f))
+            ctx.html(200u16, render_resource_form_page(app.assets, photos, p, "New faq", f))
         }
         R_FAQS_CREATE => {
             let v = ctx.sent("faq")
@@ -876,7 +894,7 @@ priv fn dispatch_admin_route(
             if !errs.is_empty() {
                 let p = admin_page_meta(app.assets, app.signer, mut ctx, "New faq", true)?
                 let f = AdminForm { param: "faq", action: "/admin/faqs", method: "post", values: v, errors: errs, fields: faq_fields(), cancel: "/admin/faqs" }
-                return ctx.html(422u16, render_resource_form_page(app.assets, app.photos, p, "New faq", f))
+                return ctx.html(422u16, render_resource_form_page(app.assets, photos, p, "New faq", f))
             }
             ctx.flash_redirect(app.signer, "/admin/faqs", "notice", "FAQ created.")
         }
@@ -885,7 +903,7 @@ priv fn dispatch_admin_route(
             let .Some(item) = get_faq(id)? else { fail gantry.web.Error.NotFound }
             let p = admin_page_meta(app.assets, app.signer, mut ctx, "Edit faq", true)?
             let f = AdminForm { param: "faq", action: "/admin/faqs/$id", method: "patch", values: faq_values(item), errors: [], fields: faq_fields(), cancel: "/admin/faqs" }
-            ctx.html(200u16, render_resource_form_page(app.assets, app.photos, p, "Edit faq", f))
+            ctx.html(200u16, render_resource_form_page(app.assets, photos, p, "Edit faq", f))
         }
         R_FAQS_UPDATE => {
             let id = ctx.param_i64("id")?
@@ -895,7 +913,7 @@ priv fn dispatch_admin_route(
             if !errs.is_empty() {
                 let p = admin_page_meta(app.assets, app.signer, mut ctx, "Edit faq", true)?
                 let f = AdminForm { param: "faq", action: "/admin/faqs/$id", method: "patch", values: v, errors: errs, fields: faq_fields(), cancel: "/admin/faqs" }
-                return ctx.html(422u16, render_resource_form_page(app.assets, app.photos, p, "Edit faq", f))
+                return ctx.html(422u16, render_resource_form_page(app.assets, photos, p, "Edit faq", f))
             }
             ctx.flash_redirect(app.signer, "/admin/faqs", "notice", "FAQ saved.")
         }
@@ -947,6 +965,10 @@ priv fn dispatch_admin_route(
             gantry.auth.set_email(u.id, email)?
             if !pwd.is_empty() {
                 gantry.auth.set_password(u.id, pwd, app.hash_cfg)?
+                if u.id == me.id {
+                    let (_, token) = gantry.auth.create_session(u.id, ctx.client_ip, ctx.req.header("User-Agent") ?? "")?
+                    set_session_cookie(mut ctx, token)
+                }
             }
             ctx.flash_redirect(app.signer, "/admin/users", "notice", "Admin saved.")
         }
@@ -965,9 +987,9 @@ priv fn dispatch_admin_route(
             let st = get_or_create_site()?
             let vals = read_site_column_values(st.id, columns_of_fields(sec.fields))?
             let p = admin_page_meta(app.assets, app.signer, mut ctx, sec.name, true)?
-            let blob = app.photos.find(gantry.storage.Ref { record_type: "Site", record_id: st.id, name: "hero_photo" })?
+            let blob = photos.find(gantry.storage.Ref { record_type: "Site", record_id: st.id, name: "hero_photo" })?
             let f = AdminForm { param: "site", action: "/admin/site/${sec.slug}", method: "patch", values: vals, errors: [], fields: sec.fields, photo_blob: blob, section: true }
-            ctx.html(200u16, render_site_section_page(app.assets, app.photos, p, sec.name, f))
+            ctx.html(200u16, render_site_section_page(app.assets, photos, p, sec.name, f))
         }
         R_SITE_UPDATE => {
             let .Some(sec) = find_site_section(ctx.param("section")) else { fail gantry.web.Error.NotFound }
@@ -983,14 +1005,14 @@ priv fn dispatch_admin_route(
             if !errs.is_empty() {
                 let vals = merge_maps(read_site_column_values(st.id, cols)?, sent)
                 let p = admin_page_meta(app.assets, app.signer, mut ctx, sec.name, true)?
-                let blob = app.photos.find(gantry.storage.Ref { record_type: "Site", record_id: st.id, name: "hero_photo" })?
+                let blob = photos.find(gantry.storage.Ref { record_type: "Site", record_id: st.id, name: "hero_photo" })?
                 let f = AdminForm { param: "site", action: "/admin/site/${sec.slug}", method: "patch", values: vals, errors: errs, fields: sec.fields, photo_blob: blob, section: true }
-                return ctx.html(422u16, render_site_section_page(app.assets, app.photos, p, sec.name, f))
+                return ctx.html(422u16, render_site_section_page(app.assets, photos, p, sec.name, f))
             }
             save_site_columns(st.id, sent)?
             for fld in sec.fields {
                 if fld.kind == "file" {
-                    save_uploaded_photo(app.photos, ctx, "site", fld.name, "Site", st.id)?
+                    save_uploaded_photo(photos, ctx, "site", fld.name, "Site", st.id)?
                 }
             }
             ctx.flash_redirect(app.signer, "/admin/site/${sec.slug}/edit", "notice", "${sec.name} saved.")
@@ -1034,7 +1056,7 @@ priv fn dispatch_admin_route(
         R_SET_THEME_PREVIEW => {
             let st = get_or_create_site()?
             let theme = st.theme().with_overrides(ctx.query_params)
-            ctx.html(200u16, render_theme_preview_page(app.assets, app.photos, st, theme)?)
+            ctx.html(200u16, render_theme_preview_page(app.assets, photos, st, theme)?)
         }
         R_SET_PHOTOS_EDIT => {
             let st = get_or_create_site()?
@@ -1050,13 +1072,14 @@ priv fn dispatch_admin_route(
                 return ctx.html(422u16, render_photos_settings_page(app.assets, p, ctx.form_value("site[image_quality]"), errs))
             }
             save_site_columns(st.id, sent)?
+            queue_job(JOB_PHOTOS, PHOTOS_QUEUE)
             ctx.flash_redirect(app.signer, "/admin/settings/photos/edit", "notice", "Saved.")
         }
         R_SET_PP_EDIT => {
             let st = get_or_create_site()?
             let vals = read_site_column_values(st.id, columns_of_fields(pushpress_admin_fields()))?
             let p = admin_page_meta(app.assets, app.signer, mut ctx, "PushPress", true)?
-            ctx.html(200u16, render_pushpress_settings_page(app.assets, app.photos, p, vals, []))
+            ctx.html(200u16, render_pushpress_settings_page(app.assets, photos, p, vals, []))
         }
         R_SET_PP_UPDATE => {
             let st = get_or_create_site()?
@@ -1066,7 +1089,7 @@ priv fn dispatch_admin_route(
             if !errs.is_empty() {
                 let vals = merge_maps(read_site_column_values(st.id, cols)?, sent)
                 let p = admin_page_meta(app.assets, app.signer, mut ctx, "PushPress", true)?
-                return ctx.html(422u16, render_pushpress_settings_page(app.assets, app.photos, p, vals, errs))
+                return ctx.html(422u16, render_pushpress_settings_page(app.assets, photos, p, vals, errs))
             }
             save_site_columns(st.id, sent)?
             ctx.flash_redirect(app.signer, "/admin/settings/pushpress/edit", "notice", "Saved.")
@@ -1076,7 +1099,7 @@ priv fn dispatch_admin_route(
             let posts = list_instagram_posts()?
             let feed_val = match acct { .Some(a) => a.feed_url.clone(), .None => "" }
             let p = admin_page_meta(app.assets, app.signer, mut ctx, "Instagram", true)?
-            ctx.html(200u16, render_instagram_settings_page(app.assets, app.photos, p, acct, posts.len(), feed_val, [], now_s))
+            ctx.html(200u16, render_instagram_settings_page(app.assets, photos, p, acct, posts.len(), feed_val, [], now_s))
         }
         R_SET_IG_SAVE => {
             let raw = ctx.form_value("instagram[feed_url]")
@@ -1085,22 +1108,25 @@ priv fn dispatch_admin_route(
             match validate_behold_url(raw) {
                 .Err(msg) => {
                     let p = admin_page_meta(app.assets, app.signer, mut ctx, "Instagram", true)?
-                    ctx.html(422u16, render_instagram_settings_page(app.assets, app.photos, p, acct, posts.len(), raw, ["Behold feed URL: $msg"], now_s))
+                    ctx.html(422u16, render_instagram_settings_page(app.assets, photos, p, acct, posts.len(), raw, ["Behold feed URL: $msg"], now_s))
                 }
                 .Ok(valid_url) => {
-                    let res: Result<BeholdFeed, ServiceError> = try { connect_instagram_feed(app.photos, valid_url, now_s, app.instagram_feed_base)? }
+                    let res: Result<BeholdFeed, ServiceError> = try { connect_instagram_feed(photos, valid_url, now_s, app.instagram_feed_base)? }
                     match res {
-                        .Ok(feed) => ctx.flash_redirect(app.signer, "/admin/settings/instagram/edit", "notice", "Connected @${feed.username}. Its posts reach the home page in a minute."),
+                        .Ok(feed) => {
+                            queue_job(JOB_INSTAGRAM)
+                            ctx.flash_redirect(app.signer, "/admin/settings/instagram/edit", "notice", "Connected @${feed.username}. Its posts reach the home page in a minute.")
+                        }
                         .Err(err) => {
                             let p = admin_page_meta(app.assets, app.signer, mut ctx, "Instagram", true)?
-                            ctx.html(422u16, render_instagram_settings_page(app.assets, app.photos, p, acct, posts.len(), raw, ["That feed didn't load: ${err.message}"], now_s))
+                            ctx.html(422u16, render_instagram_settings_page(app.assets, photos, p, acct, posts.len(), raw, ["That feed didn't load: ${err.message}"], now_s))
                         }
                     }
                 }
             }
         }
         R_SET_IG_DELETE => {
-            disconnect_instagram(app.photos)?
+            disconnect_instagram(photos)?
             ctx.flash_redirect(app.signer, "/admin/settings/instagram/edit", "notice", "Disconnected. The home page has no gallery until a feed is saved again.")
         }
 

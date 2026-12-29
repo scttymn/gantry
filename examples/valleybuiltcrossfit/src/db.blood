@@ -386,7 +386,7 @@ WHERE id = $34
             ("owner", "Jessica & Greg Isaacson", "Owners", "CF-L2", "Jessica coaches", "[ short shared bio — the couple behind Valley Built: why they opened a gym in Grain Valley, what they want it to be for the town, and Greg's role alongside Jessica's coaching ]"),
             ("coach", "Chad Worman", "Head coach", "CF-L3", "", "[ short bio — experience, what members can expect in his classes ]"),
             ("coach", "Chris Neske", "Coach", "CF-L1", "", "[ short bio — experience, what members can expect in his classes ]"),
-            ("coach", "Abby Harker", "Coach", "CF-L1", "", "[ short bio — experience, what members can expect in his classes ]"),
+            ("coach", "Abby Harker", "Coach", "CF-L1", "", "[ short bio — experience, what members can expect in her classes ]"),
             ("coach", "Chance Byrd", "Coach", "CF-L1", "", "[ short bio — experience, what members can expect in his classes ]"),
         ]
         for i in 0..staff_data.len() {

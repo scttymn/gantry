@@ -29,7 +29,7 @@ pub layer VbcExchange(app: App, reactors: u64): http.Exchange needs { sql.Db, st
             }
         }
         let peer_ip = gantry.web.PeerIps.of(meta.conn_id.raw())
-        let owned = gantry.web.take_request(mut req)
+        let owned = gantry.web.copy_request(req)
         let resp = cache_lock.with { mut cache => handle_request(app, move owned, peer_ip, mut cache) }
         http.Outcome.Reply(move resp)
     }

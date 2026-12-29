@@ -837,6 +837,10 @@ priv fn j_str(v: str) -> std.json.Value {
     std.json.Value.Str { value: v.clone() }
 }
 
+priv fn j_number(v: str) -> std.json.Value {
+    try { std.json.decode<std.json.Value>(v)? } catch { std.json.Bad { .. } => j_str(v) }
+}
+
 priv fn push_j_kv(mut keys: buf<str>, mut values: buf<std.json.Value>, k: str, move v: std.json.Value) {
     std.buf.push(mut keys, k.clone())
     std.buf.push(mut values, move v)
@@ -1070,6 +1074,12 @@ priv fn push_day_classes(mut b: html.Buffer, day: ScheduleDay, now_secs: i64) {
     }
 }
 
+priv fn push_full_screen_icon(mut b: html.Buffer) {
+    open_styled(mut b, "svg", [("viewBox", "0 0 16 16"), ("width", "16"), ("height", "16"), ("fill", "none"), ("stroke", "currentColor"), ("stroke-width", "1.6"), ("stroke-linecap", "square"), ("aria-hidden", "true")], "") { mut b =>
+        b.element("path", [("d", "M1.5 5.5v-4h4M10.5 1.5h4v4M14.5 10.5v4h-4M5.5 14.5h-4v-4")], "")
+    }
+}
+
 pub fn render_schedule_loading(s: Site) -> html.Html {
     html.build { mut b =>
         b.open("div", [("id", "schedule_frame"), ("data-schedule", ""), ("hx-get", "/schedule?week=0"), ("hx-trigger", "load"), ("hx-swap", "outerHTML")])
@@ -1229,7 +1239,9 @@ pub fn render_schedule_fragment(
                 b.open("div", [("class", "wod-head")])
                 b.element("span", [("class", "label")], "Workout • ${format_mon_jan_2(day.date)}")
                 b.open("div", [("class", "wod-actions")])
-                b.element("a", [("class", "wod-close"), ("href", "/wod?date=${std.time.format_date(day.date)}"), ("target", "_blank"), ("rel", "noopener"), ("aria-label", "Gym mode: this workout full screen, in a new tab"), ("title", "Gym mode")], "⛶")
+                b.open("a", [("class", "wod-close"), ("href", "/wod?date=${std.time.format_date(day.date)}"), ("target", "_blank"), ("rel", "noopener"), ("aria-label", "Gym mode: this workout full screen, in a new tab"), ("title", "Gym mode")])
+                push_full_screen_icon(mut b)
+                b.close("a")
                 b.element("button", [("type", "button"), ("class", "wod-close"), ("aria-label", "Close"), ("data-close-dialog", "")], "✕")
                 b.close("div")
                 b.close("div")
@@ -1301,8 +1313,8 @@ priv fn build_gym_jsonld(assets: gantry.assets.Assets, s: Site, origin: str) -> 
         let gk = std.buf.new<str>()
         let gv = std.buf.new<std.json.Value>()
         push_j_kv(mut gk, mut gv, "@type", j_str("GeoCoordinates"))
-        push_j_kv(mut gk, mut gv, "latitude", j_str(pt.0))
-        push_j_kv(mut gk, mut gv, "longitude", j_str(pt.1))
+        push_j_kv(mut gk, mut gv, "latitude", j_number(pt.0))
+        push_j_kv(mut gk, mut gv, "longitude", j_number(pt.1))
         push_j_kv(mut keys, mut values, "geo", std.json.Value.Object { keys: move gk, values: move gv })
     }
     let has_map = if !s.google_maps_cid().is_empty() {

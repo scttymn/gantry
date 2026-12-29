@@ -336,3 +336,27 @@ pub fn ok_queries(tx_id: u64, uid: i64, name: str) needs { sql.Db } fails { gant
         assert format_rules().contains("sql-params")
     }
 }
+
+test "devcheck dropped-tag catches tags html.Buffer.open leaves out of the page" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/tags/src")?
+        std.sys.write_text("/tags/src/page.blood", """
+namespace tags
+
+pub fn picker(mut b: html.Buffer) {
+    b.open("select", [("name", "size")])
+    b.element("option", [], "Small")
+    b.close("select")
+    b.open("div", [])
+    b.element_with("select", { _t => }) { _b => }
+    b.close("div")
+}
+""")?
+        let found: Vec<u64> = []
+        for f in check_dir("/tags").findings {
+            if f.rule == "dropped-tag" { found.push(f.line) }
+        }
+        assert found == [4u64]
+        assert format_rules().contains("dropped-tag")
+    }
+}

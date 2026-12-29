@@ -279,6 +279,12 @@ pub fn stop_on_signals(watcher: std.sys.SignalWatcher, stop: std.sync.WaitFlag) 
     }
 }
 
+pub fn copy_request(req: http.Request) -> http.Request {
+    let rx = std.bytes.Bytes.new()
+    rx.push_bytes(req.rx.view_of())
+    http.Request.from_wire(req.wire(), move rx)
+}
+
 pub fn take_request(mut req: http.Request) -> http.Request {
     let wire = req.wire()
     let rx = std.mem.replace(mut req.rx, std.bytes.Bytes.new())

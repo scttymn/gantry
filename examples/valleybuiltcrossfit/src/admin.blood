@@ -119,7 +119,7 @@ pub fn site_sections() -> Vec<SiteSection> {
             slug: "membership",
             fields: [
                 af("membership_title", "text"), af("membership_body", "text"), af("membership_rate_note"),
-                af("price_range", "string", "", "For search engines, like \"$$\" or \"$75-$175\". Not shown on the page. Leave blank to leave it out."),
+                af("price_range", "string", "", "For search engines, like \"$$$$\" or \"$75-$175\". Not shown on the page. Leave blank to leave it out."),
             ],
         },
         SiteSection {
@@ -129,8 +129,8 @@ pub fn site_sections() -> Vec<SiteSection> {
                 af("visit_title"),
                 af("visit_script", "string", "", "Script-font line under the title."),
                 af("areas_served", "string", "", "Towns the gym serves, separated by commas, for search engines. Not shown on the page."),
-                af("google_maps_url", "string", "Google Maps listing", "The gym's page on Google Maps: open it there and copy the link. Leave blank to show the address instead."),
-                af("opening_hours", "text", "", "For search engines, one line per block, e.g. \"Mon-Fri 5:00am-7:30pm\" and \"Sat 8:00am-11:00am\". Leave blank to leave hours out."),
+                af("google_maps_url", "string", "Google Maps listing", "The gym's page on Google Maps: open it there and copy the link. The map under Find us shows it, with its reviews. Leave blank to show the address instead."),
+                af("opening_hours", "text", "", "For search engines, one line per block, e.g. \"Mon-Fri 5:00am-7:30pm\" and \"Sat 8:00am-11:00am\". Not shown on the page. Leave blank to leave hours out."),
             ],
         },
     ]
@@ -218,6 +218,16 @@ pub fn time_ago(from_secs: i64, to_secs: i64) -> str {
     "about ${gantry.text.count(years, "year")}"
 }
 
+priv fn push_select(mut b: html.Buffer, attrs: [(str, str)], options: [(str, str)], chosen: str) {
+    open_styled(mut b, "select", attrs, "") { mut b =>
+        for opt in options {
+            let attrs: Vec<(str, str)> = [("value", opt.1.clone())]
+            if opt.1 == chosen { attrs.push(("selected", "")) }
+            b.element("option", attrs, opt.0.clone())
+        }
+    }
+}
+
 priv fn push_errors_box(mut b: html.Buffer, errs: [str]) {
     if !errs.is_empty() {
         b.element("div", [("class", "flash flash--alert")], "${join_sentence(errs)}.")
@@ -247,13 +257,7 @@ priv fn push_field_input(mut b: html.Buffer, store: gantry.storage.Store, param:
             b.void_element("input", [("type", "password"), ("autocomplete", "off"), ("name", fname), ("id", fid)])
         }
         "select" => {
-            b.open("select", [("name", fname), ("id", fid)])
-            for opt in f.options {
-                let attrs: Vec<(str, str)> = [("value", opt.1.clone())]
-                if opt.1 == value { attrs.push(("selected", "selected")) }
-                b.element("option", attrs, opt.0.clone())
-            }
-            b.close("select")
+            push_select(mut b, [("name", fname), ("id", fid)], f.options, value)
         }
         "file" => {
             if photo is .Some(blob) {
@@ -697,24 +701,16 @@ pub fn render_theme_settings_page(assets: gantry.assets.Assets, p: AdminPageMeta
         b.close("p")
         b.open("div", [("class", "field")])
         b.element("label", [("for", "site_theme_border_width")], "Border width")
-        b.open("select", [("data-theme-setting", "border_width"), ("name", "site[theme_border_width]"), ("id", "site_theme_border_width")])
-        for w in MIN_BORDER_WIDTH..=MAX_BORDER_WIDTH {
-            let attrs: Vec<(str, str)> = [("value", "$w")]
-            if w == t.border_width { attrs.push(("selected", "selected")) }
-            b.element("option", attrs, "${w}px")
-        }
-        b.close("select")
+        let border_widths: Vec<(str, str)> = []
+        for w in MIN_BORDER_WIDTH..=MAX_BORDER_WIDTH { border_widths.push(("${w}px", "$w")) }
+        push_select(mut b, [("data-theme-setting", "border_width"), ("name", "site[theme_border_width]"), ("id", "site_theme_border_width")], border_widths, "${t.border_width}")
         b.element("p", [("class", "field__hint")], "Every border on the site: buttons, the schedule, cards, class slots. Default ${DEFAULT_BORDER_WIDTH}px.")
         b.close("div")
         b.open("div", [("class", "field")])
         b.element("label", [("for", "site_theme_photo_style")], "Photo style")
-        b.open("select", [("data-theme-setting", "photo_style"), ("name", "site[theme_photo_style]"), ("id", "site_theme_photo_style")])
-        for st in photo_styles() {
-            let attrs: Vec<(str, str)> = [("value", st.key.clone())]
-            if st.key == t.photo_style { attrs.push(("selected", "selected")) }
-            b.element("option", attrs, st.label.clone())
-        }
-        b.close("select")
+        let styles: Vec<(str, str)> = []
+        for st in photo_styles() { styles.push((st.label.clone(), st.key.clone())) }
+        push_select(mut b, [("data-theme-setting", "photo_style"), ("name", "site[theme_photo_style]"), ("id", "site_theme_photo_style")], styles, t.photo_style)
         b.element("p", [("class", "field__hint")], "One look for every photo on the site: the hero, services, owners and coaches. Tints use the accent color.")
         b.close("div")
         b.close("div")
@@ -737,13 +733,57 @@ pub fn render_theme_settings_page(assets: gantry.assets.Assets, p: AdminPageMeta
     render_admin_layout(assets, p, move body)
 }
 
+priv fn short_ratio(r: f64) -> str {
+    let text = format_ratio_1dp(r)
+    if text.ends_with(".0") { text[0..(text.len() - 2u64)].clone() } else { text }
+}
+
+priv fn push_theme_controls(mut b: html.Buffer) {
+    b.open("div", [("class", "theme-sample__row")])
+    b.open("button", [("type", "button"), ("class", "slot")])
+    for part in [("time", "5:00 am"), ("name", "CrossFit"), ("coach", "Coach name"), ("spots", "11 open")] {
+        b.element("span", [("class", "slot__${part.0}")], part.1.clone())
+    }
+    b.close("button")
+    b.open("div", [("class", "slot slot--over")])
+    for part in [("time", "6:00 am"), ("name", "CrossFit"), ("spots", "Class over")] {
+        b.element("span", [("class", "slot__${part.0}")], part.1.clone())
+    }
+    b.close("div")
+    b.open("div", [("class", "service-card"), ("aria-expanded", "true")])
+    b.element("div", [("class", "photo")], "")
+    b.open("span", [("class", "service-card__body")])
+    b.element("span", [("class", "service-card__name")], "A card")
+    b.close("span")
+    b.close("div")
+    b.close("div")
+    b.open("div", [("class", "theme-sample__row")])
+    b.open("label", [("class", "chip")])
+    b.void_element("input", [("type", "radio"), ("name", "sample"), ("checked", "")])
+    b.element("span", [], "Selected")
+    b.close("label")
+    b.open("label", [("class", "chip")])
+    b.void_element("input", [("type", "radio"), ("name", "sample")])
+    b.element("span", [], "Not selected")
+    b.close("label")
+    b.close("div")
+    b.open("div", [("class", "theme-sample__row")])
+    b.element("p", [("class", "form-errors")], "Please enter your email so we can reach you.")
+    b.element("button", [("type", "button"), ("class", "link-button link-button--danger")], "Delete")
+    b.close("div")
+}
+
 pub fn render_theme_preview_page(
     assets: gantry.assets.Assets,
     store: gantry.storage.Store,
     s: Site,
     t: Theme,
-) -> html.Html needs { sql.Db, std.sys.Fs, std.sys.Stdio } fails { gantry.storage.Error } {
+) -> html.Html needs { sql.Db, std.sys.Fs, std.sys.Stdio } fails { gantry.db.Error, gantry.storage.Error } {
     let photos = load_page_photos(store, s)?
+    let service_photo: Option<PhotoEntry> = .None
+    for sv in list_services()? {
+        if service_photo.is_none() { service_photo = photos.services.lookup(sv.id) }
+    }
     let page = PageMeta {
         title: "Color preview",
         theme: t.clone(),
@@ -758,7 +798,7 @@ pub fn render_theme_preview_page(
             b.open("p", [])
             b.text("$label is hard to read on this background: ")
             b.element("strong", [], "${format_ratio_1dp(w.ratio)}:1")
-            b.text(", aim for ${format_ratio_1dp(w.minimum)}:1 or more.")
+            b.text(", aim for ${short_ratio(w.minimum)}:1 or more.")
             b.close("p")
             if !w.suggestion.is_empty() {
                 b.open("p", [("class", "theme-warning__fix")])
@@ -768,6 +808,8 @@ pub fn render_theme_preview_page(
                 b.text(" (${format_ratio_1dp(contrast(w.suggestion, t.background))}:1) ")
                 b.element("button", [("type", "button"), ("data-theme-suggestion", ""), ("data-part", w.part.clone()), ("data-color", w.suggestion.clone())], "Use this")
                 b.close("p")
+            } else {
+                b.element("p", [], "No shade of this color reads well on this background — try a lighter or darker background.")
             }
             b.close("div")
         }
@@ -779,9 +821,11 @@ pub fn render_theme_preview_page(
         b.element("span", [], "Build from here.")
         b.close("h1")
         b.close("div")
-        if photos.site_hero.is_some() {
+        if photos.site_hero.is_some() || service_photo.is_some() {
             b.open("div", [("class", "theme-sample__row")])
-            b.html(render_photo(photos, photos.site_hero, "photo theme-sample__photo", "", "280px", false))
+            for one in [photos.site_hero.clone(), service_photo.clone()] {
+                if one.is_some() { b.html(render_photo(photos, one, "photo theme-sample__photo", "", "280px", false)) }
+            }
             b.close("div")
         }
         b.open("p", [])
@@ -793,6 +837,7 @@ pub fn render_theme_preview_page(
         b.element("a", [("class", "btn btn--primary"), ("href", "#")], "Get Started for Free")
         b.element("a", [("class", "btn btn--ghost"), ("href", "#")], "See the schedule")
         b.close("div")
+        push_theme_controls(mut b)
         b.close("div")
 
         b.open("section", [("class", "contrast-guide"), ("aria-labelledby", "contrast-guide-title")])
@@ -817,7 +862,7 @@ pub fn render_theme_preview_page(
             elem_styled(mut b, "span", [("class", "contrast-guide__sample")], "color: ${pr.foreground}; background: ${pr.background}", "Aa")
             b.close("td")
             b.element("td", [], "${format_ratio_1dp(pr.ratio)}:1")
-            b.element("td", [], if pr.minimum == 0.0 { "—" } else { "${format_ratio_1dp(pr.minimum)}:1" })
+            b.element("td", [], if pr.minimum == 0.0 { "—" } else { "${short_ratio(pr.minimum)}:1" })
             b.element("td", [], if pr.passes() { "✓" } else { "✗" })
             b.close("tr")
         }
@@ -841,7 +886,7 @@ pub fn render_photos_settings_page(assets: gantry.assets.Assets, p: AdminPageMet
         b.open("div", [("class", "field")])
         b.element("label", [("for", "site_image_quality")], "Image quality")
         b.void_element("input", [("min", "40"), ("max", "100"), ("step", "5"), ("type", "number"), ("value", quality.clone()), ("name", "site[image_quality]"), ("id", "site_image_quality")])
-        b.element("p", [("class", "field__hint")], "Uploaded photos are resized and converted to WebP before visitors see them; the originals are kept untouched. 80 is the sweet spot — lower means faster pages, higher means crisper photos.")
+        b.element("p", [("class", "field__hint")], "Uploaded photos are resized and converted to WebP before visitors see them; the originals are kept untouched. 80 is the sweet spot — lower means faster pages, higher means crisper photos. Changing this rebuilds each photo’s sizes in the background.")
         b.close("div")
         b.close("fieldset")
         b.open("div", [("class", "form__actions")])
@@ -857,13 +902,13 @@ pub fn pushpress_admin_fields() -> Vec<AdminField> {
         af("pushpress_subdomain", "string", "", "e.g. valleybuiltcrossfit for valleybuiltcrossfit.pushpress.com"),
         af("class_capacity", "number", "", "Spots per class, used to show how many are open."),
         af("uncapped_class_types", "string", "", "Comma-separated PushPress class types with no cap, e.g. General"),
-        af("chat_location_id", "string", "Chat", "The 20-character Grow location ID (data-location-id in the chat embed code). Leave blank for no chat."),
-        af("intro_booking_id", "string", "Free intro calendar", "PushPress Grow calendar Share link or ID at its end. Leave blank to leave it out."),
-        af("trial_booking_id", "string", "Free trial class calendar", "PushPress Grow free trial calendar link or ID."),
-        af("contact_form_id", "string", "Contact form", "PushPress Grow contact form link or ID. Leave blank to email instead."),
-        af("pause_form_id", "string", "Membership pause form", "PushPress Grow pause form link or ID. Leave blank to leave it out."),
-        af("cancel_form_id", "string", "Membership cancellation form", "PushPress Grow cancellation form link or ID."),
-        af("membership_form_id", "string", "Membership rates form", "PushPress Grow membership rates form link or ID."),
+        af("chat_location_id", "string", "Chat", "The \"Have a question?\" chat on the home page, Grow's own, for the gym's PushPress Grow location: its 20-character location ID, the data-location-id in the chat's embed code (pasting the code keeps the ID). Leave blank for no chat."),
+        af("intro_booking_id", "string", "Free intro calendar", "\"Get Started for Free\" offers a free intro booked on this calendar. In PushPress Grow: Calendars → the calendar's Share link. Paste the link, or the ID at its end. Leave blank to leave it out."),
+        af("trial_booking_id", "string", "Free trial class calendar", "And a free trial class, booked on this one. With neither calendar, the button is Contact us."),
+        af("contact_form_id", "string", "Contact form", "Every \"Contact us\" on the site opens this form. In PushPress Grow, under Sites → Forms: the form's link. Paste the link, or the ID at its end. Leave blank to email the gym instead."),
+        af("pause_form_id", "string", "Membership pause form", "The \"Membership Pause\" link under Find us opens this form, found the same way. Leave blank to leave the link out."),
+        af("cancel_form_id", "string", "Membership cancellation form", "And \"Membership Cancellation\" opens this one."),
+        af("membership_form_id", "string", "Membership rates form", "Membership's \"Get membership rates\" opens this form, found the same way (pasting its embed code keeps the ID). Leave blank for Contact us."),
     ]
 }
 
@@ -980,7 +1025,7 @@ pub fn service_fields() -> Vec<AdminField> {
         af("name"),
         af("blurb", "text", "", "Short text on the service card."),
         af("photo", "file"),
-        af("photo_alt", "string", "Photo description", "What the photo shows, for search engines. Leave blank if it's only decoration."),
+        af("photo_alt", "string", "Photo description", "What the photo shows, for search engines. (On the service's card, screen readers read its name and blurb instead.) For example, \"A coach spotting a member's back squat.\" Leave blank if it's only decoration."),
         af("what_title"), af("what", "text"), af("why_title"), af("why", "text"),
         af("kicker", "string", "", "Optional script-font line under the details."),
     ]
@@ -1011,7 +1056,7 @@ pub fn staff_member_fields() -> Vec<AdminField> {
         af("kind", "select", "Kind", "", [("Coach", "coach"), ("Owner", "owner")]),
         af("role"), af("certification"), af("certification_label"),
         af("bio", "text"), af("photo", "file"),
-        af("photo_alt", "string", "Photo description", "$PHOTO_ALT_READERS Leave blank to use their name."),
+        af("photo_alt", "string", "Photo description", "$PHOTO_ALT_READERS Name who it is: \"Jessica coaching a member through a clean.\" Leave blank to use their name."),
         af("position", "number"),
     ]
 }

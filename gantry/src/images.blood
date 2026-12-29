@@ -410,22 +410,17 @@ pub fn write_atomically(path: str, data: Vec<u8>) needs { std.sys.Fs, gantry.nat
     }
 }
 
-pub fn Pipeline.read_cached_variant(
-    p: Pipeline,
-    key: str,
-    width: u32,
-    fmt: Option<Format> = .None,
-) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Stdio } {
+pub fn Pipeline.read_copy(p: Pipeline, wanted: Copy) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Stdio } {
     if p.dir.is_empty() {
         return .None
     }
-    let path = p.variant_path(key, width, fmt)
+    let path = p.copy_path(wanted.key, wanted.name())
     let exists = try {
         std.sys.Fs.exists(path)?
     } catch {
         std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => false
         err => {
-            std.sys.Stdio.eprintln("gantry.images.read_cached_variant: stat failed: $err")
+            std.sys.Stdio.eprintln("gantry.images.read_copy: stat failed: $err")
             false
         }
     }
@@ -437,17 +432,27 @@ pub fn Pipeline.read_cached_variant(
     } catch {
         std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .None
         err => {
-            std.sys.Stdio.eprintln("gantry.images.read_cached_variant: read failed: $err")
+            std.sys.Stdio.eprintln("gantry.images.read_copy: read failed: $err")
             .None
         }
     }
 }
 
+pub fn copy_name(width: u32, quality: u32, fmt: Format) -> str {
+    "${width}w-q$quality${fmt.ext()}"
+}
+
+pub fn Pipeline.quality_of(p: Pipeline, fmt: Format) -> u32 {
+    if fmt is .Avif { p.avif_quality } else { p.quality }
+}
+
 pub fn Pipeline.variant_path(p: Pipeline, key: str, width: u32, fmt: Option<Format> = .None) -> str {
     let f = fmt ?? p.format
-    let ext = f.ext()
-    let sub = std.path.join(p.dir, key)
-    std.path.join(sub, "w$width$ext")
+    p.copy_path(key, copy_name(width, p.quality_of(f), f))
+}
+
+priv fn Pipeline.copy_path(p: Pipeline, key: str, name: str) -> str {
+    std.path.join(std.path.join(p.dir, key), name)
 }
 
 pub fn Pipeline.forget(p: Pipeline, key: str) needs { std.sys.Fs, std.sys.Stdio } {
@@ -537,7 +542,25 @@ pub fn Pipeline.prepare(
         let encoded = p.render(img, pair.0, pair.1)?
         try { write_atomically(p.variant_path(key, pair.0, .Some(pair.1)), encoded)? } catch { e => fail Error.Io(e) }
     }
+    p.drop_old_copies(key, dims.width, formats)?
     wanted.len()
+}
+
+priv fn Pipeline.drop_old_copies(p: Pipeline, key: str, natural_width: u32, formats: [Format]) needs { std.sys.Fs } fails { Error } {
+    let current: Vec<str> = []
+    for fmt in formats {
+        for w in widths_for(natural_width, p.widths) { current.push(copy_name(w, p.quality_of(fmt), fmt)) }
+    }
+    let dir = std.path.join(p.dir, key)
+    try {
+        for item in std.sys.Fs.list(dir)? {
+            if parse_copy_name(item.name).is_some() && !current.contains(item.name) {
+                std.sys.Fs.remove(std.path.join(dir, item.name))?
+            }
+        }
+    } catch {
+        e => fail Error.Io(e),
+    }
 }
 
 pub fn Pipeline.get_or_make_variant(
@@ -574,6 +597,8 @@ pub struct ImgOptions {
     pub priority: bool = false
     pub placeholder: str = ""
     pub avif: bool = false
+    pub quality: u32 = DEFAULT_QUALITY
+    pub avif_quality: u32 = DEFAULT_AVIF_QUALITY
 }
 
 pub fn img_tag(
@@ -589,20 +614,19 @@ pub fn img_tag(
     if chosen.is_empty() {
         return html.Html.empty()
     }
-    let ext = fmt.ext()
     let clean_pre = if prefix.ends_with("/") { prefix.clone() } else { "$prefix/" }
     let srcset_parts: Vec<str> = []
     let avif_parts: Vec<str> = []
     for w in chosen {
-        srcset_parts.push("${clean_pre}$key/w$w$ext ${w}w")
+        srcset_parts.push("${clean_pre}$key/${copy_name(w, opts.quality, fmt)} ${w}w")
         if opts.avif && !(fmt is .Avif) {
-            avif_parts.push("${clean_pre}$key/w$w.avif ${w}w")
+            avif_parts.push("${clean_pre}$key/${copy_name(w, opts.avif_quality, Format.Avif)} ${w}w")
         }
     }
     let srcset = std.text.join(srcset_parts, ", ")
     let avif_srcset = std.text.join(avif_parts, ", ")
     let fallback_w = chosen[chosen.len() - 1]
-    let src = "${clean_pre}$key/w$fallback_w$ext"
+    let src = "${clean_pre}$key/${copy_name(fallback_w, opts.quality, fmt)}"
 
     html.build { mut b =>
         let attrs: Vec<(str, str)> = [
@@ -633,29 +657,36 @@ pub fn img_tag(
     }
 }
 
-pub fn parse_variant_request(path: str, prefix: str) -> Option<(str, u32, Format)> {
+@derive(Eq, Show)
+pub struct Copy {
+    pub key: str
+    pub width: u32
+    pub quality: u32
+    pub format: Format
+}
+
+pub fn Copy.name(c: Copy) -> str {
+    copy_name(c.width, c.quality, c.format)
+}
+
+priv fn parse_copy_name(name: str) -> Option<(u32, u32, Format)> {
+    let .Some(fmt) = format_from_ext(name) else { return .None }
+    let stem = name[0..(name.len() - fmt.ext().len())].clone()
+    let parts = stem.split("w-q")
+    if parts.len() != 2u64 { return .None }
+    let width = std.num.parse_u64(parts[0]) ?? 0u64
+    let quality = std.num.parse_u64(parts[1]) ?? 0u64
+    if width == 0u64 || width > 10_000u64 || quality == 0u64 || quality > 100u64 { return .None }
+    if copy_name(width.to_u32(), quality.to_u32(), fmt) != name { return .None }
+    .Some((width.to_u32(), quality.to_u32(), fmt))
+}
+
+pub fn parse_copy_path(path: str, prefix: str) -> Option<Copy> {
     let clean_pre = if prefix.ends_with("/") { prefix.clone() } else { "$prefix/" }
-    if !path.starts_with(clean_pre) {
-        return .None
-    }
+    if !path.starts_with(clean_pre) { return .None }
     let rest = path[clean_pre.len()..path.len()].clone()
-    let slash: Option<u64> = try { .Some(rest.find("/")?) } catch { NotFound { .. } => .None }
-    let .Some(idx) = slash else { return .None }
-    let key = rest[0..idx].clone()
-    let file = rest[(idx + 1)..rest.len()].clone()
-    if key.is_empty() || !file.starts_with("w") {
-        return .None
-    }
-    let .Some(fmt) = format_from_ext(file) else { return .None }
-    let ext = fmt.ext()
-    let num_part = file[1..(file.len() - ext.len())].clone()
-    let w = try {
-        std.num.parse_u64(num_part)?
-    } catch {
-        Malformed { .. } | std.Overflow { .. } => return .None,
-    }
-    if w == 0u64 || w > 10_000u64 {
-        return .None
-    }
-    .Some((key, w.to_u32(), fmt))
+    let parts = rest.split("/")
+    if parts.len() != 2u64 || parts[0].is_empty() || parts[0].starts_with(".") { return .None }
+    let .Some((width, quality, format)) = parse_copy_name(parts[1]) else { return .None }
+    .Some(Copy { key: parts[0].clone(), width, quality, format })
 }

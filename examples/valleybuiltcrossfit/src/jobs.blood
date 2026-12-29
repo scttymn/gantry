@@ -110,8 +110,9 @@ pub fn run_job(
     } else if job.name == JOB_RESET_MAIL {
         send_reset_mail(app, job.args)?
     } else if job.name == JOB_PHOTOS {
+        let site = try { get_or_create_site()? } catch { e => fail db_problem("read the site", e) }
         let made = try {
-            app.photos.warm()?
+            app.photos.with_quality(site.quality()).warm()?
         } catch {
             err => {
                 std.sys.Stdio.eprintln("vbc: preparing photos: $err")

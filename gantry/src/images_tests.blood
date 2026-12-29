@@ -60,8 +60,8 @@ test "images prepares cached variants in memfs and builds responsive picture tag
         assert p.prepare("abc123", png, [Format.WebP])? == 0u64
         assert p.placeholder("abc123").starts_with("data:image/svg+xml,")
         assert p.placeholder("nothing") == ""
-        assert std.sys.Fs.exists("/variants/abc123/w160.webp")?
-        assert std.sys.Fs.exists("/variants/abc123/w360.webp")?
+        assert std.sys.Fs.exists("/variants/abc123/160w-q80.webp")?
+        assert std.sys.Fs.exists("/variants/abc123/360w-q80.webp")?
 
         let tag = img_tag("/storage/", "abc123", 400u32, 200u32, p.widths, Format.WebP, ImgOptions {
             alt: "Hero photo",
@@ -71,14 +71,18 @@ test "images prepares cached variants in memfs and builds responsive picture tag
         }).into_str()
         assert tag.contains("<picture>")
         assert tag.contains("type=\"image/avif\"")
-        assert tag.contains("/storage/abc123/w360.avif 360w")
+        assert tag.contains("/storage/abc123/360w-q50.avif 360w")
         assert tag.contains("type=\"image/webp\"")
-        assert tag.contains("/storage/abc123/w360.webp 360w")
+        assert tag.contains("/storage/abc123/360w-q80.webp 360w")
         assert tag.contains("fetchpriority=\"high\"")
         assert tag.contains("alt=\"Hero photo\"")
 
-        assert parse_variant_request("/storage/abc123/w240.webp", "/storage/") == .Some(("abc123", 240u32, Format.WebP))
-        assert parse_variant_request("/storage/abc123/w240.avif", "/storage/") == .Some(("abc123", 240u32, Format.Avif))
+        assert parse_copy_path("/storage/abc123/240w-q80.webp", "/storage/") == .Some(Copy { key: "abc123", width: 240u32, quality: 80u32, format: Format.WebP })
+        assert parse_copy_path("/storage/abc123/240w-q50.avif", "/storage/") == .Some(Copy { key: "abc123", width: 240u32, quality: 50u32, format: Format.Avif })
+        for odd in ["w240.webp", "0240w-q80.webp", "240w-q080.webp", "240w-q0.webp", "240w-q101.webp", "240w-q80.gif", "240w-q80", "x/240w-q80.webp"] {
+            assert parse_copy_path("/storage/abc123/$odd", "/storage/").is_none()
+        }
+        assert parse_copy_path("/storage/../240w-q80.webp", "/storage/").is_none()
     }
 }
 

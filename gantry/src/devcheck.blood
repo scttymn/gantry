@@ -117,6 +117,14 @@ pub fn default_rules() -> Vec<RuleInfo> {
             guidance: "raw_trusted skips escaping; use html.Buffer element/text helpers or document an exception",
         },
         RuleInfo {
+            id: "dropped-tag",
+            severity: "violation",
+            extensions: [".blood"],
+            no_exceptions: true,
+            purpose: "Keep every tag a page writes in the page: html.Buffer.open silently leaves out select, template, svg and math",
+            guidance: "write select, template, svg and math with element_with, never with open/close",
+        },
+        RuleInfo {
             id: "env-outside-config",
             severity: "violation",
             extensions: [".blood"],
@@ -233,7 +241,7 @@ priv fn load_exceptions(root: str) -> Vec<ExceptionEntry> needs { std.sys.Fs } {
 }
 
 priv fn is_excepted(exceptions: [ExceptionEntry], file: str, rule_id: str) -> bool {
-    if rule_id == "comments" || rule_id == "ignored-error" || rule_id == "sql-params" {
+    if rule_id == "comments" || rule_id == "ignored-error" || rule_id == "sql-params" || rule_id == "dropped-tag" {
         return false
     }
     for e in exceptions {
@@ -398,6 +406,11 @@ priv fn check_blood_file(
         }
         if is_test {
             continue
+        }
+        for tag in ["select", "template", "svg", "math"] {
+            if line.contains(".open(\"$tag\"") {
+                push_finding(mut findings, exceptions, "dropped-tag", "violation", file, line_no, "html.Buffer.open leaves <$tag> out of the page", "use element_with for $tag")
+            }
         }
         if line.contains("raw_trusted(") {
             push_finding(mut findings, exceptions, "raw-html", "violation", file, line_no, "raw_trusted bypasses HTML escaping", "use html.Buffer element/text helpers or document an exception")

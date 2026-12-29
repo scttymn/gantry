@@ -24,6 +24,7 @@ pub fn load_page_photos(
     store: gantry.storage.Store,
     site: Site,
 ) -> PagePhotos needs { sql.Db, std.sys.Fs, std.sys.Stdio } fails { gantry.storage.Error } {
+    let store = store.with_quality(site.quality())
     let site_map = store.list_attached("Site", "hero_photo")?
     let svc_map = store.list_attached("Service", "photo")?
     let staff_map = store.list_attached("StaffMember", "photo")?
@@ -130,6 +131,7 @@ pub fn save_uploaded_photo(
     }
     if changed {
         bump_version_logged("save uploaded photo")
+        queue_job(JOB_PHOTOS, PHOTOS_QUEUE)
     }
 }
 

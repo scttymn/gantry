@@ -176,6 +176,7 @@ pub fn render_photo(
             sizes: sizes.clone(),
             priority,
             avif: true,
+            quality: photos.quality,
         },
     )
     html.build { mut b =>
@@ -203,6 +204,16 @@ pub fn theme_style_tag(t: Theme, include_crossfit_mark: bool) -> html.Html {
     }
     html.build { mut b =>
         b.style(html.Css.raw_trusted(css.clone()))
+    }
+}
+
+priv fn font_preloads(assets: gantry.assets.Assets, names: [str]) -> html.Html {
+    html.build { mut b =>
+        for name in names {
+            if assets.path(name) is .Some(href) {
+                b.void_element("link", [("rel", "preload"), ("as", "font"), ("type", "font/woff2"), ("href", href), ("crossorigin", "")])
+            }
+        }
     }
 }
 
@@ -257,6 +268,7 @@ pub fn render_site_layout(
         b.void_element("link", [("rel", "apple-touch-icon"), ("href", app_icon.clone())])
         b.void_element("link", [("rel", "manifest"), ("href", "/manifest.json")])
         b.html(theme_style_tag(p.theme, true))
+        b.html(font_preloads(assets, ["oswald-latin-bd7327.woff2", "barlow-latin-b0a8ad.woff2", "barlow-condensed-latin-215a93.woff2"]))
         if !style_href.is_empty() {
             b.void_element("link", [("rel", "stylesheet"), ("href", style_href.clone())])
         }
@@ -282,6 +294,7 @@ pub fn render_wod_layout(assets: gantry.assets.Assets, move body_html: html.Html
         b.void_element("meta", [("name", "theme-color"), ("content", "#000000")])
         b.void_element("meta", [("name", "robots"), ("content", "noindex")])
         b.void_element("link", [("rel", "icon"), ("href", "/favicon.svg"), ("type", "image/svg+xml")])
+        b.html(font_preloads(assets, ["oswald-latin-bd7327.woff2", "ibm-plex-mono-latin-01d285.woff2", "barlow-latin-b0a8ad.woff2"]))
         if !style_href.is_empty() {
             b.void_element("link", [("rel", "stylesheet"), ("href", style_href.clone())])
         }

@@ -449,11 +449,11 @@ test "admin auth guard, full CMS CRUD, multipart photo upload and serving, site 
         assert oly_id > 0
         let blob_opt = app.photos.find(gantry.storage.Ref { record_type: "Service", record_id: oly_id, name: "photo" })?
         let .Some(blob) = blob_opt else { assert false; return }
-        let r_photo = dispatch_test(app, gantry.web.test_request("GET", "/photos/${blob.key}/w${blob.width}.webp", [])?, mut cache)
+        let r_photo = dispatch_test(app, gantry.web.test_request("GET", "/photos/${blob.key}/${blob.width}w-q80.webp", [])?, mut cache)
         assert r_photo.status == 200u16
         assert (r_photo.header("Content-Type") ?? "").contains("image/webp")
 
-        let r_avif = dispatch_test(app, gantry.web.test_request("GET", "/photos/${blob.key}/w${blob.width}.avif", [])?, mut cache)
+        let r_avif = dispatch_test(app, gantry.web.test_request("GET", "/photos/${blob.key}/${blob.width}w-q50.avif", [])?, mut cache)
         assert r_avif.status == 200u16
         assert (r_avif.header("Content-Type") ?? "").contains("image/avif")
 
