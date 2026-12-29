@@ -274,3 +274,65 @@ test "named error in test is allowed" {
         assert err_count == 0u64
     }
 }
+
+test "devcheck sql-params catches parameter count mismatches, reused $1 with extra values, gaps, and ignores quoted text" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/sqlbad/src")?
+        std.sys.write_text("/sqlbad/src/queries.blood", """
+namespace sqlbad
+
+pub fn bad_reused_extra(uid: i64) needs { sql.Db } fails { gantry.db.Error } {
+    let _ = gantry.db.query_rows(
+        "SELECT id FROM users WHERE id = $$1 OR parent_id = $$1",
+        [sql.Val.Int(uid), sql.Val.Int(uid)],
+    )?
+}
+
+pub fn bad_too_few(a: i64) needs { sql.Db } fails { gantry.db.Error } {
+    let _ = gantry.db.exec("UPDATE t SET x = $$1 WHERE id = $$2", [sql.Val.Int(a)])?
+}
+
+pub fn bad_too_many(a: i64) needs { sql.Db } fails { gantry.db.Error } {
+    let _ = gantry.db.exec("DELETE FROM t", [sql.Val.Int(a)])?
+}
+
+pub fn bad_gap(tx_id: u64, a: i64, b: i64) needs { sql.Db } fails { gantry.db.Error } {
+    let _ = gantry.db.tx_exec_id(tx_id, "UPDATE t SET a = $$1, b = $$3", [sql.Val.Int(a), sql.Val.Int(b)])?
+}
+
+pub fn bad_via_local(a: i64) needs { sql.Db } fails { gantry.db.Error } {
+    let q = "SELECT * FROM t WHERE a = $$1 AND b = $$2"
+    let _ = gantry.db.query_rows(q, [sql.Val.Int(a)])?
+}
+
+pub fn ok_queries(tx_id: u64, uid: i64, name: str) needs { sql.Db } fails { gantry.db.Error } {
+    let _ = gantry.db.query_rows(
+        "SELECT id FROM users WHERE (id = $$1 OR parent_id = $$1) AND note != 'cost $$9?'",
+        [sql.Val.Int(uid)],
+    )?
+    let _ = gantry.db.tx_exec_id(
+        tx_id,
+        "UPDATE users SET name = $$1 WHERE id = $$2",
+        [sql.Val.Text(name), sql.Val.Int(uid)],
+    )?
+    let _ = gantry.db.query_rows("SELECT 1", [])?
+}
+""")?
+        std.sys.write_text("/sqlbad/.gantry-check.json", """
+{"exceptions":[
+  {"file":"src/queries.blood","rule":"sql-params","reason":"cannot bypass"}
+]}
+""")?
+
+        let rep = check_dir("/sqlbad")
+        assert rep.strict_failed()
+        let sql_findings: Vec<Finding> = []
+        for f in rep.findings {
+            if f.rule == "sql-params" {
+                sql_findings.push(f.clone())
+            }
+        }
+        assert sql_findings.len() == 6u64
+        assert format_rules().contains("sql-params")
+    }
+}

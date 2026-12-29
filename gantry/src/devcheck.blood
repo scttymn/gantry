@@ -196,6 +196,14 @@ pub fn default_rules() -> Vec<RuleInfo> {
             purpose: "Handle every error explicitly: propagate with ?, return an error response, recover for a named error, or log and carry on",
             guidance: "name the error and propagate, return an error, recover intentionally, or log it; never use catch { _ => ... }, unused caught errors, let _ = on fallible/Result/status calls, or discarded try/bool blocks",
         },
+        RuleInfo {
+            id: "sql-params",
+            severity: "violation",
+            extensions: [".blood"],
+            no_exceptions: true,
+            purpose: "Keep SQL placeholders and bound parameter counts matching so queries never fail at runtime with usage errors",
+            guidance: "pass exactly as many sql.Val elements as the SQL query has parameters (reused $1 counts as 1 parameter, and numbered placeholders $1..$$N must not skip numbers)",
+        },
     ]
 }
 
@@ -225,7 +233,7 @@ priv fn load_exceptions(root: str) -> Vec<ExceptionEntry> needs { std.sys.Fs } {
 }
 
 priv fn is_excepted(exceptions: [ExceptionEntry], file: str, rule_id: str) -> bool {
-    if rule_id == "comments" || rule_id == "ignored-error" {
+    if rule_id == "comments" || rule_id == "ignored-error" || rule_id == "sql-params" {
         return false
     }
     for e in exceptions {

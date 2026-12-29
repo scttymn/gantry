@@ -13,6 +13,8 @@ priv struct Tok {
     text: str
     line: u64
     interp_idents: Vec<str>
+    str_content: str = ""
+    is_raw_str: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -269,6 +271,8 @@ priv fn tokenize_blood(src: str) -> Vec<Tok> {
             }
             if j < n && src.byte(j) == '"' {
                 i = j + 1u64
+                let content_start = i
+                let content_end = i
                 while i < n {
                     let cb = src.byte(i)
                     if cb == '\n' { line += 1u64 }
@@ -281,13 +285,18 @@ priv fn tokenize_blood(src: str) -> Vec<Tok> {
                             }
                         }
                         if matched {
+                            content_end = i
                             i = i + 1u64 + hashes
                             break
                         }
                     }
                     i += 1u64
                 }
-                out.push(Tok { kind: TokKind.Str, text: "\"\"", line: start_line, interp_idents: [] })
+                if content_end < content_start {
+                    content_end = n
+                }
+                let raw_content = src[content_start..content_end].clone()
+                out.push(Tok { kind: TokKind.Str, text: "\"\"", line: start_line, interp_idents: [], str_content: move raw_content, is_raw_str: true })
                 continue
             }
         }
@@ -304,8 +313,9 @@ priv fn tokenize_blood(src: str) -> Vec<Tok> {
             }
             let content_end = i
             if i + 2u64 < n { i += 3u64 } else { i = n }
-            let interps = extract_string_interps(src[content_start..content_end].clone())
-            out.push(Tok { kind: TokKind.Str, text: "\"\"\"", line: start_line, interp_idents: move interps })
+            let raw_content = src[content_start..content_end].clone()
+            let interps = extract_string_interps(raw_content)
+            out.push(Tok { kind: TokKind.Str, text: "\"\"\"", line: start_line, interp_idents: move interps, str_content: move raw_content, is_raw_str: false })
             continue
         }
         if b == '"' {
@@ -327,8 +337,9 @@ priv fn tokenize_blood(src: str) -> Vec<Tok> {
             }
             let content_end = i
             if i < n { i += 1u64 }
-            let interps = extract_string_interps(src[content_start..content_end].clone())
-            out.push(Tok { kind: TokKind.Str, text: "\"\"", line: start_line, interp_idents: move interps })
+            let raw_content = src[content_start..content_end].clone()
+            let interps = extract_string_interps(raw_content)
+            out.push(Tok { kind: TokKind.Str, text: "\"\"", line: start_line, interp_idents: move interps, str_content: move raw_content, is_raw_str: false })
             continue
         }
         if b == '\'' {
@@ -1279,6 +1290,454 @@ pub fn check_blood_errors(
             }
         }
 
+        i += 1u64
+    }
+    check_blood_sql_params(file, toks, exceptions, mut findings)
+}
+
+priv struct SqlPlaceholderStats {
+    has_zero: bool
+    mixed_styles: bool
+    q_count: u64
+    max_numbered: u64
+    missing_slot: u64
+    expected_count: u64
+}
+
+priv struct BoundSqlLiteral {
+    content: str
+    is_raw: bool
+    has_interp: bool
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn analyze_sql_placeholders(sql_text: str, is_raw: bool) -> SqlPlaceholderStats {
+    let numbered = Set.new<u64>()
+    let max_numbered: u64 = 0u64
+    let q_count: u64 = 0u64
+    let has_zero = false
+    let i: u64 = 0u64
+    let n = sql_text.len()
+    while i < n {
+        let b = sql_text.byte(i)
+        if !is_raw && b == '\\' {
+            i += 2u64
+            continue
+        }
+        if b == '\'' {
+            i += 1u64
+            while i < n {
+                let cb = sql_text.byte(i)
+                if !is_raw && cb == '\\' {
+                    i += 2u64
+                    continue
+                }
+                if cb == '\'' {
+                    if i + 1u64 < n && sql_text.byte(i + 1u64) == '\'' {
+                        i += 2u64
+                        continue
+                    }
+                    i += 1u64
+                    break
+                }
+                i += 1u64
+            }
+            continue
+        }
+        if b == '"' {
+            i += 1u64
+            while i < n {
+                let cb = sql_text.byte(i)
+                if !is_raw && cb == '\\' {
+                    i += 2u64
+                    continue
+                }
+                if cb == '"' {
+                    if i + 1u64 < n && sql_text.byte(i + 1u64) == '"' {
+                        i += 2u64
+                        continue
+                    }
+                    i += 1u64
+                    break
+                }
+                i += 1u64
+            }
+            continue
+        }
+        if b == '-' && i + 1u64 < n && sql_text.byte(i + 1u64) == '-' {
+            i += 2u64
+            while i < n && sql_text.byte(i) != '\n' {
+                i += 1u64
+            }
+            continue
+        }
+        if b == '/' && i + 1u64 < n && sql_text.byte(i + 1u64) == '*' {
+            i += 2u64
+            while i + 1u64 < n && !(sql_text.byte(i) == '*' && sql_text.byte(i + 1u64) == '/') {
+                i += 1u64
+            }
+            if i + 1u64 < n { i += 2u64 } else { i = n }
+            continue
+        }
+        if b == '$' {
+            if !is_raw && i + 1u64 < n && sql_text.byte(i + 1u64) == '{' {
+                let depth: u64 = 1u64
+                i += 2u64
+                while i < n && depth > 0u64 {
+                    let cb = sql_text.byte(i)
+                    if cb == '{' { depth += 1u64 }
+                    else if cb == '}' { depth -= 1u64 }
+                    i += 1u64
+                }
+                continue
+            }
+            if !is_raw && i + 1u64 < n && is_ident_start(sql_text.byte(i + 1u64)) {
+                i += 2u64
+                while i < n && is_ident_cont(sql_text.byte(i)) {
+                    i += 1u64
+                }
+                continue
+            }
+            let digit_start = i + 1u64
+            if !is_raw && digit_start < n && sql_text.byte(digit_start) == '$' {
+                digit_start += 1u64
+            }
+            if digit_start < n && is_ascii_digit(sql_text.byte(digit_start)) {
+                let val: u64 = 0u64
+                let j = digit_start
+                while j < n && is_ascii_digit(sql_text.byte(j)) {
+                    val = val * 10u64 + (sql_text.byte(j) - '0').to_u64()
+                    j += 1u64
+                }
+                if val == 0u64 {
+                    has_zero = true
+                } else {
+                    let _ = numbered.insert(val)
+                    if val > max_numbered {
+                        max_numbered = val
+                    }
+                }
+                i = j
+                continue
+            }
+            i = digit_start
+            continue
+        }
+        if b == '?' {
+            let j = i + 1u64
+            if j < n && is_ascii_digit(sql_text.byte(j)) {
+                let val: u64 = 0u64
+                while j < n && is_ascii_digit(sql_text.byte(j)) {
+                    val = val * 10u64 + (sql_text.byte(j) - '0').to_u64()
+                    j += 1u64
+                }
+                if val == 0u64 {
+                    has_zero = true
+                } else {
+                    let _ = numbered.insert(val)
+                    if val > max_numbered {
+                        max_numbered = val
+                    }
+                }
+                i = j
+                continue
+            }
+            q_count += 1u64
+            i += 1u64
+            continue
+        }
+        i += 1u64
+    }
+    let mixed_styles = q_count > 0u64 && max_numbered > 0u64
+    let missing_slot: u64 = 0u64
+    if max_numbered > 0u64 {
+        for slot in 1..=max_numbered {
+            if !numbered.contains(slot) {
+                missing_slot = slot
+                break
+            }
+        }
+    }
+    let expected_count = if max_numbered > 0u64 { max_numbered } else { q_count }
+    SqlPlaceholderStats {
+        has_zero,
+        mixed_styles,
+        q_count,
+        max_numbered,
+        missing_slot,
+        expected_count,
+    }
+}
+
+priv fn sql_call_arg_positions(callee: str) -> Option<(u64, u64)> {
+    if callee == "gantry.db.query_rows"
+        || callee == "db.query_rows"
+        || callee == "query_rows"
+        || callee == "gantry.db.exec"
+        || callee == "db.exec"
+        || callee == "sql.query"
+        || callee == "sql.exec"
+        || callee == "sql.Db.query"
+        || callee == "Db.query"
+        || callee == "sql.Db.exec"
+        || callee == "Db.exec" {
+        return .Some((0u64, 1u64))
+    }
+    if callee == "gantry.db.tx_query_rows"
+        || callee == "db.tx_query_rows"
+        || callee == "tx_query_rows"
+        || callee == "gantry.db.tx_exec"
+        || callee == "db.tx_exec"
+        || callee == "tx_exec"
+        || callee == "gantry.db.tx_query_rows_id"
+        || callee == "db.tx_query_rows_id"
+        || callee == "tx_query_rows_id"
+        || callee == "gantry.db.tx_exec_id"
+        || callee == "db.tx_exec_id"
+        || callee == "tx_exec_id"
+        || callee == "sql.Tx.query"
+        || callee == "Tx.query"
+        || callee == "sql.Tx.exec"
+        || callee == "Tx.exec" {
+        return .Some((1u64, 2u64))
+    }
+    if callee == "sql.Db.run" || callee == "Db.run" {
+        return .Some((2u64, 3u64))
+    }
+    .None
+}
+
+priv fn split_top_level_items(toks: [Tok], start: u64, end: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if start >= end {
+        return out
+    }
+    let item_start = start
+    let depth: u64 = 0u64
+    let i = start
+    while i < end {
+        let tk = toks[i]
+        if tk.kind == TokKind.Sym {
+            if tk.text == "(" || tk.text == "[" || tk.text == "{" {
+                depth += 1u64
+            } else if (tk.text == ")" || tk.text == "]" || tk.text == "}") && depth > 0u64 {
+                depth -= 1u64
+            } else if depth == 0u64 && tk.text == "," {
+                if i > item_start {
+                    out.push((item_start, i))
+                }
+                item_start = i + 1u64
+            }
+        }
+        i += 1u64
+    }
+    if end > item_start {
+        out.push((item_start, end))
+    }
+    out
+}
+
+priv fn count_array_literal_elems(toks: [Tok], start: u64, end: u64) -> Option<u64> {
+    let s = start
+    if s < end && toks[s].kind == TokKind.Ident && (toks[s].text == "move" || toks[s].text == "mut") {
+        s += 1u64
+    }
+    if s >= end || toks[s].kind != TokKind.Sym || toks[s].text != "[" {
+        return .None
+    }
+    let .Some(close_b) = find_matching_close(toks, s, "[", "]") else {
+        return .None
+    }
+    if close_b + 1u64 != end {
+        return .None
+    }
+    let items = split_top_level_items(toks, s + 1u64, close_b)
+    .Some(items.len())
+}
+
+priv fn extract_callee_before_paren(toks: [Tok], lp: u64) -> str {
+    let name_end = lp
+    if name_end > 0u64 && toks[name_end - 1u64].kind == TokKind.Sym && toks[name_end - 1u64].text == ">" {
+        let ad: u64 = 1u64
+        let g = name_end - 1u64
+        while g > 0u64 && ad > 0u64 {
+            g -= 1u64
+            if toks[g].kind == TokKind.Sym && toks[g].text == ">" { ad += 1u64 }
+            else if toks[g].kind == TokKind.Sym && toks[g].text == "<" { ad -= 1u64 }
+        }
+        name_end = g
+    }
+    if name_end == 0u64 || toks[name_end - 1u64].kind != TokKind.Ident {
+        return ""
+    }
+    let cur = name_end - 1u64
+    while cur >= 2u64
+        && toks[cur - 1u64].kind == TokKind.Sym && toks[cur - 1u64].text == "."
+        && toks[cur - 2u64].kind == TokKind.Ident {
+        cur -= 2u64
+    }
+    let b = std.bytes.Bytes.new()
+    let k = cur
+    while k < name_end {
+        b.push_str(toks[k].text)
+        k += 1u64
+    }
+    b.to_str() ?? ""
+}
+
+priv fn resolve_sql_arg(
+    toks: [Tok],
+    start: u64,
+    end: u64,
+    locals: Map<str, BoundSqlLiteral>,
+    consts: Map<str, BoundSqlLiteral>,
+) -> Option<BoundSqlLiteral> {
+    if end != start + 1u64 {
+        return .None
+    }
+    let tk = toks[start]
+    if tk.kind == TokKind.Str {
+        return .Some(BoundSqlLiteral {
+            content: tk.str_content.clone(),
+            is_raw: tk.is_raw_str,
+            has_interp: !tk.interp_idents.is_empty(),
+        })
+    }
+    if tk.kind == TokKind.Ident {
+        if locals.lookup(tk.text) is .Some(v) {
+            return .Some(v)
+        }
+        if consts.lookup(tk.text) is .Some(v) {
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+priv fn check_blood_sql_params(
+    file: str,
+    toks: [Tok],
+    exceptions: [ExceptionEntry],
+    mut findings: Vec<Finding>,
+) {
+    let consts = Map.new<str, BoundSqlLiteral>()
+    let locals = Map.new<str, BoundSqlLiteral>()
+    let n = toks.len()
+    let i: u64 = 0u64
+    while i < n {
+        let tk = toks[i]
+        if tk.kind == TokKind.Ident && (tk.text == "fn" || tk.text == "test") {
+            locals = Map.new<str, BoundSqlLiteral>()
+        }
+        if tk.kind == TokKind.Ident && tk.text == "const" && i + 2u64 < n && toks[i + 1u64].kind == TokKind.Ident {
+            let cname = toks[i + 1u64].text.clone()
+            let eq = i + 2u64
+            while eq < n && toks[eq].line == tk.line && !(toks[eq].kind == TokKind.Sym && toks[eq].text == "=") {
+                eq += 1u64
+            }
+            if eq + 1u64 < n && toks[eq].kind == TokKind.Sym && toks[eq].text == "=" && toks[eq + 1u64].kind == TokKind.Str {
+                let st = toks[eq + 1u64]
+                consts.insert(move cname, BoundSqlLiteral {
+                    content: st.str_content.clone(),
+                    is_raw: st.is_raw_str,
+                    has_interp: !st.interp_idents.is_empty(),
+                })
+            }
+        }
+        if tk.kind == TokKind.Ident && tk.text == "let" && i + 2u64 < n && toks[i + 1u64].kind == TokKind.Ident {
+            let lname = toks[i + 1u64].text.clone()
+            let eq = i + 2u64
+            while eq < n && toks[eq].line == tk.line && !(toks[eq].kind == TokKind.Sym && toks[eq].text == "=") {
+                eq += 1u64
+            }
+            if eq + 1u64 < n && toks[eq].kind == TokKind.Sym && toks[eq].text == "=" {
+                let rhs_end = find_stmt_expr_end(toks, eq + 1u64)
+                if rhs_end == eq + 2u64 && toks[eq + 1u64].kind == TokKind.Str {
+                    let st = toks[eq + 1u64]
+                    locals.insert(move lname, BoundSqlLiteral {
+                        content: st.str_content.clone(),
+                        is_raw: st.is_raw_str,
+                        has_interp: !st.interp_idents.is_empty(),
+                    })
+                } else {
+                    let _ = locals.remove(lname)
+                }
+            }
+        }
+        if tk.kind == TokKind.Ident && i + 1u64 < n && toks[i + 1u64].kind == TokKind.Sym && toks[i + 1u64].text == "=" {
+            let prev_is_let_or_const = i > 0u64 && toks[i - 1u64].kind == TokKind.Ident && (toks[i - 1u64].text == "let" || toks[i - 1u64].text == "const")
+            if !prev_is_let_or_const {
+                let _ = locals.remove(tk.text)
+            }
+        }
+
+        if tk.kind == TokKind.Sym && tk.text == "(" {
+            let callee = extract_callee_before_paren(toks, i)
+            if sql_call_arg_positions(callee) is .Some((sql_idx, params_idx)) {
+                if find_matching_close(toks, i, "(", ")") is .Some(close_p) {
+                    let args = split_top_level_items(toks, i + 1u64, close_p)
+                    if args.len() > sql_idx && args.len() > params_idx {
+                        let (sql_s, sql_e) = args[sql_idx]
+                        let (par_s, par_e) = args[params_idx]
+                        let call_line = toks[i].line
+                        if resolve_sql_arg(toks, sql_s, sql_e, locals, consts) is .Some(sql_lit) {
+                            let stats = analyze_sql_placeholders(sql_lit.content, sql_lit.is_raw)
+                            if stats.has_zero {
+                                push_finding(
+                                    mut findings,
+                                    exceptions,
+                                    "sql-params",
+                                    "violation",
+                                    file,
+                                    call_line,
+                                    "$callee uses invalid parameter placeholder $0 (numbered placeholders start at $1)",
+                                    "number SQL parameters starting at $1",
+                                )
+                            } else if stats.mixed_styles {
+                                push_finding(
+                                    mut findings,
+                                    exceptions,
+                                    "sql-params",
+                                    "violation",
+                                    file,
+                                    call_line,
+                                    "$callee mixes positional `?` and numbered `$$N` placeholders",
+                                    "use one consistent placeholder style ($1..$$N) in each query",
+                                )
+                            } else if stats.missing_slot > 0u64 && !sql_lit.has_interp {
+                                push_finding(
+                                    mut findings,
+                                    exceptions,
+                                    "sql-params",
+                                    "violation",
+                                    file,
+                                    call_line,
+                                    "$callee skips numbered SQL placeholder $${stats.missing_slot} (highest placeholder is $${stats.max_numbered})",
+                                    "number SQL parameters consecutively from $1 to $$N",
+                                )
+                            }
+                            if count_array_literal_elems(toks, par_s, par_e) is .Some(actual_count) {
+                                if !sql_lit.has_interp && actual_count != stats.expected_count {
+                                    push_finding(
+                                        mut findings,
+                                        exceptions,
+                                        "sql-params",
+                                        "violation",
+                                        file,
+                                        call_line,
+                                        "$callee passes $actual_count parameter value(s) for a SQL query with ${stats.expected_count} parameter(s)",
+                                        "match the parameter array length to the SQL query's distinct parameter count (reused $1 counts once)",
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         i += 1u64
     }
 }
