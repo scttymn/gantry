@@ -16,7 +16,7 @@ priv fn extract_cookie_pair(resp: http.Response, name: str) -> str {
 }
 
 test "blog end-to-end: signup, cached home, create post, turbo stream, jobs, dev inbox, delete" {
-    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory, gantry.mail.Mailer.DbInbox, http.SseHub.None, gantry.native.Live } {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.SystemStdio, sql.sqlite.Memory, gantry.mail.Mailer.DbInbox, http.SseHub.None, gantry.native.Live } {
         migrate_all()?
         let app = build_app("0123456789abcdef0123456789abcdef", true, true, true)?
         let cache = gantry.web.PageCache.new()
@@ -112,7 +112,7 @@ test "blog end-to-end: signup, cached home, create post, turbo stream, jobs, dev
 }
 
 test "blog features.yaml verification and migrations up-down-up" {
-    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory, gantry.mail.Mailer.DbInbox, http.SseHub.None, gantry.native.Live } {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.SystemStdio, sql.sqlite.Memory, gantry.mail.Mailer.DbInbox, http.SseHub.None, gantry.native.Live } {
         gantry.testkit.test_migrations(post_migrations(), "app_migrations")?
         migrate_all()?
         let app = build_app("0123456789abcdef0123456789abcdef", true, false, false)?
@@ -167,7 +167,10 @@ features:
             let req = try {
                 gantry.web.test_request("GET", path, hdrs)?
             } catch {
-                _ => return http.Response.status(500u16),
+                err => {
+                    std.sys.Stdio.eprintln("blog feature test_request failed: $err")
+                    return http.Response.status(500u16)
+                }
             }
             handle_request(app, move req, "127.0.0.1", mut cache)
         }
@@ -308,7 +311,8 @@ priv fn drive_live_post_flow(port: u16) -> str needs { std.sys.Net, std.sys.Cloc
         }
         "ok"
     } catch {
-        _ => "io-err",
+        std.sys.IoError { path, kind } => "io-err:$kind:$path",
+        std.Malformed { .. } => "io-err:malformed-utf8",
     }
 }
 
@@ -320,6 +324,7 @@ test "live SSE stream stays open and receives created and deleted posts on same 
         std.sys.Poll.Live,
         std.sys.Clock.Live,
         std.sys.Random.Live,
+        std.sys.SystemStdio,
         gantry.native.Live,
         sql.sqlite.Memory,
         http.SseHub.MemoryWithKey(hub_key, http.SseHubConfig { max_pending_per_conn: 16u64 }),

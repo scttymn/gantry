@@ -183,7 +183,6 @@ priv fn parse_migration(src: MigrationSource) -> ParsedMigration fails { Error }
         fail Error.InvalidMigration { name, detail: "version must be >= 1" }
     }
 
-    // phase: 0 = preamble, 1 = up, 2 = down
     let phase: u64 = 0
     let up_buf = std.bytes.Bytes.new()
     let down_buf = std.bytes.Bytes.new()
@@ -334,14 +333,18 @@ pub fn tx_exec_id(tx_id: u64, s: str, params: [sql.Val]) -> i64 needs { sql.Db }
     }
 }
 
-pub fn tx_write<T>(body: u64 -> T from { body } fails E) -> T needs { sql.Db } fails { Error, E } {
+pub fn tx_write<T>(body: u64 -> T from { body } fails E) -> T needs { sql.Db, std.sys.Stdio } fails { Error, E } {
     let tx_id = try {
         sql.Db.begin(sql.TxMode.Immediate)?
     } catch {
         e => fail Error.Sql(e),
     }
     errdefer {
-        let _ = try { sql.Db.rollback(tx_id)? } catch { _ => () }
+        try {
+            sql.Db.rollback(tx_id)?
+        } catch {
+            rb_err => std.sys.Stdio.eprintln("gantry.db.tx_write: rollback failed: $rb_err")
+        }
     }
     let res = body(tx_id)?
     try {
@@ -420,7 +423,7 @@ pub fn load_migrations_dir(dir: str) -> Vec<MigrationSource> needs { std.sys.Fs 
     out
 }
 
-pub fn migrate(sources: [MigrationSource], table: str = "app_migrations") -> u64 needs { sql.Db } fails { Error } {
+pub fn migrate(sources: [MigrationSource], table: str = "app_migrations") -> u64 needs { sql.Db, std.sys.Stdio } fails { Error } {
     let files = parse_all(sources)?
     if files.is_empty() {
         return 0u64
@@ -444,7 +447,7 @@ pub fn migrate(sources: [MigrationSource], table: str = "app_migrations") -> u64
     applied_count
 }
 
-pub fn rollback(sources: [MigrationSource], table: str = "app_migrations", steps: u64 = 1u64) -> Vec<str> needs { sql.Db } fails { Error } {
+pub fn rollback(sources: [MigrationSource], table: str = "app_migrations", steps: u64 = 1u64) -> Vec<str> needs { sql.Db, std.sys.Stdio } fails { Error } {
     let files = parse_all(sources)?
     let undone: Vec<str> = []
     if files.is_empty() || steps == 0u64 {
@@ -528,7 +531,7 @@ pub fn data_version() -> i64 needs { sql.Db } fails { Error } {
             std.hash.fnv1a(std.bytes.of_str(snap)).to_i64()
         }
         .Sqlite => {
-            let base: i64 = if table_exists("gantry_data_version")? {
+            if table_exists("gantry_data_version")? {
                 let vr = query_rows("SELECT version FROM gantry_data_version WHERE id = 1", [])?
                 if !vr.items.is_empty() {
                     vr.items[0].vals[0].as_i64() ?? 0
@@ -538,44 +541,28 @@ pub fn data_version() -> i64 needs { sql.Db } fails { Error } {
             } else {
                 0
             }
-            let pragma_v: i64 = try {
-                let pr = query_rows("PRAGMA data_version", [])?
-                if !pr.items.is_empty() {
-                    pr.items[0].vals[0].as_i64() ?? 0
-                } else {
-                    0
-                }
-            } catch {
-                _ => 0,
-            }
-            pragma_v * 1_000_000 + base
         }
     }
 }
 
-pub fn sqlite_cache_size() -> Option<i64> needs { sql.Db } {
+pub fn sqlite_cache_size() -> Option<i64> needs { sql.Db } fails { Error } {
     if !(engine() is .Sqlite) {
         return .None
     }
-    try {
-        let rows = query_rows("PRAGMA cache_size", [])?
-        if rows.items.is_empty() {
-            return .None
-        }
-        rows.items[0].vals[0].as_i64()
-    } catch {
-        _ => .None,
+    let rows = query_rows("PRAGMA cache_size", [])?
+    if rows.items.is_empty() {
+        return .None
     }
+    rows.items[0].vals[0].as_i64()
 }
 
-pub fn tune_sqlite_cache_kib(kib: i64 = 256) needs { sql.Db } {
+pub fn tune_sqlite_cache_kib(kib: i64 = 256) needs { sql.Db, std.sys.Stdio } {
     if !(engine() is .Sqlite) || kib <= 0 {
         return
     }
-    let _ = try {
+    try {
         let _ = exec("PRAGMA cache_size = -$kib", [])?
-        true
     } catch {
-        _ => false,
+        err => std.sys.Stdio.eprintln("gantry.db.tune_sqlite_cache_kib: failed to set PRAGMA cache_size: $err")
     }
 }

@@ -182,10 +182,17 @@ priv fn int_opt_str(v: Option<i64>) -> str {
     }
 }
 
-priv fn parse_opt_int(s: str) -> Option<i64> {
+priv fn parse_opt_int(label: str, s: str, mut errs: Vec<str>) -> Option<i64> {
     let t = s.trim()
     if t.is_empty() { return .None }
-    try { .Some(std.num.parse_i64(t)?) } catch { _ => .None }
+    try {
+        .Some(std.num.parse_i64(t)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => {
+            errs.push("$label must be a whole number")
+            .None
+        }
+    }
 }
 
 priv fn sql_opt_int(v: Option<i64>) -> sql.Val {
@@ -309,8 +316,8 @@ pub fn admin_page_meta(
     mut ctx: gantry.web.Context,
     title: str,
     signed_in: bool,
-) -> AdminPageMeta needs { sql.Db, std.sys.Clock, gantry.native.Native } {
-    let s = try { get_or_create_site()? } catch { _ => Site {} }
+) -> AdminPageMeta needs { sql.Db, std.sys.Clock, gantry.native.Native } fails { gantry.db.Error } {
+    let s = get_or_create_site()?
     let theme = s.theme()
     let fav = favicon_path(assets, theme.accent)
     let notice = ""
@@ -735,8 +742,8 @@ pub fn render_theme_preview_page(
     store: gantry.storage.Store,
     s: Site,
     t: Theme,
-) -> html.Html needs { sql.Db, std.sys.Fs } {
-    let photos = load_page_photos(store, s)
+) -> html.Html needs { sql.Db, std.sys.Fs, std.sys.Stdio } fails { gantry.storage.Error } {
+    let photos = load_page_photos(store, s)?
     let page = PageMeta {
         title: "Color preview",
         theme: t.clone(),
@@ -1119,11 +1126,11 @@ pub fn faq_values(x: Faq) -> Map<str, str> {
     m
 }
 
-pub fn create_or_update_pillar(id: Option<i64>, v: Map<str, str>) -> Vec<str> needs { sql.Db, std.sys.Clock } fails { gantry.db.Error } {
+pub fn create_or_update_pillar(id: Option<i64>, v: Map<str, str>) -> Vec<str> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { gantry.db.Error } {
     let title = v.lookup("title") ?? ""
     let body = v.lookup("body") ?? ""
-    let pos = parse_opt_int(v.lookup("position") ?? "")
     let errs = required_errors("Title", title)
+    let pos = parse_opt_int("Position", v.lookup("position") ?? "", mut errs)
     if !errs.is_empty() { return errs }
     let now_s = chicago_now_secs()
     match id {
@@ -1141,11 +1148,11 @@ pub fn create_or_update_pillar(id: Option<i64>, v: Map<str, str>) -> Vec<str> ne
             )?
         }
     }
-    let _ = try { gantry.db.bump_version()? } catch { _ => 0 }
+    bump_version_logged("save pillar")
     []
 }
 
-pub fn create_or_update_service(id: Option<i64>, mut v: Map<str, str>, photo_removed: bool) -> (i64, Vec<str>) needs { sql.Db, std.sys.Clock } fails { gantry.db.Error } {
+pub fn create_or_update_service(id: Option<i64>, mut v: Map<str, str>, photo_removed: bool) -> (i64, Vec<str>) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { gantry.db.Error } {
     let name = v.lookup("name") ?? ""
     let raw_key = (v.lookup("key") ?? "").trim()
     let key = if raw_key.is_empty() { parameterize(name) } else { raw_key }
@@ -1163,24 +1170,33 @@ pub fn create_or_update_service(id: Option<i64>, mut v: Map<str, str>, photo_rem
         errs.push("Key has already been taken")
     }
     for e in cta_errors(cta, cta_label, cta_url) { errs.push(e.clone()) }
+    let pos = parse_opt_int("Position", v.lookup("position") ?? "", mut errs)
     if !errs.is_empty() { return (id ?? 0, errs) }
     let now_s = chicago_now_secs()
-    let pos = parse_opt_int(v.lookup("position") ?? "")
     let saved_id: i64 = match id {
         .None => {
-            let final_pos = match pos { .Some(n) => n, .None => next_position("services")? }
-            let _ = gantry.db.exec(
-                "INSERT INTO services (name, blurb, photo_alt, what_title, what, why_title, why, kicker, cta, cta_label, cta_url, key, position, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $14)",
-                [
-                    sql.Val.Text(name), sql.Val.Text(v.lookup("blurb") ?? ""), sql.Val.Text(photo_alt),
-                    sql.Val.Text(v.lookup("what_title") ?? ""), sql.Val.Text(v.lookup("what") ?? ""),
-                    sql.Val.Text(v.lookup("why_title") ?? ""), sql.Val.Text(v.lookup("why") ?? ""),
-                    sql.Val.Text(v.lookup("kicker") ?? ""), sql.Val.Text(cta), sql.Val.Text(cta_label),
-                    sql.Val.Text(cta_url), sql.Val.Text(key.clone()), sql.Val.Int(final_pos), sql.Val.Int(now_s),
-                ],
-            )?
-            let rows = gantry.db.query_rows("SELECT id FROM services WHERE key = $1 ORDER BY id DESC LIMIT 1", [sql.Val.Text(key)])?
-            if rows.items.is_empty() { 0 } else { rows.items[0].vals[0].as_i64() ?? 0 }
+            gantry.db.tx_write { tx_id =>
+                let final_pos = match pos {
+                    .Some(n) => n,
+                    .None => {
+                        let pr = gantry.db.tx_query_rows_id(tx_id, "SELECT COALESCE(MAX(position), 0) + 1 FROM services", [])?
+                        if pr.items.is_empty() { 1 } else { pr.items[0].vals[0].as_i64() ?? 1 }
+                    }
+                }
+                let _ = gantry.db.tx_exec_id(
+                    tx_id,
+                    "INSERT INTO services (name, blurb, photo_alt, what_title, what, why_title, why, kicker, cta, cta_label, cta_url, key, position, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $14)",
+                    [
+                        sql.Val.Text(name.clone()), sql.Val.Text(v.lookup("blurb") ?? ""), sql.Val.Text(photo_alt.clone()),
+                        sql.Val.Text(v.lookup("what_title") ?? ""), sql.Val.Text(v.lookup("what") ?? ""),
+                        sql.Val.Text(v.lookup("why_title") ?? ""), sql.Val.Text(v.lookup("why") ?? ""),
+                        sql.Val.Text(v.lookup("kicker") ?? ""), sql.Val.Text(cta.clone()), sql.Val.Text(cta_label.clone()),
+                        sql.Val.Text(cta_url.clone()), sql.Val.Text(key.clone()), sql.Val.Int(final_pos), sql.Val.Int(now_s),
+                    ],
+                )?
+                let rows = gantry.db.tx_query_rows_id(tx_id, "SELECT id FROM services WHERE key = $1 ORDER BY id DESC LIMIT 1", [sql.Val.Text(key.clone())])?
+                if rows.items.is_empty() { 0i64 } else { rows.items[0].vals[0].as_i64() ?? 0i64 }
+            }?
         }
         .Some(sid) => {
             let _ = gantry.db.exec(
@@ -1196,11 +1212,11 @@ pub fn create_or_update_service(id: Option<i64>, mut v: Map<str, str>, photo_rem
             sid
         }
     }
-    let _ = try { gantry.db.bump_version()? } catch { _ => 0 }
+    bump_version_logged("save service")
     (saved_id, [])
 }
 
-pub fn create_or_update_step(id: Option<i64>, v: Map<str, str>) -> Vec<str> needs { sql.Db, std.sys.Clock } fails { gantry.db.Error } {
+pub fn create_or_update_step(id: Option<i64>, v: Map<str, str>) -> Vec<str> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { gantry.db.Error } {
     let title = v.lookup("title") ?? ""
     let body = v.lookup("body") ?? ""
     let cta = v.lookup("cta") ?? ""
@@ -1208,9 +1224,9 @@ pub fn create_or_update_step(id: Option<i64>, v: Map<str, str>) -> Vec<str> need
     let cta_url = (v.lookup("cta_url") ?? "").trim()
     let errs = required_errors("Title", title)
     for e in cta_errors(cta, cta_label, cta_url) { errs.push(e.clone()) }
+    let pos = parse_opt_int("Position", v.lookup("position") ?? "", mut errs)
     if !errs.is_empty() { return errs }
     let now_s = chicago_now_secs()
-    let pos = parse_opt_int(v.lookup("position") ?? "")
     match id {
         .None => {
             let final_pos = match pos { .Some(n) => n, .None => next_position("steps")? }
@@ -1226,17 +1242,17 @@ pub fn create_or_update_step(id: Option<i64>, v: Map<str, str>) -> Vec<str> need
             )?
         }
     }
-    let _ = try { gantry.db.bump_version()? } catch { _ => 0 }
+    bump_version_logged("save step")
     []
 }
 
-pub fn create_or_update_membership_option(id: Option<i64>, v: Map<str, str>) -> Vec<str> needs { sql.Db, std.sys.Clock } fails { gantry.db.Error } {
+pub fn create_or_update_membership_option(id: Option<i64>, v: Map<str, str>) -> Vec<str> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { gantry.db.Error } {
     let name = v.lookup("name") ?? ""
     let desc = v.lookup("description") ?? ""
     let errs = required_errors("Name", name)
+    let pos = parse_opt_int("Position", v.lookup("position") ?? "", mut errs)
     if !errs.is_empty() { return errs }
     let now_s = chicago_now_secs()
-    let pos = parse_opt_int(v.lookup("position") ?? "")
     match id {
         .None => {
             let final_pos = match pos { .Some(n) => n, .None => next_position("membership_options")? }
@@ -1252,34 +1268,43 @@ pub fn create_or_update_membership_option(id: Option<i64>, v: Map<str, str>) -> 
             )?
         }
     }
-    let _ = try { gantry.db.bump_version()? } catch { _ => 0 }
+    bump_version_logged("save membership option")
     []
 }
 
-pub fn create_or_update_staff_member(id: Option<i64>, v: Map<str, str>, photo_removed: bool) -> (i64, Vec<str>) needs { sql.Db, std.sys.Clock } fails { gantry.db.Error } {
+pub fn create_or_update_staff_member(id: Option<i64>, v: Map<str, str>, photo_removed: bool) -> (i64, Vec<str>) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { gantry.db.Error } {
     let name = v.lookup("name") ?? ""
     let kind = v.lookup("kind") ?? "coach"
     let errs = required_errors("Name", name)
     if kind != "coach" && kind != "owner" {
         errs.push("Kind is not included in the list")
     }
+    let pos = parse_opt_int("Position", v.lookup("position") ?? "", mut errs)
     if !errs.is_empty() { return (id ?? 0, errs) }
     let photo_alt = if photo_removed { "" } else { (v.lookup("photo_alt") ?? "").trim() }
     let now_s = chicago_now_secs()
-    let pos = parse_opt_int(v.lookup("position") ?? "")
     let saved_id: i64 = match id {
         .None => {
-            let final_pos = match pos { .Some(n) => n, .None => next_position("staff_members")? }
-            let _ = gantry.db.exec(
-                "INSERT INTO staff_members (name, kind, role, certification, certification_label, bio, photo_alt, position, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)",
-                [
-                    sql.Val.Text(name), sql.Val.Text(kind), sql.Val.Text(v.lookup("role") ?? ""),
-                    sql.Val.Text(v.lookup("certification") ?? ""), sql.Val.Text(v.lookup("certification_label") ?? ""),
-                    sql.Val.Text(v.lookup("bio") ?? ""), sql.Val.Text(photo_alt), sql.Val.Int(final_pos), sql.Val.Int(now_s),
-                ],
-            )?
-            let rows = gantry.db.query_rows("SELECT MAX(id) FROM staff_members", [])?
-            if rows.items.is_empty() { 0 } else { rows.items[0].vals[0].as_i64() ?? 0 }
+            gantry.db.tx_write { tx_id =>
+                let final_pos = match pos {
+                    .Some(n) => n,
+                    .None => {
+                        let pr = gantry.db.tx_query_rows_id(tx_id, "SELECT COALESCE(MAX(position), 0) + 1 FROM staff_members", [])?
+                        if pr.items.is_empty() { 1 } else { pr.items[0].vals[0].as_i64() ?? 1 }
+                    }
+                }
+                let _ = gantry.db.tx_exec_id(
+                    tx_id,
+                    "INSERT INTO staff_members (name, kind, role, certification, certification_label, bio, photo_alt, position, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)",
+                    [
+                        sql.Val.Text(name.clone()), sql.Val.Text(kind.clone()), sql.Val.Text(v.lookup("role") ?? ""),
+                        sql.Val.Text(v.lookup("certification") ?? ""), sql.Val.Text(v.lookup("certification_label") ?? ""),
+                        sql.Val.Text(v.lookup("bio") ?? ""), sql.Val.Text(photo_alt.clone()), sql.Val.Int(final_pos), sql.Val.Int(now_s),
+                    ],
+                )?
+                let rows = gantry.db.tx_query_rows_id(tx_id, "SELECT MAX(id) FROM staff_members", [])?
+                if rows.items.is_empty() { 0i64 } else { rows.items[0].vals[0].as_i64() ?? 0i64 }
+            }?
         }
         .Some(sid) => {
             let _ = gantry.db.exec(
@@ -1293,18 +1318,18 @@ pub fn create_or_update_staff_member(id: Option<i64>, v: Map<str, str>, photo_re
             sid
         }
     }
-    let _ = try { gantry.db.bump_version()? } catch { _ => 0 }
+    bump_version_logged("save staff member")
     (saved_id, [])
 }
 
-pub fn create_or_update_faq(id: Option<i64>, v: Map<str, str>) -> Vec<str> needs { sql.Db, std.sys.Clock } fails { gantry.db.Error } {
+pub fn create_or_update_faq(id: Option<i64>, v: Map<str, str>) -> Vec<str> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { gantry.db.Error } {
     let q = v.lookup("question") ?? ""
     let a = v.lookup("answer") ?? ""
     let errs = required_errors("Question", q)
     for e in required_errors("Answer", a) { errs.push(e.clone()) }
+    let pos = parse_opt_int("Position", v.lookup("position") ?? "", mut errs)
     if !errs.is_empty() { return errs }
     let now_s = chicago_now_secs()
-    let pos = parse_opt_int(v.lookup("position") ?? "")
     match id {
         .None => {
             let final_pos = match pos { .Some(n) => n, .None => next_position("faqs")? }
@@ -1320,6 +1345,6 @@ pub fn create_or_update_faq(id: Option<i64>, v: Map<str, str>) -> Vec<str> needs
             )?
         }
     }
-    let _ = try { gantry.db.bump_version()? } catch { _ => 0 }
+    bump_version_logged("save faq")
     []
 }

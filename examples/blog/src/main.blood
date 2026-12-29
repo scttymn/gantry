@@ -87,12 +87,20 @@ DROP TABLE IF EXISTS posts;
     ]
 }
 
-pub fn migrate_all() needs { sql.Db, std.sys.Clock } fails { gantry.db.Error } {
+pub fn migrate_all() needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { gantry.db.Error } {
     let _ = gantry.db.migrate(gantry.auth.migrations(), "gantry_auth_migrations")?
     let _ = gantry.db.migrate(gantry.jobs.migrations(), "gantry_jobs_migrations")?
     let _ = gantry.db.migrate(gantry.storage.migrations(), "gantry_storage_migrations")?
     let _ = gantry.db.migrate(post_migrations(), "app_migrations")?
-    let _ = try { gantry.auth.migrate_legacy_identities()?; true } catch { _ => false }
+    try {
+        gantry.auth.migrate_legacy_identities()?
+    } catch {
+        gantry.auth.Error.Db(db_err) => fail db_err
+        auth_err => {
+            std.sys.Stdio.eprintln("blog.migrate_all: legacy identity migration error: $auth_err")
+            fail gantry.db.Error.InvalidMigration { name: "legacy_identities", detail: "$auth_err" }
+        }
+    }
     gantry.db.ensure_version_table()?
 }
 
@@ -157,11 +165,14 @@ pub fn build_app_with_signer(
     App { router: move rt, signer, assets: move assets, live: move live, site, hash_cfg }
 }
 
-priv fn list_posts() -> Vec<Post> needs { sql.Db } fails { gantry.web.Error } {
+priv fn list_posts() -> Vec<Post> needs { sql.Db, std.sys.Stdio } fails { gantry.web.Error } {
     let rows = try {
         gantry.db.query_rows("SELECT id, title, body, author_email FROM posts ORDER BY id DESC", [])?
     } catch {
-        _ => fail gantry.web.Error.Internal { message: "failed to list posts" },
+        err => {
+            std.sys.Stdio.eprintln("blog.list_posts: database query failed: $err")
+            fail gantry.web.Error.Internal { message: "failed to list posts" }
+        }
     }
     let out: Vec<Post> = []
     for rec in rows.items {
@@ -175,11 +186,14 @@ priv fn list_posts() -> Vec<Post> needs { sql.Db } fails { gantry.web.Error } {
     out
 }
 
-priv fn find_post(id: i64) -> Post needs { sql.Db } fails { gantry.web.Error } {
+priv fn find_post(id: i64) -> Post needs { sql.Db, std.sys.Stdio } fails { gantry.web.Error } {
     let rows = try {
         gantry.db.query_rows("SELECT id, title, body, author_email FROM posts WHERE id = $1", [sql.Val.Int(id)])?
     } catch {
-        _ => fail gantry.web.Error.Internal { message: "failed to load post" },
+        err => {
+            std.sys.Stdio.eprintln("blog.find_post: database query failed: $err")
+            fail gantry.web.Error.Internal { message: "failed to load post" }
+        }
     }
     if rows.items.is_empty() {
         fail gantry.web.Error.NotFound
@@ -193,12 +207,15 @@ priv fn find_post(id: i64) -> Post needs { sql.Db } fails { gantry.web.Error } {
     }
 }
 
-priv fn current_user(ctx: gantry.web.Context) -> Option<gantry.auth.User> needs { sql.Db, std.sys.Clock, gantry.native.Native } {
+priv fn current_user(ctx: gantry.web.Context) -> Option<gantry.auth.User> needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native } fails { gantry.web.Error } {
     let .Some(raw_tok) = ctx.cookie("session") else { return .None }
     let pair = try {
         gantry.auth.authenticate(raw_tok)?
     } catch {
-        _ => .None,
+        err => {
+            std.sys.Stdio.eprintln("blog.current_user: session authentication failed: $err")
+            fail gantry.web.Error.Internal { message: "failed to verify session" }
+        }
     }
     match pair {
         .Some(p) => .Some(p.0),
@@ -220,11 +237,14 @@ pub fn handle_request(
     move req: http.Request,
     peer_ip: str,
     mut page_cache: gantry.web.PageCache,
-) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, http.SseHub, gantry.native.Native } {
+) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.SseHub, gantry.native.Native } {
     let ver: Option<i64> = try {
         .Some(gantry.db.data_version()?)
     } catch {
-        _ => .None,
+        err => {
+            std.sys.Stdio.eprintln("blog.handle_request: data_version check failed (bypassing page cache): $err")
+            .None
+        }
     }
     app.router.dispatch(move req, peer_ip, ver, mut page_cache) { route_id, mut ctx =>
         try {
@@ -237,7 +257,7 @@ priv fn dispatch_route(
     app: App,
     route_id: u32,
     mut ctx: gantry.web.Context,
-) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, http.SseHub, gantry.native.Native } fails { gantry.web.Error } {
+) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.SseHub, gantry.native.Native } fails { gantry.web.Error } {
     match route_id {
         ROUTE_HOME | ROUTE_POSTS_INDEX => {
             let posts = list_posts()?
@@ -259,7 +279,7 @@ priv fn dispatch_route(
             ctx.html(200u16, render_layout(app, "Posts", ctx.path, flash, move content))
         }
         ROUTE_POSTS_NEW => {
-            let .Some(_) = current_user(ctx) else { fail gantry.web.Error.Unauthorized }
+            let .Some(_) = current_user(ctx)? else { fail gantry.web.Error.Unauthorized }
             let content = html.build { mut b =>
                 b.element("h1", [], "New Post")
                 b.open("form", [("method", "POST"), ("action", "/posts")])
@@ -271,7 +291,7 @@ priv fn dispatch_route(
             ctx.html(200u16, render_layout(app, "New Post", "/posts/new", .None, move content))
         }
         ROUTE_POSTS_CREATE => {
-            let .Some(user) = current_user(ctx) else { fail gantry.web.Error.Unauthorized }
+            let .Some(user) = current_user(ctx)? else { fail gantry.web.Error.Unauthorized }
             let title = ctx.form_value("title").trim()
             let body = ctx.form_value("body").trim()
             if title.is_empty() {
@@ -291,15 +311,26 @@ priv fn dispatch_route(
                     if !rows.items.is_empty() { rows.items[0].vals[0].as_i64() ?? 0 } else { 0 }
                 }?
             } catch {
-                _ => fail gantry.web.Error.Internal { message: "failed to create post" },
+                err => {
+                    std.sys.Stdio.eprintln("blog.create_post: failed to insert post: $err")
+                    fail gantry.web.Error.Internal { message: "failed to create post" }
+                }
             }
-            let _ = try { gantry.db.bump_version()? } catch { _ => 0 }
+            try {
+                let _ = gantry.db.bump_version()?
+            } catch {
+                err => std.sys.Stdio.eprintln("blog.create_post: failed to bump page-cache version: $err")
+            }
             let args_json = std.json.encode<NotifyArgs>(NotifyArgs {
                 post_id,
                 title: title.clone(),
                 author_email: user.email_address.clone(),
             })
-            let _ = try { gantry.jobs.enqueue("notify_post_published", args_json)? } catch { _ => 0 }
+            try {
+                let _ = gantry.jobs.enqueue("notify_post_published", args_json)?
+            } catch {
+                err => std.sys.Stdio.eprintln("blog.create_post: failed to enqueue publish notification job: $err")
+            }
 
             let created = Post { id: post_id, title, body, author_email: user.email_address }
             let action = gantry.turbo.prepend("posts", render_post_item(created))
@@ -320,14 +351,21 @@ priv fn dispatch_route(
             ctx.html(200u16, render_layout(app, post.title, "/posts/$pid", .None, move content))
         }
         ROUTE_POSTS_DELETE => {
-            let .Some(_) = current_user(ctx) else { fail gantry.web.Error.Unauthorized }
+            let .Some(_) = current_user(ctx)? else { fail gantry.web.Error.Unauthorized }
             let pid = ctx.param_i64("id")?
-            let _ = try {
-                gantry.db.exec("DELETE FROM posts WHERE id = $1", [sql.Val.Int(pid)])?
+            try {
+                let _ = gantry.db.exec("DELETE FROM posts WHERE id = $1", [sql.Val.Int(pid)])?
             } catch {
-                _ => fail gantry.web.Error.Internal { message: "failed to delete post" },
+                err => {
+                    std.sys.Stdio.eprintln("blog.delete_post: failed to delete post $pid: $err")
+                    fail gantry.web.Error.Internal { message: "failed to delete post" }
+                }
             }
-            let _ = try { gantry.db.bump_version()? } catch { _ => 0 }
+            try {
+                let _ = gantry.db.bump_version()?
+            } catch {
+                err => std.sys.Stdio.eprintln("blog.delete_post: failed to bump page-cache version: $err")
+            }
             let action = gantry.turbo.remove("post_$pid")
             let _ = app.live.publish("posts", [action.clone()])
             if gantry.turbo.accepts(ctx.req) {
@@ -348,12 +386,21 @@ priv fn dispatch_route(
                 gantry.auth.Error.EmailAlreadyTaken => fail gantry.web.Error.Invalid {
                     fields: [gantry.web.FieldError { field: "email", message: "already registered" }],
                 },
-                _ => fail gantry.web.Error.Internal { message: "signup failed" },
+                gantry.auth.Error.InvalidEmail => fail gantry.web.Error.Invalid {
+                    fields: [gantry.web.FieldError { field: "email", message: "is not valid" }],
+                },
+                err => {
+                    std.sys.Stdio.eprintln("blog.signup: failed to create user: $err")
+                    fail gantry.web.Error.Internal { message: "signup failed" }
+                }
             }
             let (_, tok) = try {
                 gantry.auth.create_session(user.id, ctx.client_ip)?
             } catch {
-                _ => fail gantry.web.Error.Internal { message: "session failed" },
+                err => {
+                    std.sys.Stdio.eprintln("blog.signup: failed to create session: $err")
+                    fail gantry.web.Error.Internal { message: "session failed" }
+                }
             }
             ctx.set_cookie("session", tok, .Some(gantry.auth.DEFAULT_IDLE_SECS.to_u64()))
             ctx.flash_redirect(app.signer, "/posts", "notice", "Welcome, ${user.email_address}!")
@@ -365,14 +412,21 @@ priv fn dispatch_route(
                 gantry.auth.sign_in_with_password(email, password, ctx.client_ip, "", "", app.hash_cfg)?
             } catch {
                 gantry.auth.Error.InvalidCredentials => fail gantry.web.Error.Unauthorized,
-                _ => fail gantry.web.Error.Internal { message: "login failed" },
+                err => {
+                    std.sys.Stdio.eprintln("blog.login: authentication error: $err")
+                    fail gantry.web.Error.Internal { message: "login failed" }
+                }
             }
             ctx.set_cookie("session", signed.token, .Some(gantry.auth.DEFAULT_IDLE_SECS.to_u64()))
             ctx.flash_redirect(app.signer, "/posts", "notice", "Signed in.")
         }
         ROUTE_LOGOUT => {
             if ctx.cookie("session") is .Some(tok) {
-                let _ = try { gantry.auth.sign_out(tok)? } catch { _ => () }
+                try {
+                    gantry.auth.sign_out(tok)?
+                } catch {
+                    err => std.sys.Stdio.eprintln("blog.logout: failed to revoke session in db: $err")
+                }
             }
             ctx.clear_cookie("session")
             ctx.redirect("/")
@@ -389,7 +443,7 @@ priv fn dispatch_route(
                 let _ = app.live.verify_streams(signed)?
                 true
             } catch {
-                _ => false,
+                gantry.live.Error.NotSigned | gantry.live.Error.HubClosed => false,
             }
             if !ok {
                 fail gantry.web.Error.Forbidden
@@ -403,7 +457,10 @@ priv fn dispatch_route(
             let msgs = try {
                 gantry.mail.inbox_messages()?
             } catch {
-                _ => fail gantry.web.Error.Internal { message: "inbox error" },
+                err => {
+                    std.sys.Stdio.eprintln("blog.inbox: failed to read inbox: $err")
+                    fail gantry.web.Error.Internal { message: "inbox error" }
+                }
             }
             ctx.html(200u16, gantry.mail.inbox_html(msgs))
         }
@@ -414,7 +471,7 @@ priv fn dispatch_route(
     }
 }
 
-pub fn process_next_job(worker_id: str) -> bool needs { sql.Db, std.sys.Clock, gantry.mail.Mailer } fails { gantry.jobs.Error } {
+pub fn process_next_job(worker_id: str) -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.mail.Mailer } fails { gantry.jobs.Error } {
     let .Some(job) = gantry.jobs.claim_next(worker_id)? else { return false }
     if job.name == "notify_post_published" {
         let args_opt: Option<NotifyArgs> = try {
@@ -432,15 +489,24 @@ pub fn process_next_job(worker_id: str) -> bool needs { sql.Db, std.sys.Clock, g
                 })?
                 true
             } catch {
-                _ => false,
+                err => {
+                    std.sys.Stdio.eprintln("blog.worker: notification mail failed for post #${args.post_id}: $err")
+                    false
+                }
             }
             if sent {
                 gantry.jobs.complete(job.id, worker_id)?
             } else {
-                let _ = gantry.jobs.fail_job(job.id, worker_id, "mail send failed", 3)?
+                let will_retry = gantry.jobs.fail_job(job.id, worker_id, "mail send failed", 3)?
+                if !will_retry {
+                    std.sys.Stdio.eprintln("blog.worker: job #${job.id} permanently failed after retries")
+                }
             }
         } else {
-            let _ = gantry.jobs.fail_job(job.id, worker_id, "bad args json", 1)?
+            let will_retry = gantry.jobs.fail_job(job.id, worker_id, "bad args json", 1)?
+            if !will_retry {
+                std.sys.Stdio.eprintln("blog.worker: job #${job.id} permanently failed (invalid args json)")
+            }
         }
     } else {
         gantry.jobs.complete(job.id, worker_id)?
@@ -458,7 +524,7 @@ priv fn drop_cache_lock(move m: std.sync.Mutex<gantry.web.PageCache>) {
 
 pub const STREAM_ROUTE_LIVE: u32 = 100u32
 
-pub layer BlogExchange(app: App, peers: gantry.web.PeerTracker): http.Exchange needs { sql.Db, std.sys.Clock, std.sys.Random, http.SseHub, gantry.native.Native } {
+pub layer BlogExchange(app: App, peers: gantry.web.PeerTracker): http.Exchange needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.SseHub, gantry.native.Native } {
     let cache_lock: std.sync.Mutex<gantry.web.PageCache> = new_cache_lock()
     defer drop_cache_lock(move cache_lock)
 
@@ -499,19 +565,37 @@ priv fn run_db_command(sub: str) -> u8 needs { sql.Db, std.sys.Clock, std.sys.St
         "migrate" => {
             try {
                 migrate_all()?
-                let _ = try { std.sys.Stdio.write_out("migrations up to date\n")?; true } catch { std.sys.IoError { .. } => false }
+                std.sys.Stdio.write_out("migrations up to date\n")?
                 0u8
             } catch {
-                _ => 1u8,
+                gantry.db.Error.Sql(e) => {
+                    std.sys.Stdio.eprintln("blog db migrate: sql error: $e")
+                    1u8
+                }
+                std.sys.IoError { kind, .. } => {
+                    std.sys.Stdio.eprintln("blog db migrate: stdout write error: $kind")
+                    1u8
+                }
+                err => {
+                    std.sys.Stdio.eprintln("blog db migrate: failed: $err")
+                    1u8
+                }
             }
         }
         "rollback" => {
             try {
                 let undone = gantry.db.rollback(post_migrations(), "app_migrations", 1u64)?
-                let _ = try { std.sys.Stdio.write_out("rolled back ${undone.len()} migration(s)\n")?; true } catch { std.sys.IoError { .. } => false }
+                std.sys.Stdio.write_out("rolled back ${undone.len()} migration(s)\n")?
                 0u8
             } catch {
-                _ => 1u8,
+                std.sys.IoError { kind, .. } => {
+                    std.sys.Stdio.eprintln("blog db rollback: stdout write error: $kind")
+                    1u8
+                }
+                err => {
+                    std.sys.Stdio.eprintln("blog db rollback: failed: $err")
+                    1u8
+                }
             }
         }
         _ => {
@@ -522,10 +606,17 @@ priv fn run_db_command(sub: str) -> u8 needs { sql.Db, std.sys.Clock, std.sys.St
                     let state = if m.applied { "applied" } else { "pending" }
                     b.push_str("${m.version} ${m.name}: $state\n")
                 }
-                let _ = try { std.sys.Stdio.write_out(b.to_str() ?? "")?; true } catch { std.sys.IoError { .. } => false }
+                std.sys.Stdio.write_out(b.to_str() ?? "")?
                 0u8
             } catch {
-                _ => 1u8,
+                std.sys.IoError { kind, .. } => {
+                    std.sys.Stdio.eprintln("blog db status: stdout write error: $kind")
+                    1u8
+                }
+                err => {
+                    std.sys.Stdio.eprintln("blog db status: failed: $err")
+                    1u8
+                }
             }
         }
     }
@@ -557,7 +648,14 @@ pub fn main() -> u8 {
         }
         if !args.is_empty() && args[0] == "--routes" {
             let tmp_key = Vec.filled<u8>(32u64, 1u8)
-            let tmp_signer = try { gantry.sign.Signer.new(tmp_key)? } catch { _ => return 1u8 }
+            let tmp_signer = try {
+                gantry.sign.Signer.new(tmp_key)?
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("blog --routes: signer init failed: $err")
+                    return 1u8
+                }
+            }
             let tmp_app = build_app_with_signer(move tmp_signer, false, dev_mode, dev_reload, panel_html)
             let ok = try {
                 std.sys.Stdio.write_out("${tmp_app.router.routes_json()}\n")?
@@ -587,18 +685,25 @@ pub fn main() -> u8 {
                         std.sys.Stdio.eprintln("blog: SECRET_KEY env var (>= 32 bytes) is required in production")
                         return 1u8
                     }
-                    _ => {
-                        std.sys.Stdio.eprintln("blog: SECRET_KEY must be at least 32 bytes")
+                    err => {
+                        std.sys.Stdio.eprintln("blog: failed to load signing key: $err")
                         return 1u8
                     }
                 }
-                let signer = try { gantry.sign.Signer.new(signer_key)? } catch { _ => return 1u8 }
+                let signer = try {
+                    gantry.sign.Signer.new(signer_key)?
+                } catch {
+                    err => {
+                        std.sys.Stdio.eprintln("blog: invalid signing key: $err")
+                        return 1u8
+                    }
+                }
                 let app = build_app_with_signer(move signer, false, dev_mode, dev_reload, panel_html)
                 try {
                     migrate_all()?
                 } catch {
-                    _ => {
-                        std.sys.Stdio.eprintln("blog: failed to run migrations")
+                    err => {
+                        std.sys.Stdio.eprintln("blog: failed to run migrations: $err")
                         return 1u8
                     }
                 }
@@ -607,11 +712,14 @@ pub fn main() -> u8 {
                         let existing = gantry.db.query_rows("SELECT COUNT(*) FROM posts", [])?
                         if !existing.items.is_empty() { existing.items[0].vals[0].as_i64() ?? 0 } else { 0 }
                     } catch {
-                        _ => 1
+                        err => {
+                            std.sys.Stdio.eprintln("blog: failed to check seed post count: $err")
+                            return 1u8
+                        }
                     }
                     if count == 0 {
                         let now_s = std.sys.Clock.wall().ns / 1_000_000_000
-                        let _ = try {
+                        try {
                             let _ = gantry.db.exec(
                                 "INSERT INTO posts (title, body, author_email, created_at) VALUES ($1, $2, $3, $4)",
                                 [
@@ -622,9 +730,11 @@ pub fn main() -> u8 {
                                 ],
                             )?
                             let _ = gantry.db.bump_version()?
-                            true
                         } catch {
-                            _ => false,
+                            err => {
+                                std.sys.Stdio.eprintln("blog: failed to seed initial post: $err")
+                                return 1u8
+                            }
                         }
                     }
                 }
@@ -632,8 +742,8 @@ pub fn main() -> u8 {
                     let ran = try {
                         process_next_job("cli-worker")?
                     } catch {
-                        _ => {
-                            std.sys.Stdio.eprintln("blog: job worker error")
+                        err => {
+                            std.sys.Stdio.eprintln("blog: job worker error: $err")
                             return 1u8
                         }
                     }
@@ -663,11 +773,16 @@ pub fn main() -> u8 {
                             try {
                                 gantry.web.serve_exchange_addr_with_peers(addr, peers)?
                             } catch {
-                                std.sys.IoError { .. } => {
-                                    std.sys.Stdio.eprintln("blog: server I/O error")
+                                std.sys.IoError { path, kind } => {
+                                    std.sys.Stdio.eprintln("blog: server I/O error ($kind: $path)")
                                     return 1u8
                                 }
-                                _ => {
+                                http.RouteConflict.Duplicate { .. }
+                                | http.RouteConflict.AmbiguousParam { .. }
+                                | http.RouteConflict.AmbiguousAffix { .. }
+                                | http.RouteConflict.DuplicateRouteId { .. }
+                                | http.RouteConflict.InvalidPattern { .. }
+                                | http.RouteConflict.BacktrackLimitExceeded { .. } => {
                                     std.sys.Stdio.eprintln("blog: route conflict")
                                     return 1u8
                                 }
@@ -675,15 +790,15 @@ pub fn main() -> u8 {
                         }
                     }
                 } catch {
-                    std.sys.IoError { .. } => {
-                        std.sys.Stdio.eprintln("blog: failed to start SSE hub")
+                    std.sys.IoError { path, kind } => {
+                        std.sys.Stdio.eprintln("blog: failed to start SSE hub ($kind: $path)")
                         return 1u8
                     }
                 }
             }
         } catch {
-            _ => {
-                std.sys.Stdio.eprintln("blog: failed to open sqlite database at $db_path")
+            err => {
+                std.sys.Stdio.eprintln("blog: failed to open sqlite database at $db_path: $err")
                 return 1u8
             }
         }

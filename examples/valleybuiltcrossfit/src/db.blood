@@ -189,12 +189,20 @@ DROP TABLE IF EXISTS sites;
     ]
 }
 
-pub fn migrate_all() needs { sql.Db, std.sys.Clock } fails { gantry.db.Error } {
+pub fn bump_version_logged(action: str) needs { sql.Db, std.sys.Stdio } {
+    try {
+        let _ = gantry.db.bump_version()?
+    } catch {
+        db_err => std.sys.Stdio.eprintln("vbc: cache version bump after $action failed: $db_err"),
+    }
+}
+
+pub fn migrate_all() needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { gantry.db.Error, gantry.auth.Error } {
     let _ = gantry.db.migrate(gantry.auth.migrations(), "gantry_auth_migrations")?
     let _ = gantry.db.migrate(gantry.jobs.migrations(), "gantry_blood_jobs_migrations")?
     let _ = gantry.db.migrate(gantry.storage.migrations(), "gantry_storage_migrations")?
     let _ = gantry.db.migrate(app_migrations(), "vbc_app_migrations")?
-    let _ = try { gantry.auth.migrate_legacy_identities()?; true } catch { _ => false }
+    let _ = gantry.auth.migrate_legacy_identities()?
     ensure_sessions_bound_to()?
     gantry.db.ensure_version_table()?
 }
@@ -215,15 +223,15 @@ priv fn ensure_sessions_bound_to() needs { sql.Db } fails { gantry.db.Error } {
 pub fn seed_all(
     store: gantry.storage.Store,
     seed_photos_dir: str,
-) needs { sql.Db, std.sys.Fs, std.sys.Clock, gantry.native.Native } fails { gantry.db.Error } {
+) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio, gantry.native.Native } fails { gantry.db.Error } {
     let fresh = seed_content()?
     if !fresh || seed_photos_dir.is_empty() {
         return
     }
-    seed_photos(store, seed_photos_dir)
+    seed_photos(store, seed_photos_dir)?
 }
 
-pub fn seed_content() -> bool needs { sql.Db, std.sys.Clock } fails { gantry.db.Error } {
+pub fn seed_content() -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { gantry.db.Error } {
     let s = get_or_create_site()?
     let fresh = s.hero_title.is_empty()
     let now_s = chicago_now_secs()
@@ -408,7 +416,7 @@ WHERE id = $34
             )?
         }
     }
-    let _ = try { gantry.db.bump_version()? } catch { _ => 0 }
+    bump_version_logged("seed content")
     fresh
 }
 
@@ -420,12 +428,10 @@ priv fn count_rows(table: str) -> i64 needs { sql.Db } fails { gantry.db.Error }
 priv fn seed_photos(
     store: gantry.storage.Store,
     dir: str,
-) needs { sql.Db, std.sys.Fs, std.sys.Clock, gantry.native.Native } {
-    let s_opt: Option<Site> = try { .Some(get_or_create_site()?) } catch { _ => .None }
-    if s_opt is .Some(st) {
-        attach_seed_photo(store, dir, "hero.webp", "Site", st.id, "hero_photo")
-    }
-    let svcs = try { list_services()? } catch { _ => [] }
+) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio, gantry.native.Native } fails { gantry.db.Error } {
+    let st = get_or_create_site()?
+    attach_seed_photo(store, dir, "hero.webp", "Site", st.id, "hero_photo")
+    let svcs = list_services()?
     for sv in svcs {
         if sv.key == "crossfit" {
             attach_seed_photo(store, dir, "crossfit.webp", "Service", sv.id, "photo")
@@ -435,7 +441,7 @@ priv fn seed_photos(
             attach_seed_photo(store, dir, "personal-training.webp", "Service", sv.id, "photo")
         }
     }
-    let staff = try { list_staff_members()? } catch { _ => [] }
+    let staff = list_staff_members()?
     for m in staff {
         if m.name == "Jessica & Greg Isaacson" {
             attach_seed_photo(store, dir, "jessica-greg-isaacson.jpg", "StaffMember", m.id, "photo")
@@ -454,17 +460,24 @@ priv fn attach_seed_photo(
     record_type: str,
     record_id: i64,
     slot_name: str,
-) needs { sql.Db, std.sys.Fs, std.sys.Clock, gantry.native.Native } {
+) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio, gantry.native.Native } {
     let full = std.path.join(dir, filename)
-    let data_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(full)?) } catch { _ => .None }
+    let data_opt: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read(full)?)
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .None,
+        io_err => {
+            std.sys.Stdio.eprintln("vbc: failed to read seed photo $filename: $io_err")
+            .None
+        }
+    }
     let .Some(data) = data_opt else { return }
-    let _ = try {
+    try {
         let _ = store.attach_if_empty(
             gantry.storage.Ref { record_type: record_type.clone(), record_id, name: slot_name.clone() },
             gantry.storage.UploadFile { filename: filename.clone(), data },
         )?
-        true
     } catch {
-        _ => false,
+        st_err => std.sys.Stdio.eprintln("vbc: failed to attach seed photo $filename: $st_err"),
     }
 }

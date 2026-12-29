@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$root"
+export PATH="$HOME/.blood/bin:$PATH"
+
+if [ ! -x "$root/bin/gantry" ]; then
+  blood build gantry_cli.main -o "$root/bin/gantry"
+fi
+
+"$root/bin/gantry" check --strict
+(cd "$root/examples/valleybuiltcrossfit" && "$root/bin/gantry" check --strict)
+blood test --all-reaching

@@ -1,7 +1,7 @@
 namespace gantry.web
 
 test "router matches resources, params, method override, and /up" {
-    provide { std.sys.Clock.Test, gantry.native.Live } {
+    provide { std.sys.Clock.Test, std.sys.SystemStdio, gantry.native.Live } {
         let rt = Router.new()
         rt.resources("/posts", ResourceIds {
             index: .Some(1u32),
@@ -11,7 +11,6 @@ test "router matches resources, params, method override, and /up" {
         })
         let cache = PageCache.new()
 
-        // Built-in /up health check
         let up_req = test_request("GET", "/up")?
         let up_resp = rt.dispatch(move up_req, "127.0.0.1", .None, mut cache) { _id, mut _ctx =>
             .Ok(http.Response.text(500u16, "unreachable"))
@@ -20,7 +19,6 @@ test "router matches resources, params, method override, and /up" {
         assert up_resp.header("X-Frame-Options") == .Some("SAMEORIGIN")
         assert up_resp.header("X-Content-Type-Options") == .Some("nosniff")
 
-        // Param extraction + typed Error -> 404 conversion
         let show_req = test_request("GET", "/posts/42")?
         let show_resp = rt.dispatch(move show_req, "127.0.0.1", .None, mut cache) { id, mut ctx =>
             assert id == 2u32
@@ -41,7 +39,6 @@ test "router matches resources, params, method override, and /up" {
         }
         assert bad_id_resp.status == 404u16
 
-        // HTML form _method=DELETE override
         let del_req = test_request(
             "POST",
             "/posts/42",
@@ -56,14 +53,13 @@ test "router matches resources, params, method override, and /up" {
         assert del_resp.status == 303u16
         assert del_resp.header("Location") == .Some("/posts")
 
-        // Route introspection JSON
         let json = rt.routes_json()
         assert json.contains("/posts/{id}")
     }
 }
 
 test "security headers, hsts, csp, cross-origin protection, and trusted proxies" {
-    provide { std.sys.Clock.Test, gantry.native.Live } {
+    provide { std.sys.Clock.Test, std.sys.SystemStdio, gantry.native.Live } {
         let rt = Router.new()
         rt.security = Security {
             hsts_seconds: 31_536_000u64,
@@ -74,7 +70,6 @@ test "security headers, hsts, csp, cross-origin protection, and trusted proxies"
         rt.get("/whoami", 11u32)
         let cache = PageCache.new()
 
-        // Trusted proxy forwards IP and HTTPS -> HSTS enabled
         let r1 = test_request("GET", "/whoami", [
             ("Host", "example.com"),
             ("X-Forwarded-For", "203.0.113.9, 10.0.0.5"),
@@ -88,7 +83,6 @@ test "security headers, hsts, csp, cross-origin protection, and trusted proxies"
         assert resp1.header("Strict-Transport-Security") == .Some("max-age=31536000")
         assert (resp1.header("Content-Security-Policy") ?? "").contains(TURBO_PROGRESS_BAR_HASH)
 
-        // Untrusted peer cannot spoof X-Forwarded-For or X-Forwarded-Proto
         let r2 = test_request("GET", "/whoami", [
             ("Host", "example.com"),
             ("X-Forwarded-For", "1.2.3.4"),
@@ -100,7 +94,6 @@ test "security headers, hsts, csp, cross-origin protection, and trusted proxies"
         assert std.text.from_utf8_slice(resp2.body.as_bytes())? == "198.51.100.7|http"
         assert resp2.header("Strict-Transport-Security").is_none()
 
-        // Cross-site POST refused by Sec-Fetch-Site
         let bad_post = test_request("POST", "/submit", [
             ("Host", "example.com"),
             ("Sec-Fetch-Site", "cross-site"),
@@ -110,7 +103,6 @@ test "security headers, hsts, csp, cross-origin protection, and trusted proxies"
         }
         assert denied.status == 403u16
 
-        // Disallowed Host rejected (except /up)
         let bad_host = test_request("GET", "/whoami", [("Host", "evil.org")])?
         let host_denied = rt.dispatch(move bad_host, "127.0.0.1", .None, mut cache) { _id, mut ctx =>
             .Ok(ctx.text(200u16, "no"))
@@ -120,13 +112,12 @@ test "security headers, hsts, csp, cross-origin protection, and trusted proxies"
 }
 
 test "page cache serves cached 200, 304 etag, invalidates on data version, and skips sessions" {
-    provide { std.sys.Clock.Test, gantry.native.Live } {
+    provide { std.sys.Clock.Test, std.sys.SystemStdio, gantry.native.Live } {
         let rt = Router.new()
         rt.cached_get("/home", 1u32)
         let cache = PageCache.new(60u64, 100u64, "session")
         let renders: u64 = 0u64
 
-        // First render populates cache
         let req1 = test_request("GET", "/home")?
         let r1 = rt.dispatch(move req1, "127.0.0.1", .Some(1), mut cache) { _id, mut ctx =>
             renders += 1
@@ -137,7 +128,6 @@ test "page cache serves cached 200, 304 etag, invalidates on data version, and s
         let etag = r1.header("ETag") ?? ""
         assert !etag.is_empty()
 
-        // Second request hits cache (no re-render)
         let req2 = test_request("GET", "/home")?
         let r2 = rt.dispatch(move req2, "127.0.0.1", .Some(1), mut cache) { _id, mut ctx =>
             renders += 1
@@ -146,7 +136,6 @@ test "page cache serves cached 200, 304 etag, invalidates on data version, and s
         assert r2.status == 200u16
         assert renders == 1
 
-        // Conditional If-None-Match returns 304
         let req3 = test_request("GET", "/home", [("If-None-Match", etag)])?
         let r3 = rt.dispatch(move req3, "127.0.0.1", .Some(1), mut cache) { _id, mut ctx =>
             renders += 1
@@ -155,7 +144,6 @@ test "page cache serves cached 200, 304 etag, invalidates on data version, and s
         assert r3.status == 304u16
         assert renders == 1
 
-        // Request with session cookie bypasses cache
         let req_auth = test_request("GET", "/home", [("Cookie", "session=tok123")])?
         let r_auth = rt.dispatch(move req_auth, "127.0.0.1", .Some(1), mut cache) { _id, mut ctx =>
             renders += 1
@@ -164,7 +152,6 @@ test "page cache serves cached 200, 304 etag, invalidates on data version, and s
         assert r_auth.status == 200u16
         assert renders == 2
 
-        // Data version bump invalidates cache
         let req4 = test_request("GET", "/home")?
         let r4 = rt.dispatch(move req4, "127.0.0.1", .Some(2), mut cache) { _id, mut ctx =>
             renders += 1
@@ -177,7 +164,7 @@ test "page cache serves cached 200, 304 etag, invalidates on data version, and s
 }
 
 test "signed cookies and flash messages round trip" {
-    provide { std.sys.Clock.Test, gantry.native.Live } {
+    provide { std.sys.Clock.Test, std.sys.SystemStdio, gantry.native.Live } {
         let signer = gantry.sign.Signer.from_str("0123456789abcdef0123456789abcdef")?
         let rt = Router.new()
         rt.post("/create", 1u32)
@@ -205,7 +192,7 @@ test "signed cookies and flash messages round trip" {
     }
 }
 
-priv fn run_mp_dispatch(rt: Router, move req: http.Request, mut cache: PageCache) -> http.Response needs { std.sys.Clock, gantry.native.Native } {
+priv fn run_mp_dispatch(rt: Router, move req: http.Request, mut cache: PageCache) -> http.Response needs { std.sys.Clock, std.sys.Stdio, gantry.native.Native } {
     rt.dispatch(move req, "127.0.0.1", .Some(1), mut cache) { id, mut ctx =>
         match id {
             1u32 => .Ok(ctx.text(200u16, "path=${ctx.param("path")}")),
@@ -223,7 +210,7 @@ priv fn run_mp_dispatch(rt: Router, move req: http.Request, mut cache: PageCache
             5u32 => .Ok(ctx.redirect_permanent("/new")),
             ROUTE_ERROR => {
                 let code_str = ctx.get_value("_error_status") ?? "500"
-                let code = try { std.num.parse_u64(code_str)?.to_u16() } catch { _ => 500u16 }
+                let code = try { std.num.parse_u64(code_str)?.to_u16() } catch { Malformed { .. } | std.Overflow { .. } => 500u16 }
                 .Ok(ctx.text(code, "custom-$code"))
             }
             _ => .Err(Error.NotFound),
@@ -248,7 +235,7 @@ test "multipart form uploads, sent prefix extraction, trailing wildcards, header
     rt.patch("/items/{id}", 4u32)
     rt.get("/old", 5u32)
 
-    provide { std.sys.Clock.Test, gantry.native.Live } {
+    provide { std.sys.Clock.Test, std.sys.SystemStdio, gantry.native.Live } {
         let cache = PageCache.new()
 
         let r_wild = run_mp_dispatch(rt, test_request("GET", "/files/a/b/c.webp", [])?, mut cache)
@@ -290,10 +277,9 @@ test "multipart form uploads, sent prefix extraction, trailing wildcards, header
 }
 
 test "page cache enforces byte budget and per-worker sizing" {
-    provide { std.sys.Clock.Test, gantry.native.Live } {
+    provide { std.sys.Clock.Test, std.sys.SystemStdio, gantry.native.Live } {
         let rt = Router.new()
         rt.cached_get("/p/{id}", 1u32)
-        // Small 4 KB byte budget
         let cache = PageCache.new(60u64, 100u64, "session", 4096u64)
         let big_body = std.bytes.Bytes.with_capacity(1500u64)
         for _ in 0..1500u64 { big_body.push_byte('x') }
@@ -309,7 +295,6 @@ test "page cache enforces byte budget and per-worker sizing" {
         }
         assert cache.len() <= 2u64
 
-        // Per-worker helper divides budget cleanly across 8 workers
         let wc = PageCache.for_workers(8u64, 32_000_000u64, 1000u64)
         assert wc.max_bytes == 4_000_000u64
         assert wc.max_entries == 125u64
@@ -317,7 +302,7 @@ test "page cache enforces byte budget and per-worker sizing" {
 }
 
 test "strict csp generates unique per-request nonces and bypasses shared page cache" {
-    provide { std.sys.Clock.Test, gantry.native.Live } {
+    provide { std.sys.Clock.Test, std.sys.SystemStdio, gantry.native.Live } {
         let rt = Router.new()
         rt.security = Security {
             csp_nonce: true,
@@ -344,35 +329,31 @@ test "strict csp generates unique per-request nonces and bypasses shared page ca
 }
 
 test "cloudflare client ip behind trusted proxy cannot be spoofed or poisoned" {
-    provide { std.sys.Clock.Test, gantry.native.Live } {
+    provide { std.sys.Clock.Test, std.sys.SystemStdio, gantry.native.Live } {
         let rt = Router.new()
         rt.proxies.client_ip_header = "CF-Connecting-IP"
         rt.proxies.trusted = parse_proxies("10.0.0.1/32")?
         rt.get("/ip", 1u32)
         let cache = PageCache.new()
 
-        // Valid Cloudflare IP from trusted proxy is accepted
         let r_ok = test_request("GET", "/ip", [("CF-Connecting-IP", "203.0.113.42")])?
         let resp_ok = rt.dispatch(move r_ok, "10.0.0.1", .None, mut cache) { _id, mut ctx =>
             .Ok(ctx.text(200u16, ctx.client_ip))
         }
         assert std.text.from_utf8_slice(resp_ok.body.as_bytes())? == "203.0.113.42"
 
-        // Poisoned non-IP CF-Connecting-IP must be rejected (fall back to peer IP)
         let r_bad = test_request("GET", "/ip", [("CF-Connecting-IP", "not-an-ip-spoof")])?
         let resp_bad = rt.dispatch(move r_bad, "10.0.0.1", .None, mut cache) { _id, mut ctx =>
             .Ok(ctx.text(200u16, ctx.client_ip))
         }
         assert std.text.from_utf8_slice(resp_bad.body.as_bytes())? == "10.0.0.1"
 
-        // IPv6 loopback ::1 must NOT be trusted when explicit IPv4-only proxy list is configured
         let r_v6 = test_request("GET", "/ip", [("CF-Connecting-IP", "198.51.100.9")])?
         let resp_v6 = rt.dispatch(move r_v6, "::1", .None, mut cache) { _id, mut ctx =>
             .Ok(ctx.text(200u16, ctx.client_ip))
         }
         assert std.text.from_utf8_slice(resp_v6.body.as_bytes())? == "::1"
 
-        // Untrusted peer cannot spoof CF-Connecting-IP and ctx.header hides it
         let r_spoof = test_request("GET", "/ip", [("CF-Connecting-IP", "8.8.8.8"), ("X-Forwarded-For", "9.9.9.9")])?
         let resp_spoof = rt.dispatch(move r_spoof, "198.51.100.5", .None, mut cache) { _id, mut ctx =>
             let seen_cf = ctx.header("CF-Connecting-IP") ?? ""
@@ -381,7 +362,6 @@ test "cloudflare client ip behind trusted proxy cannot be spoofed or poisoned" {
         }
         assert std.text.from_utf8_slice(resp_spoof.body.as_bytes())? == "198.51.100.5||"
 
-        // TRUSTED_PROXIES=none refuses proxy headers even from 127.0.0.1
         let rt_none = Router.new()
         rt_none.proxies.trusted = parse_proxies("none")?
         rt_none.proxies.client_ip_header = "CF-Connecting-IP"
@@ -409,21 +389,20 @@ test "native peer_ip resolves real TCP socket peer address" {
             let srv = fork {
                 let ps = peer_seen.share()
                 defer std.sync.Shared.release_mutex(move ps)
-                let conn_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { _ => .None }
-                match move conn_opt {
-                    .Some(conn) => {
-                        defer std.sys.Net.close_quiet(move conn)
-                        let ip = gantry.native.Native.peer_ip(conn.borrow().raw_fd())
-                        ps.with_mutex { mut out => out = ip.clone() }
-                    }
-                    .None => {}
+                try {
+                    let conn = std.sys.Net.accept(listener)?
+                    defer std.sys.Net.close_quiet(move conn)
+                    let ip = gantry.native.Native.peer_ip(conn.borrow().raw_fd())
+                    ps.with_mutex { mut out => out = ip.clone() }
+                } catch {
+                    err => std.sys.Stdio.eprintln("peer_ip test accept failed: $err"),
                 }
             }
-            let client_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port), .None)?) } catch { _ => .None }
-            let _ = std.tasks.Task.join_ok(move srv)
-            match move client_opt {
-                .Some(client) => std.sys.Net.close_quiet(move client),
-                .None => {},
+            let client_res = try std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port), .None)
+            std.tasks.Task.join_ok(move srv)
+            match move client_res {
+                .Ok(client) => std.sys.Net.close_quiet(move client),
+                .Err(io) => fail io,
             }
         }
 
@@ -432,7 +411,7 @@ test "native peer_ip resolves real TCP socket peer address" {
     }
 }
 
-priv layer EchoPeerExchange(rt: Router, peers: PeerTracker): http.Exchange needs { std.sys.Clock, gantry.native.Native } {
+priv layer EchoPeerExchange(rt: Router, peers: PeerTracker): http.Exchange needs { std.sys.Clock, std.sys.Stdio, gantry.native.Native } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         rt.register_exchange_routes(mut b, [])?
     }
@@ -470,35 +449,48 @@ test "PeerTracker populates real peer IP inside HTTP Exchange and respects TRUST
                     defer std.sync.Shared.release_mutex(move rb)
                     let h_stop = handle.share()
                     defer h_stop.release()
-                    let conn_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port), .None)?) } catch { _ => .None }
-                    match move conn_opt {
-                        .Some(conn) => {
-                            defer std.sys.Net.close_quiet(move conn)
-                            let req_raw = "GET /ip HTTP/1.1\r\nHost: 127.0.0.1\r\nCF-Connecting-IP: 8.8.8.8\r\nConnection: close\r\n\r\n"
-                            let _ = try { std.sys.Net.send(conn, std.bytes.of_str(req_raw))?; true } catch { _ => false }
-                            let acc = std.bytes.Bytes.new()
-                            for _ in 0..8 {
-                                let buf = std.bytes.Bytes.new()
-                                let n = try { std.sys.Net.recv_upto(conn, mut buf, 4096u64)? } catch { _ => 0u64 }
-                                if n == 0u64 { break }
-                                acc.push_bytes(buf.view_of())
-                            }
-                            let s = acc.to_str() ?? ""
-                            rb.with_mutex { mut out => out = s.clone() }
+                    try {
+                        let conn = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port), .None)?
+                        defer std.sys.Net.close_quiet(move conn)
+                        let req_raw = "GET /ip HTTP/1.1\r\nHost: 127.0.0.1\r\nCF-Connecting-IP: 8.8.8.8\r\nConnection: close\r\n\r\n"
+                        std.sys.Net.send(conn, std.bytes.of_str(req_raw))?
+                        let acc = std.bytes.Bytes.new()
+                        for _ in 0..8 {
+                            let buf = std.bytes.Bytes.new()
+                            let n = std.sys.Net.recv_upto(conn, mut buf, 4096u64)?
+                            if n == 0u64 { break }
+                            acc.push_bytes(buf.view_of())
                         }
-                        .None => {}
+                        let s = acc.to_str()?
+                        rb.with_mutex { mut out => out = s.clone() }
+                    } catch {
+                        std.sys.IoError { path, kind } => std.sys.Stdio.eprintln("peer tracker test client io failed: $kind ($path)"),
+                        std.Malformed { .. } => std.sys.Stdio.eprintln("peer tracker test client malformed utf-8"),
                     }
                     h_stop.shutdown()
                 }
-                let _ = try {
+                let srv_ok = try {
                     provide { EchoPeerExchange(rt, peers), http.Ticker.None, http.WorkerLane.None } {
                         run_bound_with_peers(move srv, peers)?
                     }
                     true
                 } catch {
-                    _ => false,
+                    std.sys.IoError { path, kind } => {
+                        std.sys.Stdio.eprintln("peer tracker test server io failed: $kind ($path)")
+                        false
+                    }
+                    http.RouteConflict.Duplicate { .. }
+                    | http.RouteConflict.AmbiguousParam { .. }
+                    | http.RouteConflict.AmbiguousAffix { .. }
+                    | http.RouteConflict.DuplicateRouteId { .. }
+                    | http.RouteConflict.InvalidPattern { .. }
+                    | http.RouteConflict.BacktrackLimitExceeded { .. } => {
+                        std.sys.Stdio.eprintln("peer tracker test server route conflict")
+                        false
+                    }
                 }
-                let _ = std.tasks.Task.join_ok(move t_cli)
+                std.tasks.Task.join_ok(move t_cli)
+                assert srv_ok
             }
         }
         let reply = reply_box.with_mutex { mut s => s.clone() }

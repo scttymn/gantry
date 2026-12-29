@@ -150,7 +150,10 @@ pub fn Hub.subscribe_conn(
 ) -> Vec<str> needs { http.SseHub, gantry.native.Native } fails { Error } {
     let streams = h.verify_streams(signed_param)?
     for name in streams {
-        let _ = http.SseHub.subscribe(conn, name)
+        if !http.SseHub.subscribe(conn, name) {
+            http.SseHub.unsubscribe_all(conn)
+            fail Error.HubClosed
+        }
     }
     streams
 }
@@ -188,7 +191,7 @@ pub fn Hub.open_stream(
         let _ = h.subscribe_conn(conn, signed)?
         true
     } catch {
-        _ => false,
+        Error.NotSigned | Error.HubClosed => false,
     }
     if !ok {
         return http.Outcome.Reply(http.Response.text(403u16, "Forbidden"))

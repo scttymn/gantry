@@ -15,17 +15,15 @@ test "live hub signs streams, rejects unsigned requests, and broadcasts turbo ss
         let sub_id = hub.subscribe(signed)?
         assert hub.subscriber_count() == 1
 
-        // Unsigned or tampered stream rejected
         let bad = try {
             let _ = hub.subscribe("tampered--sig")?
             false
         } catch {
             Error.NotSigned => true,
-            _ => false,
+            other => fail other,
         }
         assert bad
 
-        // Broadcast Turbo action and refresh
         let item = html.build { mut b => b.element("div", [], "New post") }
         assert hub.broadcast("posts:1", [gantry.turbo.append("posts", move item)]) == 1
         assert hub.broadcast("other:9", [gantry.turbo.remove("x")]) == 0

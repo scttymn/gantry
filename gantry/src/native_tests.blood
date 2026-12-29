@@ -2,16 +2,13 @@ namespace gantry.native
 
 test "native sha256 hmac ct_eq and random" {
     provide { Sys, Native.Live } {
-        // RFC / NIST SHA-256("abc") = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
         let h = Native.sha256(std.bytes.of_str("abc"))
         assert std.enc.hex_32(h) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 
-        // Empty input SHA-256
         let empty: [u8] = []
         let h0 = Native.sha256(empty)
         assert std.enc.hex_32(h0) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
-        // RFC 4231 Test Case 2: HMAC-SHA256(key="Jefe", data="what do ya want for nothing?")
         let mac = Native.hmac_sha256(std.bytes.of_str("Jefe"), std.bytes.of_str("what do ya want for nothing?"))
         assert std.enc.hex_32(mac) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
 
@@ -37,11 +34,9 @@ test "native argon2id and bcrypt verify" {
         assert Native.ct_eq(d1, d2)
         assert !Native.ct_eq(d1, d3)
 
-        // Classic OpenBSD vector: "$2a$06$DCq7YPn5Rq63x1Lad4cll.TV4S6ytwfsfvkgY8jIucDrjc8deX1s." -> password "" (empty)
         let vec_empty = r"$2a$06$DCq7YPn5Rq63x1Lad4cll.TV4S6ytwfsfvkgY8jIucDrjc8deX1s."
         assert Native.bcrypt_verify(std.bytes.of_str(""), std.bytes.of_str(vec_empty))
         assert !Native.bcrypt_verify(std.bytes.of_str("wrong"), std.bytes.of_str(vec_empty))
-        // Classic OpenBSD vector: "$2a$06$m0CrhHm10qJ3lXRY.5zDGO3rS2KdeeWLuGmsfGlMfOxih58VYVfxe" -> password "a"
         let vec_a = r"$2a$06$m0CrhHm10qJ3lXRY.5zDGO3rS2KdeeWLuGmsfGlMfOxih58VYVfxe"
         assert Native.bcrypt_verify(std.bytes.of_str("a"), std.bytes.of_str(vec_a))
         assert !Native.bcrypt_verify(std.bytes.of_str("b"), std.bytes.of_str(vec_a))
@@ -60,7 +55,6 @@ test "native aes256gcm roundtrip and tamper rejection" {
         let opened = Native.aes256gcm_open(key, nonce, aad, sealed)?
         assert Native.ct_eq(opened, plain)
 
-        // Flip a byte -> must fail authentication
         let tampered = sealed.clone()
         tampered[0] = tampered[0] ^ 0x01u8
         let failed = try {
@@ -68,7 +62,7 @@ test "native aes256gcm roundtrip and tamper rejection" {
             false
         } catch {
             Error.AuthFailed => true,
-            _ => false,
+            other => fail other,
         }
         assert failed
     }
@@ -89,13 +83,11 @@ test "native lossy webp and avif encoding" {
         }
         let webp = Native.webp_encode_rgba(rgba, w, h, 80u32)?
         assert webp.len() > 20u64
-        // RIFF....WEBP
         assert webp[0] == 'R' && webp[1] == 'I' && webp[2] == 'F' && webp[3] == 'F'
         assert webp[8] == 'W' && webp[9] == 'E' && webp[10] == 'B' && webp[11] == 'P'
 
         let avif = Native.avif_encode_rgba(rgba, w, h, 50u32, 8u32)?
         assert avif.len() > 20u64
-        // ISO BMFF ftyp box at bytes 4..8
         assert avif[4] == 'f' && avif[5] == 't' && avif[6] == 'y' && avif[7] == 'p'
     }
 }
@@ -130,6 +122,7 @@ test "curl client performs live HTTP GET and POST requests with headers and erro
         std.sys.Net.Live,
         std.sys.Poll.Live,
         std.sys.Clock.Live,
+        std.sys.SystemStdio,
         http.SseHub.None,
         http.WorkerLane.None,
         http.PipeLane.None,
@@ -157,7 +150,18 @@ test "curl client performs live HTTP GET and POST requests with headers and erro
                         && r2.status == 201u16
                         && r2.text()? == "echo:hello-curl"
                 } catch {
-                    _ => false,
+                    http.InvalidHeader.EmptyName
+                    | http.InvalidHeader.BadNameByte { .. }
+                    | http.InvalidHeader.BadValueByte { .. }
+                    | http.InvalidHeader.EmptyBearerToken => {
+                        std.sys.Stdio.eprintln("curl client test invalid header")
+                        false
+                    }
+                    http.ClientError.Request { url, .. }
+                    | http.ClientError.Response { url, .. } => {
+                        std.sys.Stdio.eprintln("curl client test http error: $url")
+                        false
+                    }
                 }
                 h_cli.shutdown()
                 ok
@@ -175,13 +179,12 @@ test "curl client performs live HTTP GET and POST requests with headers and erro
         assert srv_ok
         assert cli_ok
 
-        // Invalid scheme refused (only http,https allowed)
         let blocked = try {
             let _ = http.Client.execute(http.ClientRequest.get("file:///etc/passwd"))?
             false
         } catch {
             http.ClientError.Request { .. } => true,
-            _ => false,
+            other => fail other,
         }
         assert blocked
     }

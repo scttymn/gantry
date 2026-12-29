@@ -33,11 +33,9 @@ test "cli scaffold_app writes complete houston + blood gantry app layout in memf
         let df = std.sys.Fs.read_text("/apps/shop/Dockerfile")?
         assert df.contains("bin/gantry") && df.contains("watch")
 
-        // parse_package_meta discovers name & entry
         let meta = parse_package_meta("/apps/shop")
         assert meta == .Some(AppMeta { name: "shop", entry: "shop.main" })
 
-        // Generated app passes Gantry Strict with 0 violations!
         let check_rep = gantry.devcheck.check_dir("/apps/shop")
         assert !check_rep.strict_failed()
     }
@@ -77,10 +75,17 @@ test "cli generators write migrations, resources, auth, storage, api-tokens, fea
         let hook = install_hooks("/proj")?
         assert std.sys.Fs.exists(hook)?
 
-        // tree_fingerprint detects file changes cleanly
         let fp1 = tree_fingerprint("/proj")
         std.sys.write_text("/proj/src/extra.blood", "namespace x\n")?
         let fp2 = tree_fingerprint("/proj")
         assert fp1 != fp2
+    }
+}
+
+test "gantry strict check reports zero violations for gantry-blood" {
+    provide { std.sys.SystemFs } {
+        let rep = gantry.devcheck.check_dir(".")
+        assert !rep.strict_failed()
+        assert rep.violations == 0u64
     }
 }

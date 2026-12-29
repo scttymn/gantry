@@ -25,11 +25,10 @@ priv fn extract_6_digit(text: str) -> str {
 }
 
 test "password auth, hashed sessions, idle expiry, binding, and reset tokens" {
-    provide { std.sys.Clock.Test, gantry.native.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.SystemStdio, gantry.native.Live, sql.sqlite.Memory } {
         let _ = gantry.db.migrate(migrations(), "gantry_auth_migrations")?
         let cfg = HashConfig.fast_test()
 
-        // Create user and sign in (email/password stored in auth_identities, not users)
         let user = create_user("Alice@Example.com", "correct-horse-battery-staple", "correct-horse-battery-staple", cfg)?
         assert user.email_address == "alice@example.com"
         assert user.password_digest.starts_with("$$argon2id$$v=19$$")
@@ -38,21 +37,17 @@ test "password auth, hashed sessions, idle expiry, binding, and reset tokens" {
         let signed = sign_in_with_password("alice@example.com", "correct-horse-battery-staple", "127.0.0.1", "Browser", "net:a", cfg)?
         assert signed.token.starts_with("ses_")
 
-        // Authenticate works with matching binding, fails with mismatched binding
         let ok = authenticate(signed.token, "net:a")?
         assert ok.is_some()
         assert authenticate(signed.token, "net:b")?.is_none()
 
-        // RenewSession rotates token and invalidates old token
         let renewed = renew_session(signed.session)?
         assert authenticate(signed.token, "net:a")?.is_none()
         assert authenticate(renewed, "net:a")?.is_some()
 
-        // Idle expiry deletes session
         std.sys.Clock.Test.advance(std.time.seconds(DEFAULT_IDLE_SECS + 10))
         assert authenticate(renewed, "net:a")?.is_none()
 
-        // Signed reset token verifies within validity and expires after 15 min
         let signer = gantry.sign.Signer.from_str("0123456789abcdef0123456789abcdef")?
         let rtok = reset_token(signer, user)
         assert verify_reset_token(signer, rtok)?.id == user.id
@@ -62,25 +57,23 @@ test "password auth, hashed sessions, idle expiry, binding, and reset tokens" {
             false
         } catch {
             Error.ExpiredToken => true,
-            _ => false,
+            other => fail other,
         }
         assert expired
     }
 }
 
 test "auth_identities separates emails/passwords from users and enforces email verification" {
-    provide { std.sys.Clock.Test, gantry.native.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.SystemStdio, gantry.native.Live, sql.sqlite.Memory } {
         let _ = gantry.db.migrate(migrations(), "gantry_auth_migrations")?
         let cfg = HashConfig.fast_test()
 
-        // auth_identities table exists and users table does not hold email_address
         let tbls = gantry.db.query_rows(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'auth_identities'",
             [],
         )?
         assert !tbls.items.is_empty()
 
-        // Insert a user with an UNVERIFIED email identity -> password login MUST fail
         let _ = gantry.db.exec("INSERT INTO users (created_at, updated_at) VALUES (100, 100)", [])?
         let urows = gantry.db.query_rows("SELECT MAX(id) FROM users", [])?
         let uid = urows.items[0].vals[0].as_i64() ?? 0
@@ -92,17 +85,16 @@ test "auth_identities separates emails/passwords from users and enforces email v
             false
         } catch {
             Error.InvalidCredentials => true,
-            _ => false,
+            other => fail other,
         }
         assert blocked
     }
 }
 
 test "migrate_legacy_identities moves existing users without losing accounts" {
-    provide { std.sys.Clock.Test, gantry.native.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.SystemStdio, gantry.native.Live, sql.sqlite.Memory } {
         let cfg = HashConfig.fast_test()
         let digest = hash_password("legacy-account-password-123", cfg)?
-        // Simulate a legacy Foothold/Gantry DB where emails lived on users
         let _ = gantry.db.exec(
             "CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, email_address TEXT UNIQUE, password_digest TEXT, callsign TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
             [],
@@ -121,18 +113,16 @@ test "migrate_legacy_identities moves existing users without losing accounts" {
         let .Some(found) = find_user_by_email("veteran@example.com")? else { assert false; return }
         assert found.email_address == "veteran@example.com"
         assert found.verified_at > 0
-        // Legacy nullable columns on users were cleared
         let raw = gantry.db.query_rows("SELECT COALESCE(email_address, ''), callsign FROM users WHERE id = $1", [sql.Val.Int(found.id)])?
         assert gantry.db.val_str(raw.items[0].vals[0]) == ""
         assert gantry.db.val_str(raw.items[0].vals[1]) == "OldPlayer"
-        // Password sign-in still works seamlessly
         let signed = sign_in_with_password("veteran@example.com", "legacy-account-password-123", "10.0.0.2", "Test", "", cfg)?
         assert signed.user.id == found.id
     }
 }
 
 test "passwordless email codes enforce cooldown, per-email, per-ip, anti-cancellation, and 5-attempt lockout" {
-    provide { std.sys.Clock.Test, gantry.native.Live, sql.sqlite.Memory, gantry.mail.Mailer.DbInbox } {
+    provide { std.sys.Clock.Test, std.sys.SystemStdio, gantry.native.Live, sql.sqlite.Memory, gantry.mail.Mailer.DbInbox } {
         let _ = gantry.db.migrate(migrations(), "gantry_auth_migrations")?
         std.sys.Clock.Test.advance(std.time.seconds(10_000))
         let key = derive_code_key("", std.bytes.of_str("0123456789abcdef0123456789abcdef"))
@@ -143,28 +133,24 @@ test "passwordless email codes enforce cooldown, per-email, per-ip, anti-cancell
             daily_limit: 500,
         }
 
-        // 1. Victim requests a login code from IP 1.1.1.1
         let ch1 = request_login_code(cfg, "victim@example.com", "1.1.1.1")?
         let inbox1 = gantry.mail.inbox_messages()?
         assert inbox1.len() == 1
         let code1 = extract_6_digit(inbox1[0].message.text)
         assert code1.len() == 6
 
-        // 2. Immediate 2nd request from a stranger (IP 2.2.2.2) hits 60s per-email cooldown
         let hit_cooldown = try {
             let _ = request_login_code(cfg, "victim@example.com", "2.2.2.2")?
             false
         } catch {
             Error.RateLimited { retry_after_secs } => retry_after_secs >= 1 && retry_after_secs <= 60,
-            _ => false,
+            other => fail other,
         }
         assert hit_cooldown
 
-        // 3. Even 61s later, a stranger requesting a code MUST NOT cancel victim's pending ch1/code1!
         std.sys.Clock.Test.advance(std.time.seconds(61))
         let ch2 = request_login_code(cfg, "victim@example.com", "2.2.2.2")?
         assert ch2 != ch1
-        // 3rd request after another 61s succeeds (3/15m max), 4th fails with RateLimited!
         std.sys.Clock.Test.advance(std.time.seconds(61))
         let _ch3 = request_login_code(cfg, "victim@example.com", "2.2.2.2")?
         std.sys.Clock.Test.advance(std.time.seconds(61))
@@ -173,26 +159,23 @@ test "passwordless email codes enforce cooldown, per-email, per-ip, anti-cancell
             false
         } catch {
             Error.RateLimited { retry_after_secs } => retry_after_secs > 0,
-            _ => false,
+            other => fail other,
         }
         assert hit_email_cap
 
-        // Victim's ORIGINAL code1 with ch1 STILL verifies and signs them in!
         let user = verify_login_code(cfg, ch1, code1, "1.1.1.1")?
         assert user.email_address == "victim@example.com"
         assert user.verified_at > 0
 
-        // Cannot reuse ch1/code1
         let reused = try {
             let _ = verify_login_code(cfg, ch1, code1, "1.1.1.1")?
             false
         } catch {
             Error.InvalidCredentials => true,
-            _ => false,
+            other => fail other,
         }
         assert reused
 
-        // 4. 5 wrong attempts exhaust ch2 so even the real code2 fails afterwards
         let inbox_all = gantry.mail.inbox_messages()?
         let code2 = extract_6_digit(inbox_all[1].message.text)
         let wrong = if code2 == "000000" { "111111" } else { "000000" }
@@ -202,7 +185,7 @@ test "passwordless email codes enforce cooldown, per-email, per-ip, anti-cancell
                 false
             } catch {
                 Error.InvalidCredentials => true,
-                _ => false,
+                other => fail other,
             }
             assert bad
         }
@@ -211,7 +194,7 @@ test "passwordless email codes enforce cooldown, per-email, per-ip, anti-cancell
             false
         } catch {
             Error.TooManyAttempts => true,
-            _ => false,
+            other => fail other,
         }
         assert locked
         let after_lock = try {
@@ -219,11 +202,10 @@ test "passwordless email codes enforce cooldown, per-email, per-ip, anti-cancell
             false
         } catch {
             Error.InvalidCredentials => true,
-            _ => false,
+            other => fail other,
         }
         assert after_lock
 
-        // 5. Per-IP limit blocks after 20 requests across different emails in 15m
         for i in 0..20 {
             let _ = request_login_code(cfg, "spammer$i@example.com", "9.9.9.9")?
         }
@@ -232,14 +214,14 @@ test "passwordless email codes enforce cooldown, per-email, per-ip, anti-cancell
             false
         } catch {
             Error.RateLimited { retry_after_secs } => retry_after_secs > 0,
-            _ => false,
+            other => fail other,
         }
         assert ip_limited
     }
 }
 
 test "email delivery failure cleans up pending code and fails DeliveryFailed" {
-    provide { std.sys.Clock.Test, gantry.native.Live, sql.sqlite.Memory, gantry.mail.Mailer.Disabled } {
+    provide { std.sys.Clock.Test, std.sys.SystemStdio, gantry.native.Live, sql.sqlite.Memory, gantry.mail.Mailer.Disabled } {
         let _ = gantry.db.migrate(migrations(), "gantry_auth_migrations")?
         std.sys.Clock.Test.advance(std.time.seconds(10_000))
         let key = derive_code_key("", std.bytes.of_str("0123456789abcdef0123456789abcdef"))
@@ -250,7 +232,7 @@ test "email delivery failure cleans up pending code and fails DeliveryFailed" {
             false
         } catch {
             Error.DeliveryFailed => true,
-            _ => false,
+            other => fail other,
         }
         assert failed
         let rows = gantry.db.query_rows("SELECT COUNT(*) FROM auth_login_codes", [])?
@@ -259,7 +241,7 @@ test "email delivery failure cleans up pending code and fails DeliveryFailed" {
 }
 
 test "first-user setup, verified email change, social login, and api tokens" {
-    provide { std.sys.Clock.Test, gantry.native.Live, sql.sqlite.Memory, gantry.mail.Mailer.DbInbox } {
+    provide { std.sys.Clock.Test, std.sys.SystemStdio, gantry.native.Live, sql.sqlite.Memory, gantry.mail.Mailer.DbInbox } {
         let _ = gantry.db.migrate(migrations(), "gantry_auth_migrations")?
         std.sys.Clock.Test.advance(std.time.seconds(10_000))
         let cfg = HashConfig.fast_test()
@@ -269,7 +251,6 @@ test "first-user setup, verified email change, social login, and api tokens" {
             signup: true,
         }
 
-        // First-user setup succeeds once and refuses a second time
         assert needs_setup()?
         let admin = setup_first_user("admin@example.com", "super-strong-password", "super-strong-password", cfg)?
         assert !needs_setup()?
@@ -278,15 +259,13 @@ test "first-user setup, verified email change, social login, and api tokens" {
             false
         } catch {
             Error.SetupAlreadyDone => true,
-            _ => false,
+            other => fail other,
         }
         assert second
 
-        // Start two sessions so we can verify email change revokes the other device
         let (s1, tok1) = create_session(admin.id, "1.1.1.1")?
         let (_s2, tok2) = create_session(admin.id, "2.2.2.2")?
 
-        // Verified email change does NOT update email until code is confirmed
         let ch = request_email_change(code_cfg, admin.id, "owner@example.com", "1.1.1.1")?
         assert find_user_by_email("owner@example.com")?.is_none()
         assert find_user_by_email("admin@example.com")?.is_some()
@@ -297,14 +276,11 @@ test "first-user setup, verified email change, social login, and api tokens" {
         assert updated.email_address == "owner@example.com"
         assert find_user_by_email("owner@example.com")?.is_some()
         assert find_user_by_email("admin@example.com")?.is_none()
-        // Other device session was revoked, current session stays live
         assert authenticate(tok1)?.is_some()
         assert authenticate(tok2)?.is_none()
-        // Old address received security notice
         let msgs2 = gantry.mail.inbox_messages()?
         assert msgs2[0].message.to == "admin@example.com"
 
-        // Social login: refuses unverified email, links verified email to existing user
         let signer = gantry.sign.Signer.from_str("0123456789abcdef0123456789abcdef")?
         let st = oauth_state(signer, "google", "/dashboard")
         assert verify_oauth_state(signer, "google", st)? == "/dashboard"
@@ -314,14 +290,13 @@ test "first-user setup, verified email change, social login, and api tokens" {
             false
         } catch {
             Error.UnverifiedEmail => true,
-            _ => false,
+            other => fail other,
         }
         assert unverified
 
         let linked = sign_in_social("google", "sub-1", "owner@example.com", true, false)?
         assert linked.user.id == admin.id
 
-        // API tokens: issue, authenticate, revoke
         let (tok_rec, raw_tok) = create_api_token(admin.id, "CI deploy")?
         assert raw_tok.starts_with("gnt_")
         let authed = authenticate_api_token(raw_tok)?
@@ -332,7 +307,7 @@ test "first-user setup, verified email change, social login, and api tokens" {
 }
 
 test "legacy go bcrypt user verifies and auto-upgrades to argon2id on login" {
-    provide { std.sys.Clock.Test, gantry.native.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Test, std.sys.SystemStdio, gantry.native.Live, sql.sqlite.Memory } {
         let _ = gantry.db.migrate(migrations(), "gantry_auth_migrations")?
         let cfg = HashConfig.fast_test()
         let legacy_bcrypt = r"$2a$06$m0CrhHm10qJ3lXRY.5zDGO3rS2KdeeWLuGmsfGlMfOxih58VYVfxe"
@@ -344,22 +319,19 @@ test "legacy go bcrypt user verifies and auto-upgrades to argon2id on login" {
         assert verify_password("a", legacy_bcrypt)
         assert !verify_password("wrong", legacy_bcrypt)
 
-        // Wrong password rejected without modifying row
         let rejected = try {
             let _ = sign_in_with_password("legacy@example.com", "wrong", "127.0.0.1", "Test", "", cfg)?
             false
         } catch {
             Error.InvalidCredentials => true,
-            _ => false,
+            other => fail other,
         }
         assert rejected
 
-        // Correct password signs in AND transparently upgrades stored hash to Argon2id in auth_identities
         let signed = sign_in_with_password("legacy@example.com", "a", "127.0.0.1", "Test", "", cfg)?
         assert signed.user.password_digest.starts_with("$$argon2id$$v=19$$")
         assert !needs_rehash(signed.user.password_digest)
 
-        // Re-fetching from DB confirms upgrade persisted and still verifies
         let .Some(reloaded) = find_user_by_email("legacy@example.com")? else { assert false; return }
         assert reloaded.password_digest.starts_with("$$argon2id$$v=19$$")
         assert verify_password("a", reloaded.password_digest)

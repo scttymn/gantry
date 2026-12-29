@@ -351,7 +351,11 @@ $pg_dep    ]
     std.sys.write_text(std.path.join(root, ".dockerignore"), ".git\n.env\n.gantry\n*.sqlite3*\n")?
     std.sys.write_text(std.path.join(root, ".gantry-check.json"), "{\"exceptions\":[]}\n")?
 
-    let secret = try { generate_secret()? } catch { std.os.Errno { .. } => "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" }
+    let secret = try {
+        generate_secret()?
+    } catch {
+        std.os.Errno { code } => fail std.sys.IoError { path: ".env", kind: std.sys.IoKind.Other { code } },
+    }
     std.sys.write_text(std.path.join(root, ".env"), "SECRET_KEY=$secret\n")?
 
     let config_src = """
@@ -419,7 +423,7 @@ pub fn build_app(cfg: Config) -> App needs { std.sys.Random, std.sys.Fs } {
     App { router: move rt, assets: move assets, site: gantry.meta.Site { name: "$name", url: cfg.site_url.clone() } }
 }
 
-pub fn handle_request(app: App, move req: http.Request, peer_ip: str, mut cache: gantry.web.PageCache) -> http.Response needs { std.sys.Clock, gantry.native.Native } {
+pub fn handle_request(app: App, move req: http.Request, peer_ip: str, mut cache: gantry.web.PageCache) -> http.Response needs { std.sys.Clock, std.sys.Stdio, gantry.native.Native } {
     app.router.dispatch(move req, peer_ip, .Some(1), mut cache) { id, mut ctx =>
         match id {
             ROUTE_HOME => {
@@ -459,7 +463,7 @@ priv fn drop_cache_lock(move m: std.sync.Mutex<gantry.web.PageCache>) {
     let _ = std.sync.Mutex.into_inner(move m)
 }
 
-priv layer AppServer(app: App): http.App needs { std.sys.Clock, gantry.native.Native } {
+priv layer AppServer(app: App): http.App needs { std.sys.Clock, std.sys.Stdio, gantry.native.Native } {
     let cache_lock: std.sync.Mutex<gantry.web.PageCache> = new_cache_lock()
     defer drop_cache_lock(move cache_lock)
 
@@ -502,7 +506,12 @@ pub fn main() -> u8 {
                     std.sys.Stdio.eprintln("$name: server I/O error ($${kind}: $${path})")
                     1u8
                 }
-                http.RouteConflict { .. } => {
+                http.RouteConflict.Duplicate { .. }
+                | http.RouteConflict.AmbiguousParam { .. }
+                | http.RouteConflict.AmbiguousAffix { .. }
+                | http.RouteConflict.DuplicateRouteId { .. }
+                | http.RouteConflict.InvalidPattern { .. }
+                | http.RouteConflict.BacktrackLimitExceeded { .. } => {
                     std.sys.Stdio.eprintln("$name: route conflict")
                     1u8
                 }
@@ -679,14 +688,21 @@ pub fn generate_api_tokens(root: str) -> Vec<str> needs { std.sys.Fs } fails { s
     let src = """
 namespace app.api_tokens
 
-pub fn require_bearer(ctx: gantry.web.Context) -> gantry.auth.User needs { sql.Db, std.sys.Clock } fails { gantry.web.Error } {
+pub fn require_bearer(ctx: gantry.web.Context) -> gantry.auth.User needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { gantry.web.Error } {
     let .Some(tok) = gantry.web.bearer_token(ctx.req) else {
         fail gantry.web.Error.Unauthorized
     }
     let found = try {
         gantry.auth.authenticate_api_token(tok)?
     } catch {
-        _ => fail gantry.web.Error.Unauthorized,
+        gantry.auth.Error.Db(err) => {
+            std.sys.Stdio.eprintln("api token authentication failed: $${err}")
+            fail gantry.web.Error.Internal { message: "authentication service unavailable" }
+        }
+        other => {
+            std.sys.Stdio.eprintln("api token authentication failed: $${other}")
+            fail gantry.web.Error.Unauthorized
+        }
     }
     let .Some(pair) = found else {
         fail gantry.web.Error.Unauthorized
@@ -703,7 +719,11 @@ pub fn generate_features_from_routes(root: str, routes: [gantry.web.RouteInfo]) 
     let existing = try {
         gantry.testkit.load_features(path)?
     } catch {
-        _ => [],
+        gantry.testkit.Error.Io(std.sys.IoError { kind: std.sys.IoKind.NotFound, .. }) => [],
+        gantry.testkit.Error.Io(io) => fail io,
+        gantry.testkit.Error.InvalidYaml { .. }
+        | gantry.testkit.Error.InvalidFeature { .. }
+        | gantry.testkit.Error.MigrationFailed(_) => fail std.sys.IoError { path: path.clone(), kind: std.sys.IoKind.Invalid },
     }
     let unmapped = gantry.testkit.unmapped_routes(routes, existing)
     if unmapped.is_empty() {
@@ -712,7 +732,9 @@ pub fn generate_features_from_routes(root: str, routes: [gantry.web.RouteInfo]) 
     let base = try {
         std.sys.Fs.read_text(path)?
     } catch {
-        std.sys.IoError { .. } | Malformed { .. } => "features:\n",
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => "features:\n",
+        Malformed { .. } => fail std.sys.IoError { path: path.clone(), kind: std.sys.IoKind.Invalid },
+        io => fail io,
     }
     let b = std.bytes.Bytes.new()
     b.push_str(base)
@@ -724,7 +746,12 @@ pub fn generate_features_from_routes(root: str, routes: [gantry.web.RouteInfo]) 
         b.push_str("  - name: route_$slug\n    routes: [\"$u\"]\n    role: public\n")
     }
     std.sys.Fs.make_dir_all(std.path.join(root, "test"))?
-    std.sys.write_text(path, b.to_str() ?? base)?
+    let content = try {
+        b.to_str()?
+    } catch {
+        Malformed { .. } => fail std.sys.IoError { path: path.clone(), kind: std.sys.IoKind.Invalid },
+    }
+    std.sys.write_text(path, content)?
     "added ${unmapped.len()} unmapped route(s) to test/features.yaml"
 }
 

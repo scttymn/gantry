@@ -162,8 +162,12 @@ priv fn run_generate(root: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.S
                     timeout_ns: 0u64,
                 })?
             } catch {
-                _ => {
-                    std.sys.Stdio.eprintln("gantry g features: failed to run app --routes")
+                std.sys.IoError { path, kind } => {
+                    std.sys.Stdio.eprintln("gantry g features: failed to run app --routes ($kind: $path)")
+                    return 1u8
+                }
+                std.sys.Nonzero { output } => {
+                    std.sys.Stdio.eprintln("gantry g features: app --routes exited nonzero (${output.status})")
                     return 1u8
                 }
             }
@@ -224,7 +228,10 @@ pub fn run(
                 let k = gantry.crypt.new_key()?
                 write_out_status("$k\n")
             } catch {
-                _ => 1u8,
+                err => {
+                    std.sys.Stdio.eprintln("gantry key: failed to generate key: $err")
+                    1u8
+                }
             }
         }
         "check" => run_check(root, rest),
@@ -259,11 +266,15 @@ pub fn run(
             }
             try {
                 let created = scaffold_app(name, dir, postgres)?
-                let _ = run_inherited("chmod", ["+x", std.path.join(created, "bin/gantry"), std.path.join(created, ".githooks/pre-push")])
+                let chmod_rc = run_inherited("chmod", ["+x", std.path.join(created, "bin/gantry"), std.path.join(created, ".githooks/pre-push")])
+                if chmod_rc != 0u8 {
+                    std.sys.Stdio.eprintln("gantry new: chmod +x failed with status $chmod_rc")
+                    return chmod_rc
+                }
                 write_out_status("created $name in $created\n")
             } catch {
-                std.sys.IoError { .. } => {
-                    std.sys.Stdio.eprintln("gantry new: failed to write app files")
+                err => {
+                    std.sys.Stdio.eprintln("gantry new: failed to write app files: $err")
                     1u8
                 }
             }
@@ -275,11 +286,22 @@ pub fn run(
             }
             try {
                 let hook = install_hooks(root)?
-                let _ = run_inherited("chmod", ["+x", hook.clone()])
-                let _ = run_inherited("git", ["config", "core.hooksPath", ".githooks"], root)
+                let chmod_rc = run_inherited("chmod", ["+x", hook.clone()])
+                if chmod_rc != 0u8 {
+                    std.sys.Stdio.eprintln("gantry hooks install: chmod +x failed with status $chmod_rc")
+                    return chmod_rc
+                }
+                let git_rc = run_inherited("git", ["config", "core.hooksPath", ".githooks"], root)
+                if git_rc != 0u8 {
+                    std.sys.Stdio.eprintln("gantry hooks install: git config core.hooksPath failed with status $git_rc")
+                    return git_rc
+                }
                 write_out_status("installed pre-push hook at $hook\n")
             } catch {
-                std.sys.IoError { .. } => 1u8,
+                err => {
+                    std.sys.Stdio.eprintln("gantry hooks install: failed: $err")
+                    1u8
+                }
             }
         }
         "dev" => run_dev(root, rest),
@@ -308,6 +330,10 @@ pub fn run(
             run_inherited("blood", ["run", meta.entry, "--", "--routes"], root)
         }
         "test" => {
+            let check_rc = run_check(root, ["--strict"])
+            if check_rc != 0u8 {
+                return check_rc
+            }
             let local = false
             let pass: Vec<str> = []
             for a in rest {

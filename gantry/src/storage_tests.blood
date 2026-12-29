@@ -12,11 +12,10 @@ priv fn sample_png(w: u32, h: u32) -> Vec<u8> {
 }
 
 test "storage attaches image blobs in rails disk layout, serves webp variants and attachment downloads" {
-    provide { std.sys.Clock.Test, std.sys.MemFs, sql.sqlite.Memory, gantry.native.Live } {
+    provide { std.sys.Clock.Test, std.sys.SystemStdio, std.sys.MemFs, sql.sqlite.Memory, gantry.native.Live } {
         let _ = gantry.db.migrate(migrations(), "gantry_storage_migrations")?
         let st = Store.new("/data/storage", "/storage/")
 
-        // Attach a 320x200 PNG to Post #1
         let png = sample_png(320u32, 200u32)
         let ref1 = Ref { record_type: "Post", record_id: 1, name: "photo" }
         let blob = st.attach(ref1, UploadFile { filename: "cover.png", data: png })?
@@ -24,11 +23,9 @@ test "storage attaches image blobs in rails disk layout, serves webp variants an
         assert blob.width == 320u32 && blob.height == 200u32
         assert std.sys.Fs.exists(st.disk_path(blob.key))?
 
-        // Find returns the attached blob
         let found = st.find(ref1)?
         assert found is .Some(b) && b.key == blob.key
 
-        // Serve resized WebP and AVIF variants
         let var_path = "/storage/${blob.key}/w160.webp"
         let req = gantry.web.test_request("GET", var_path)?
         let .Some(resp) = st.serve(req, var_path) else { assert false; return }
@@ -43,11 +40,9 @@ test "storage attaches image blobs in rails disk layout, serves webp variants an
         assert avif_resp.content_type == "image/avif"
         assert (avif_resp.header("Cache-Control") ?? "").contains("immutable")
 
-        // Responsive <picture> tag offers AVIF + WebP
         let tag = st.img(blob, gantry.images.ImgOptions { alt: "Cover" }).into_str()
         assert tag.contains("<picture>") && tag.contains("image/avif") && tag.contains("image/webp") && tag.contains(blob.key)
 
-        // Attach non-image PDF -> served safely with Content-Disposition: attachment
         let ref_doc = Ref { record_type: "Post", record_id: 1, name: "attachment" }
         let doc_blob = st.attach(ref_doc, UploadFile {
             filename: "report.pdf",
@@ -60,7 +55,6 @@ test "storage attaches image blobs in rails disk layout, serves webp variants an
         assert dl_resp.status == 200u16
         assert dl_resp.header("Content-Disposition") == .Some("attachment; filename=\"report.pdf\"")
 
-        // Detach and purge cleans disk file
         st.detach(ref_doc)?
         assert st.find(ref_doc)?.is_none()
         st.purge(doc_blob.id)?

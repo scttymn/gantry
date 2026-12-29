@@ -29,7 +29,7 @@ priv fn dispatch_test(
     app: App,
     move req: http.Request,
     mut cache: gantry.web.PageCache,
-) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, gantry.native.Native, http.Client, gantry.mail.Mailer } {
+) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, gantry.native.Native, http.Client, gantry.mail.Mailer } {
     handle_request(app, move req, "127.0.0.1", mut cache)
 }
 
@@ -55,7 +55,7 @@ priv fn setup_mem_assets() needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.write("/assets/public/og-image.jpg", tiny_png_bytes())?
 }
 
-priv fn make_test_app() -> App needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, gantry.native.Native } fails { gantry.db.Error, std.sys.IoError, gantry.sign.Error } {
+priv fn make_test_app() -> App needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, gantry.native.Native } fails { gantry.db.Error, gantry.auth.Error, std.sys.IoError, gantry.sign.Error } {
     setup_mem_assets()?
     migrate_all()?
     let cfg = Config {
@@ -98,7 +98,7 @@ priv fn cookie_header_from(resp: http.Response) -> str {
     std.text.join(parts, "; ")
 }
 
-priv fn login_as_admin(app: App, mut cache: gantry.web.PageCache) -> str needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, gantry.native.Native, http.Client, gantry.mail.Mailer } fails { http.Rejected, gantry.auth.Error } {
+priv fn login_as_admin(app: App, mut cache: gantry.web.PageCache) -> str needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, gantry.native.Native, http.Client, gantry.mail.Mailer } fails { http.Rejected, gantry.auth.Error } {
     let _ = gantry.auth.create_user("admin@valleybuiltcrossfit.localhost", "ValleyBuilt2026!", "ValleyBuilt2026!", app.hash_cfg)?
     let req = form_req("POST", "/login", [
         ("email_address", "admin@valleybuiltcrossfit.localhost"),
@@ -111,7 +111,7 @@ priv fn login_as_admin(app: App, mut cache: gantry.web.PageCache) -> str needs {
 }
 
 test "migrations roundtrip up down up and seed content is idempotent" {
-    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, sql.sqlite.Memory, gantry.native.Live } {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.SystemStdio, std.sys.MemFs, sql.sqlite.Memory, gantry.native.Live } {
         let m = app_migrations()
         gantry.testkit.test_migrations(m)?
         let store = gantry.storage.Store.new("/storage", "/photos/")
@@ -204,6 +204,7 @@ test "public pages, JSON-LD, page cache Vary HX-Request, dynamic favicon, manife
     provide {
         std.sys.Clock.Test,
         std.sys.Random.Fixed,
+        std.sys.SystemStdio,
         gantry.native.Live,
         std.sys.MemFs,
         sql.sqlite.Memory,
@@ -296,6 +297,7 @@ test "PushPress schedule refresh, BTWB WOD sync, and Behold Instagram sync via s
     provide {
         std.sys.Clock.Test,
         std.sys.Random.Fixed,
+        std.sys.SystemStdio,
         gantry.native.Live,
         std.sys.MemFs,
         sql.sqlite.Memory,
@@ -381,7 +383,7 @@ test "PushPress schedule refresh, BTWB WOD sync, and Behold Instagram sync via s
         assert hb.contains("Saturday partner WOD!")
         assert hb.contains("https://www.instagram.com/p/abc/")
 
-        disconnect_instagram(app.photos)
+        disconnect_instagram(app.photos)?
         assert list_instagram_posts()?.is_empty()
     }
 }
@@ -390,6 +392,7 @@ test "admin auth guard, full CMS CRUD, multipart photo upload and serving, site 
     provide {
         std.sys.Clock.Test,
         std.sys.Random.Fixed,
+        std.sys.SystemStdio,
         gantry.native.Live,
         std.sys.MemFs,
         sql.sqlite.Memory,
@@ -494,6 +497,7 @@ test "features.yaml matches all routes and passes gantry.testkit.verify_features
     provide {
         std.sys.Clock.Test,
         std.sys.Random.Fixed,
+        std.sys.SystemStdio,
         gantry.native.Live,
         std.sys.MemFs,
         sql.sqlite.Memory,
@@ -511,10 +515,53 @@ test "features.yaml matches all routes and passes gantry.testkit.verify_features
             if inm is .Some(etag) {
                 hdrs.push(("If-None-Match", etag.clone()))
             }
-            let req = try { gantry.web.test_request("GET", path, hdrs)? } catch { _ => return http.Response.text(500u16, "bad req") }
+            let req = try {
+                gantry.web.test_request("GET", path, hdrs)?
+            } catch {
+                rej => {
+                    std.sys.Stdio.eprintln("vbc test request rejected: $rej")
+                    return http.Response.text(500u16, "bad req")
+                }
+            }
             dispatch_test(app, move req, mut cache)
         }
         assert report.passed
         assert report.unmapped_routes.is_empty()
+    }
+}
+
+test "gantry strict check reports zero violations for valleybuiltcrossfit" {
+    provide { std.sys.SystemFs } {
+        let dir = if std.sys.Fs.exists("examples/valleybuiltcrossfit/package.blood")? {
+            "examples/valleybuiltcrossfit"
+        } else {
+            "."
+        }
+        let rep = gantry.devcheck.check_dir(dir)
+        assert !rep.strict_failed()
+        assert rep.violations == 0u64
+    }
+}
+
+test "database read failure returns 500 rather than empty or not found" {
+    provide {
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        std.sys.SystemStdio,
+        gantry.native.Live,
+        std.sys.MemFs,
+        sql.sqlite.Memory,
+        http.Client.Stub(http.ClientStubConfig {}),
+        gantry.mail.Mailer.DbInbox,
+    } {
+        let app = make_test_app()?
+        let cache = gantry.web.PageCache.new()
+        let _ = gantry.db.exec("DROP TABLE pillars", [])?
+        let r_home = dispatch_test(app, gantry.web.test_request("GET", "/", [])?, mut cache)
+        assert r_home.status == 500u16
+        let r_bad_week = dispatch_test(app, gantry.web.test_request("GET", "/schedule?week=banana", [])?, mut cache)
+        assert r_bad_week.status == 400u16
+        let r_bad_date = dispatch_test(app, gantry.web.test_request("GET", "/wod?date=not-a-date", [])?, mut cache)
+        assert r_bad_date.status == 400u16
     }
 }

@@ -22,15 +22,15 @@ priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
     if v.is_empty() { fallback.clone() } else { v }
 }
 
-pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } {
+pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     let gantry_env = env_or("GANTRY_ENV", "production")
     let dev_mode = gantry_env == "development"
     let data_dir = env_or("DATA_DIR", if dev_mode { ".gantry/data" } else { "/data" })
     let db_path = env_or("DATABASE_PATH", std.path.join(data_dir, "valleybuiltcrossfit.sqlite3"))
     let raw_secret = std.sys.Env.var("SECRET_KEY") ?? ""
     let secret_key = raw_secret.trim()
-    let assets_dir = env_or("ASSETS_DIR", if (try { std.sys.Fs.exists("assets")? } catch { _ => false }) { "assets" } else { "/assets" })
-    let seed_photos_dir = env_or("SEED_PHOTOS_DIR", if (try { std.sys.Fs.exists("db/seeds/photos")? } catch { _ => false }) { "db/seeds/photos" } else { "/db/seeds/photos" })
+    let assets_dir = env_or("ASSETS_DIR", if std.sys.Fs.exists("assets")? { "assets" } else { "/assets" })
+    let seed_photos_dir = env_or("SEED_PHOTOS_DIR", if std.sys.Fs.exists("db/seeds/photos")? { "db/seeds/photos" } else { "/db/seeds/photos" })
     let site_host = env_or("SITE_HOST", if dev_mode { "valleybuiltcrossfit.localhost" } else { "valleybuiltcrossfit.com" })
     Config {
         addr: env_or("ADDR", "0.0.0.0:8080"),
@@ -77,7 +77,7 @@ pub fn weekday_sunday_index(w: std.time.Weekday) -> i64 {
 
 priv fn nth_sunday(year: i32, month: u8, n: u8) -> u8 {
     let m = std.time.Month.check(month) ?? std.time.Month(1u8)
-    let first = try { std.time.date(year, m, std.time.Day(1u8))? } catch { _ => return 1u8 }
+    let first = try { std.time.date(year, m, std.time.Day(1u8))? } catch { std.Malformed { .. } => return 1u8 }
     let wd = weekday_sunday_index(std.time.weekday(first))
     let first_sun = if wd == 0 { 1 } else { 8 - wd }
     (first_sun + (n.to_i64() - 1) * 7).to_u8()
@@ -90,8 +90,8 @@ pub fn chicago_offset_secs(unix_secs: i64) -> i64 {
     let nov_sun = nth_sunday(y, 11u8, 1u8)
     let d_mar = std.time.Day.check(mar_sun) ?? std.time.Day(1u8)
     let d_nov = std.time.Day.check(nov_sun) ?? std.time.Day(1u8)
-    let dst_start_date = try { std.time.date(y, std.time.Month(3u8), d_mar)? } catch { _ => return -21_600 }
-    let dst_end_date = try { std.time.date(y, std.time.Month(11u8), d_nov)? } catch { _ => return -21_600 }
+    let dst_start_date = try { std.time.date(y, std.time.Month(3u8), d_mar)? } catch { std.Malformed { .. } => return -21_600 }
+    let dst_end_date = try { std.time.date(y, std.time.Month(11u8), d_nov)? } catch { std.Malformed { .. } => return -21_600 }
     let dst_start = std.time.days_from_civil(dst_start_date) * 86_400 + 8 * 3_600
     let dst_end = std.time.days_from_civil(dst_end_date) * 86_400 + 7 * 3_600
     if unix_secs >= dst_start && unix_secs < dst_end {
@@ -164,7 +164,7 @@ pub fn parse_db_timestamp_secs(v: sql.Val) -> Option<i64> {
     if raw.is_empty() {
         return .None
     }
-    let int_opt: Option<i64> = try { .Some(std.num.parse_i64(raw)?) } catch { _ => .None }
+    let int_opt: Option<i64> = try { .Some(std.num.parse_i64(raw)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
     if int_opt is .Some(n) {
         return .Some(n)
     }
@@ -184,12 +184,12 @@ pub fn parse_db_timestamp_secs(v: sql.Val) -> Option<i64> {
     try {
         .Some(std.time.parse_rfc3339(with_tz)?.ns / 1_000_000_000)
     } catch {
-        _ => .None,
+        std.Malformed { .. } => .None,
     }
 }
 
 pub fn url_encode_component(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len() * 2)
+    let out = ""
     let hex = "0123456789ABCDEF"
     for i in 0..s.len() {
         let b = s.byte(i)
@@ -201,14 +201,16 @@ pub fn url_encode_component(s: str) -> str {
             || b == '.'
             || b == '~'
         if unreserved {
-            out.push_byte(b)
+            if b < 128u8 { std.text.push_byte(mut out, b) }
         } else if b == ' ' {
-            out.push_byte('+')
+            out.push("+")
         } else {
-            out.push_byte('%')
-            out.push_byte(hex.byte((b >> 4u8).to_u64()))
-            out.push_byte(hex.byte((b & 0x0Fu8).to_u64()))
+            out.push("%")
+            let hi = hex.byte((b >> 4u8).to_u64())
+            let lo = hex.byte((b & 0x0Fu8).to_u64())
+            if hi < 128u8 { std.text.push_byte(mut out, hi) }
+            if lo < 128u8 { std.text.push_byte(mut out, lo) }
         }
     }
-    out.to_str() ?? s.clone()
+    out
 }

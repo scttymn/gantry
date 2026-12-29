@@ -9,11 +9,9 @@ test "assets fingerprints files, pre-gzips, serves immutable 200 and 304, and ge
     assert css_path.starts_with("/assets/site-") && css_path.ends_with(".css")
     assert (a.csp_hash("site.css") ?? "").starts_with("'sha256-")
 
-    // Small stylesheet inlines, large stylesheet links
     assert a.style_tag("site.css", 1024u64).into_str().starts_with("<style>")
     assert a.style_tag("site.css", 4u64).into_str().contains("rel=\"stylesheet\"")
 
-    // Serve gzipped when Accept-Encoding includes gzip
     let req = gantry.web.test_request("GET", css_path, [("Accept-Encoding", "gzip")])?
     let .Some(resp) = a.serve(req, css_path) else { assert false; return }
     assert resp.status == 200u16
@@ -21,12 +19,10 @@ test "assets fingerprints files, pre-gzips, serves immutable 200 and 304, and ge
     assert (resp.header("Cache-Control") ?? "").contains("immutable")
     let etag = resp.header("ETag") ?? ""
 
-    // Conditional 304
     let req304 = gantry.web.test_request("GET", css_path, [("If-None-Match", etag)])?
     let .Some(resp304) = a.serve(req304, css_path) else { assert false; return }
     assert resp304.status == 304u16
 
-    // ImportMap renders JSON and CSP hash
     let im = ImportMap.new()
     im.pin("app", a.path("app.js") ?? "")
     assert im.tag().into_str().contains("type=\"importmap\"")

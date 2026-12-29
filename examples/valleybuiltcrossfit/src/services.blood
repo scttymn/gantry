@@ -27,11 +27,11 @@ pub struct PagePhotos {
 pub fn load_page_photos(
     store: gantry.storage.Store,
     site: Site,
-) -> PagePhotos needs { sql.Db, std.sys.Fs } {
-    let site_map = try { store.list_attached("Site", "hero_photo")? } catch { _ => Map.new<i64, gantry.storage.Blob>() }
-    let svc_map = try { store.list_attached("Service", "photo")? } catch { _ => Map.new<i64, gantry.storage.Blob>() }
-    let staff_map = try { store.list_attached("StaffMember", "photo")? } catch { _ => Map.new<i64, gantry.storage.Blob>() }
-    let ig_map = try { store.list_attached(INSTAGRAM_RECORD_TYPE, "photo")? } catch { _ => Map.new<i64, gantry.storage.Blob>() }
+) -> PagePhotos needs { sql.Db, std.sys.Fs, std.sys.Stdio } fails { gantry.storage.Error } {
+    let site_map = store.list_attached("Site", "hero_photo")?
+    let svc_map = store.list_attached("Service", "photo")?
+    let staff_map = store.list_attached("StaffMember", "photo")?
+    let ig_map = store.list_attached(INSTAGRAM_RECORD_TYPE, "photo")?
 
     let hero: Option<PhotoEntry> = match site_map.lookup(site.id) {
         .Some(b) => .Some(make_photo_entry(store, b)),
@@ -48,11 +48,28 @@ pub fn load_page_photos(
     }
 }
 
-priv fn make_photo_entry(store: gantry.storage.Store, b: gantry.storage.Blob) -> PhotoEntry needs { std.sys.Fs } {
+priv fn make_photo_entry(store: gantry.storage.Store, b: gantry.storage.Blob) -> PhotoEntry needs { std.sys.Fs, std.sys.Stdio } {
     let placeholder = if b.is_image() {
-        let bytes_opt: Option<Vec<u8>> = try { .Some(store.read_bytes(b)?) } catch { _ => .None }
+        let bytes_opt: Option<Vec<u8>> = try {
+            .Some(store.read_bytes(b)?)
+        } catch {
+            st_err => {
+                std.sys.Stdio.eprintln("vbc: failed to read blob ${b.key} for placeholder: $st_err")
+                .None
+            }
+        }
         match bytes_opt {
-            .Some(raw) => try { store.images.placeholder_cached(b.key, raw)? } catch { _ => "" },
+            .Some(raw) => {
+                let ph_opt: Option<str> = try {
+                    .Some(store.images.placeholder_cached(b.key, raw)?)
+                } catch {
+                    img_err => {
+                        std.sys.Stdio.eprintln("vbc: failed to build placeholder for ${b.key}: $img_err")
+                        .None
+                    }
+                }
+                ph_opt ?? ""
+            }
             .None => "",
         }
     } else {
@@ -64,7 +81,7 @@ priv fn make_photo_entry(store: gantry.storage.Store, b: gantry.storage.Blob) ->
 priv fn wrap_photo_map(
     store: gantry.storage.Store,
     raw: Map<i64, gantry.storage.Blob>,
-) -> Map<i64, PhotoEntry> needs { std.sys.Fs } {
+) -> Map<i64, PhotoEntry> needs { std.sys.Fs, std.sys.Stdio } {
     let out = Map.new<i64, PhotoEntry>()
     raw.for_each { k, b =>
         out.insert(k, make_photo_entry(store, b))
@@ -128,27 +145,19 @@ pub fn save_uploaded_photo(
     slot_name: str,
     record_type: str,
     record_id: i64,
-) needs { sql.Db, std.sys.Fs, std.sys.Clock, gantry.native.Native } fails { gantry.web.Error } {
+) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio, gantry.native.Native } fails { gantry.storage.Error } {
     let slot = gantry.storage.Ref { record_type: record_type.clone(), record_id, name: slot_name.clone() }
     let changed = false
     if ctx.form_value("$param[remove_$slot_name]") == "1" {
-        try {
-            store.purge_slot(slot.clone())?
-        } catch {
-            _ => fail gantry.web.Error.Internal { message: "failed to remove photo" },
-        }
+        store.purge_slot(slot.clone())?
         changed = true
     }
     if ctx.upload("$param[$slot_name]") is .Some(up) {
-        try {
-            let _ = store.attach(slot, gantry.storage.UploadFile { filename: up.filename, data: up.data })?
-        } catch {
-            _ => fail gantry.web.Error.Internal { message: "failed to save photo" },
-        }
+        let _ = store.attach(slot, gantry.storage.UploadFile { filename: up.filename, data: up.data })?
         changed = true
     }
     if changed {
-        let _ = try { gantry.db.bump_version()? } catch { _ => 0 }
+        bump_version_logged("save uploaded photo")
     }
 }
 
@@ -309,7 +318,7 @@ priv fn pushpress_get(cfg: PushPressConfig, path: str) -> str needs { http.Clien
             .with_header("API-KEY", cfg.api_key)?
             .with_header("Accept", "application/json")?
     } catch {
-        _ => fail svc_err("PushPress invalid header"),
+        hdr_err => fail svc_err("PushPress invalid header: $hdr_err"),
     }
     let resp = try {
         http.Client.execute(req)?
@@ -360,7 +369,7 @@ pub fn refresh_schedule_weeks(
     starting: i64,
     weeks: i64,
     set: ScheduleSettings,
-) needs { sql.Db, http.Client } fails { ServiceError } {
+) needs { sql.Db, std.sys.Stdio, http.Client } fails { ServiceError } {
     let first_date = week_start_date(now_secs, starting)
     let end_date = std.time.add_days(first_date, 7 * weeks)
     let from_unix = chicago_midnight_unix(first_date)
@@ -370,7 +379,11 @@ pub fn refresh_schedule_weeks(
     let page: i64 = 1
     while true {
         let body = pushpress_get(pp, "/classes?startsAfter=${from_unix - 1}&order=ascending&limit=100&page=$page")?
-        let parsed = try { std.json.decode<PpClassPage>(body)? } catch { _ => fail svc_err("PushPress /classes: invalid JSON") }
+        let parsed = try {
+            std.json.decode<PpClassPage>(body)?
+        } catch {
+            bad => fail svc_err("PushPress /classes: invalid JSON: $bad"),
+        }
         let batch = parsed.data.resultArray
         for c in batch {
             if c.start >= from_unix && c.start < to_unix {
@@ -392,13 +405,21 @@ pub fn refresh_schedule_weeks(
                 if coach_cache.lookup(cid) is .Some(cached) {
                     coach_name = cached
                 } else {
-                    let cname = try {
+                    let cname_opt: Option<str> = try {
                         let cbody = pushpress_get(pp, "/customers/${url_encode_component(cid)}")?
-                        let cust = try { std.json.decode<PpCustomer>(cbody)? } catch { _ => PpCustomer {} }
-                        format_coach_name(cust)
+                        let cust = try {
+                            std.json.decode<PpCustomer>(cbody)?
+                        } catch {
+                            bad => fail svc_err("PushPress /customers: invalid JSON: $bad"),
+                        }
+                        .Some(format_coach_name(cust))
                     } catch {
-                        _ => "",
+                        err => {
+                            std.sys.Stdio.eprintln("vbc: PushPress coach lookup failed for ${cid}: ${err.message}")
+                            .None
+                        }
                     }
+                    let cname = cname_opt ?? ""
                     coach_cache.insert(cid.clone(), cname.clone())
                     coach_name = cname
                 }
@@ -408,7 +429,11 @@ pub fn refresh_schedule_weeks(
         let count_unknown = false
         let res_ok: Result<i64, ServiceError> = try {
             let rbody = pushpress_get(pp, "/reservations?calendarItemId=${url_encode_component(c.id)}&limit=100&page=1")?
-            let rparsed = try { std.json.decode<PpResPage>(rbody)? } catch { _ => fail svc_err("bad reservations JSON") }
+            let rparsed = try {
+                std.json.decode<PpResPage>(rbody)?
+            } catch {
+                bad => fail svc_err("bad reservations JSON: $bad"),
+            }
             let active: i64 = 0
             for r in rparsed.data.resultArray {
                 if active_reservation_status(r.status) {
@@ -419,7 +444,10 @@ pub fn refresh_schedule_weeks(
         }
         match res_ok {
             .Ok(n) => reserved = n,
-            .Err(_) => count_unknown = true,
+            .Err(err) => {
+                std.sys.Stdio.eprintln("vbc: PushPress reservations lookup failed for class ${c.id}: ${err.message}")
+                count_unknown = true
+            }
         }
         let name = if !c.title.trim().is_empty() { c.title.trim() } else { c.classTypeName.trim() }
         let cap: Option<i64> = if is_uncapped(set.uncapped, c.classTypeName) { .None } else { set.capacity }
@@ -442,17 +470,35 @@ pub fn refresh_schedule_weeks(
         by_week.insert(move wsun, move cur)
     }
 
-    for i in 0..weeks {
-        let start = std.time.add_days(first_date, 7 * i)
-        let start_str = std.time.format_date(start)
-        let slots = by_week.lookup(start_str) ?? []
-        sort_slots(mut slots)
-        let k = schedule_week_key(start, set)
-        save_cached_week(k, start_str, slots, now_secs)
-    }
     let this_sun = std.time.format_date(week_start_date(now_secs, 0))
-    let _ = try { gantry.db.exec("DELETE FROM cached_schedule_weeks WHERE week_start < $1", [sql.Val.Text(this_sun)])? } catch { _ => 0 }
-    let _ = try { gantry.db.bump_version()? } catch { _ => 0 }
+    try {
+        gantry.db.tx_write { tx_id =>
+            for i in 0..weeks {
+                let start = std.time.add_days(first_date, 7 * i)
+                let start_str = std.time.format_date(start)
+                let slots = by_week.lookup(start_str) ?? []
+                sort_slots(mut slots)
+                let k = schedule_week_key(start, set)
+                let json = std.json.encode<Vec<Slot>>(slots)
+                let _ = gantry.db.tx_exec_id(
+                    tx_id,
+                    "INSERT INTO cached_schedule_weeks (key, week_start, slots, fetched_at) VALUES ($1, $2, $3, $4) ON CONFLICT(key) DO UPDATE SET week_start = excluded.week_start, slots = excluded.slots, fetched_at = excluded.fetched_at",
+                    [sql.Val.Text(k), sql.Val.Text(start_str), sql.Val.Text(json), sql.Val.Int(now_secs)],
+                )?
+            }
+            let _ = gantry.db.tx_exec_id(
+                tx_id,
+                "DELETE FROM cached_schedule_weeks WHERE week_start < $1",
+                [sql.Val.Text(this_sun.clone())],
+            )?
+        }?
+    } catch {
+        db_err => {
+            std.sys.Stdio.eprintln("vbc: failed to persist schedule cache: $db_err")
+            fail svc_err("failed to save cached schedule")
+        }
+    }
+    bump_version_logged("refresh schedule weeks")
 }
 
 priv fn sort_slots(mut slots: Vec<Slot>) {
@@ -469,16 +515,12 @@ priv fn sort_slots(mut slots: Vec<Slot>) {
     }
 }
 
-pub fn save_cached_week(key: str, week_start: str, slots: Vec<Slot>, fetched_at: i64) needs { sql.Db } {
+pub fn save_cached_week(key: str, week_start: str, slots: Vec<Slot>, fetched_at: i64) needs { sql.Db } fails { gantry.db.Error } {
     let json = std.json.encode<Vec<Slot>>(slots)
-    let _ = try {
-        gantry.db.exec(
-            "INSERT INTO cached_schedule_weeks (key, week_start, slots, fetched_at) VALUES ($1, $2, $3, $4) ON CONFLICT(key) DO UPDATE SET week_start = excluded.week_start, slots = excluded.slots, fetched_at = excluded.fetched_at",
-            [sql.Val.Text(key.clone()), sql.Val.Text(week_start.clone()), sql.Val.Text(json), sql.Val.Int(fetched_at)],
-        )?
-    } catch {
-        _ => 0,
-    }
+    let _ = gantry.db.exec(
+        "INSERT INTO cached_schedule_weeks (key, week_start, slots, fetched_at) VALUES ($1, $2, $3, $4) ON CONFLICT(key) DO UPDATE SET week_start = excluded.week_start, slots = excluded.slots, fetched_at = excluded.fetched_at",
+        [sql.Val.Text(key.clone()), sql.Val.Text(week_start.clone()), sql.Val.Text(json), sql.Val.Int(fetched_at)],
+    )?
 }
 
 @derive(std.Json)
@@ -496,12 +538,12 @@ priv struct GoSlot {
 
 pub fn decode_cached_slots(raw: str) -> Option<Vec<Slot>> {
     if raw.contains("\"StartsAt\"") {
-        let go_opt: Option<Vec<GoSlot>> = try { .Some(std.json.decode<Vec<GoSlot>>(raw)?) } catch { _ => .None }
+        let go_opt: Option<Vec<GoSlot>> = try { .Some(std.json.decode<Vec<GoSlot>>(raw)?) } catch { std.json.Bad { .. } => .None }
         let .Some(go_slots) = go_opt else { return .None }
         let out: Vec<Slot> = []
         for g in go_slots {
-            let s_ts = try { std.time.parse_rfc3339(g.StartsAt)?.ns / 1_000_000_000 } catch { _ => 0 }
-            let e_ts = try { std.time.parse_rfc3339(g.EndsAt)?.ns / 1_000_000_000 } catch { _ => 0 }
+            let s_ts = try { std.time.parse_rfc3339(g.StartsAt)?.ns / 1_000_000_000 } catch { std.Malformed { .. } => 0 }
+            let e_ts = try { std.time.parse_rfc3339(g.EndsAt)?.ns / 1_000_000_000 } catch { std.Malformed { .. } => 0 }
             out.push(Slot {
                 id: g.ID.clone(),
                 name: g.Name.clone(),
@@ -516,7 +558,7 @@ pub fn decode_cached_slots(raw: str) -> Option<Vec<Slot>> {
         }
         return .Some(move out)
     }
-    try { .Some(std.json.decode<Vec<Slot>>(raw)?) } catch { _ => .None }
+    try { .Some(std.json.decode<Vec<Slot>>(raw)?) } catch { std.json.Bad { .. } => .None }
 }
 
 pub fn load_schedule_week(
@@ -525,30 +567,30 @@ pub fn load_schedule_week(
     offset: i64,
     set: ScheduleSettings,
     allow_fetch: bool = true,
-) -> ScheduleWeek needs { sql.Db, http.Client } {
+) -> ScheduleWeek needs { sql.Db, std.sys.Stdio, http.Client } fails { gantry.db.Error } {
     let start = week_start_date(now_secs, offset)
     let k = schedule_week_key(start, set)
     let slots: Vec<Slot> = []
     let fetch_err = ""
     let has_cached = false
 
-    let rows_opt: Option<sql.Rows> = try {
-        .Some(gantry.db.query_rows("SELECT slots, fetched_at FROM cached_schedule_weeks WHERE key = $1 LIMIT 1", [sql.Val.Text(k.clone())])?)
-    } catch {
-        _ => .None,
-    }
-    if rows_opt is .Some(rows) {
-        if !rows.items.is_empty() {
-            let raw = gantry.db.val_str(rows.items[0].vals[0])
-            let fetched_at = parse_db_timestamp_secs(rows.items[0].vals[1]) ?? 0
-            if decode_cached_slots(raw) is .Some(decoded) {
-                slots = decoded
-                has_cached = true
-                let stale = now_secs - fetched_at >= SCHEDULE_CACHE_TTL_SECS
-                if stale && allow_fetch && !pp.api_key.is_empty() {
-                    let _ = try { refresh_schedule_weeks(pp, now_secs, offset, 1, set)? } catch { _ => () }
+    let rows = gantry.db.query_rows("SELECT slots, fetched_at FROM cached_schedule_weeks WHERE key = $1 LIMIT 1", [sql.Val.Text(k.clone())])?
+    if !rows.items.is_empty() {
+        let raw = gantry.db.val_str(rows.items[0].vals[0])
+        let fetched_at = parse_db_timestamp_secs(rows.items[0].vals[1]) ?? 0
+        if decode_cached_slots(raw) is .Some(decoded) {
+            slots = decoded
+            has_cached = true
+            let stale = now_secs - fetched_at >= SCHEDULE_CACHE_TTL_SECS
+            if stale && allow_fetch && !pp.api_key.is_empty() {
+                try {
+                    refresh_schedule_weeks(pp, now_secs, offset, 1, set)?
+                } catch {
+                    err => std.sys.Stdio.eprintln("vbc: stale schedule refresh failed (serving cached week): ${err.message}"),
                 }
             }
+        } else {
+            std.sys.Stdio.eprintln("vbc: cached_schedule_weeks row for key $k contained invalid JSON")
         }
     }
 
@@ -556,19 +598,16 @@ pub fn load_schedule_week(
         let res: Result<(), ServiceError> = try { refresh_schedule_weeks(pp, now_secs, offset, 1, set)? }
         match res {
             .Ok(_) => {
-                let rows2_opt: Option<sql.Rows> = try {
-                    .Some(gantry.db.query_rows("SELECT slots FROM cached_schedule_weeks WHERE key = $1 LIMIT 1", [sql.Val.Text(k)])?)
-                } catch {
-                    _ => .None,
-                }
-                if rows2_opt is .Some(r2) {
-                    if !r2.items.is_empty() {
-                        let raw2 = gantry.db.val_str(r2.items[0].vals[0])
-                        slots = decode_cached_slots(raw2) ?? []
-                    }
+                let r2 = gantry.db.query_rows("SELECT slots FROM cached_schedule_weeks WHERE key = $1 LIMIT 1", [sql.Val.Text(k)])?
+                if !r2.items.is_empty() {
+                    let raw2 = gantry.db.val_str(r2.items[0].vals[0])
+                    slots = decode_cached_slots(raw2) ?? []
                 }
             }
-            .Err(err) => fetch_err = err.message,
+            .Err(err) => {
+                std.sys.Stdio.eprintln("vbc: live schedule fetch failed: ${err.message}")
+                fetch_err = err.message
+            }
         }
     }
 
@@ -580,11 +619,7 @@ pub fn load_schedule_week(
         by_date.insert(move d, move cur)
     }
     let last = std.time.add_days(start, 6)
-    let wods_map = try {
-        list_wods_between(std.time.format_date(start), std.time.format_date(last))?
-    } catch {
-        _ => Map.new<str, Vec<Wod>>(),
-    }
+    let wods_map = list_wods_between(std.time.format_date(start), std.time.format_date(last))?
     let days: Vec<ScheduleDay> = []
     for i in 0..7 {
         let date = std.time.add_days(start, i.to_i64())
@@ -631,7 +666,7 @@ pub struct BtwbConfig {
     pub base_url: str = "https://webwidgets.prod.btwb.com/webwidgets"
 }
 
-pub fn sync_btwb(cfg: BtwbConfig, now_secs: i64) -> u64 needs { sql.Db, http.Client } fails { ServiceError } {
+pub fn sync_btwb(cfg: BtwbConfig, now_secs: i64) -> u64 needs { sql.Db, std.sys.Stdio, http.Client } fails { ServiceError } {
     if cfg.api_key.is_empty() || cfg.tracks.is_empty() {
         fail svc_err("BTWB API key or tracks are not configured")
     }
@@ -646,62 +681,77 @@ pub fn sync_btwb(cfg: BtwbConfig, now_secs: i64) -> u64 needs { sql.Db, http.Cli
             .with_bearer(cfg.api_key)?
             .with_header("Accept", "application/vnd.btwb.v1.webwidgets+json")?
     } catch {
-        _ => fail svc_err("BTWB invalid request header"),
+        hdr_err => fail svc_err("BTWB invalid request header: $hdr_err"),
     }
     let resp = try { http.Client.execute(req)? } catch { e => fail svc_err("BTWB request failed: ${e.describe()}") }
     if resp.status != 200u16 {
         fail svc_err("BTWB answered ${resp.status}")
     }
     let text = try { resp.text()? } catch { e => fail svc_err("BTWB read failed: ${e.describe()}") }
-    let parsed = try { std.json.decode<BtwbResponse>(text)? } catch { _ => fail svc_err("BTWB invalid JSON") }
+    let parsed = try {
+        std.json.decode<BtwbResponse>(text)?
+    } catch {
+        bad => fail svc_err("BTWB invalid JSON: $bad"),
+    }
 
-    let updated: u64 = 0u64
-    let seen_dates = Map.new<str, i64>()
     for day in parsed.wodsets {
-        let d_ok = try { let _ = std.time.parse_date(day.date)?; true } catch { _ => false }
-        if !d_ok {
-            fail svc_err("BTWB listed an invalid date")
+        try {
+            let _ = std.time.parse_date(day.date)?
+        } catch {
+            std.Malformed { .. } => fail svc_err("BTWB listed an invalid date"),
         }
-        if !seen_dates.contains(day.date) {
-            let _ = try { gantry.db.exec("DELETE FROM wods WHERE date = $1", [sql.Val.Text(day.date.clone())])? } catch { _ => fail svc_err("failed to clear wods") }
-            seen_dates.insert(day.date.clone(), 0)
-        }
-        for e in day.entries {
-            let pos = seen_dates.lookup(day.date) ?? 0
-            seen_dates.insert(day.date.clone(), pos + 1)
-            let wname = match e.workout {
-                .Some(w) => w.workout_name.trim(),
-                .None => "",
+    }
+
+    let updated = try {
+        gantry.db.tx_write { tx_id =>
+            let count: u64 = 0u64
+            let seen_dates = Map.new<str, i64>()
+            for day in parsed.wodsets {
+                if !seen_dates.contains(day.date) {
+                    let _ = gantry.db.tx_exec_id(tx_id, "DELETE FROM wods WHERE date = $1", [sql.Val.Text(day.date.clone())])?
+                    seen_dates.insert(day.date.clone(), 0)
+                }
+                for e in day.entries {
+                    let pos = seen_dates.lookup(day.date) ?? 0
+                    seen_dates.insert(day.date.clone(), pos + 1)
+                    let wname = match e.workout {
+                        .Some(w) => w.workout_name.trim(),
+                        .None => "",
+                    }
+                    let wdesc = match e.workout {
+                        .Some(w) => w.workout_description.trim(),
+                        .None => "",
+                    }
+                    let links_json = std.json.encode<Vec<WodLink>>(e.wod_links)
+                    let _ = gantry.db.tx_exec_id(
+                        tx_id,
+                        "INSERT INTO wods (date, position, track_name, wod_section, wod_title, wod_instructions, wod_links, workout_name, workout_description, fetched_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+                        [
+                            sql.Val.Text(day.date.clone()),
+                            sql.Val.Int(pos),
+                            sql.Val.Text(day.track_name.trim()),
+                            sql.Val.Text(e.wod_section.trim()),
+                            sql.Val.Text(e.wod_title.trim()),
+                            sql.Val.Text(e.wod_instructions.trim()),
+                            sql.Val.Text(links_json),
+                            sql.Val.Text(wname),
+                            sql.Val.Text(wdesc),
+                            sql.Val.Int(now_secs),
+                        ],
+                    )?
+                    count += 1u64
+                }
             }
-            let wdesc = match e.workout {
-                .Some(w) => w.workout_description.trim(),
-                .None => "",
-            }
-            let links_json = std.json.encode<Vec<WodLink>>(e.wod_links)
-            let _ = try {
-                gantry.db.exec(
-                    "INSERT INTO wods (date, position, track_name, wod_section, wod_title, wod_instructions, wod_links, workout_name, workout_description, fetched_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
-                    [
-                        sql.Val.Text(day.date.clone()),
-                        sql.Val.Int(pos),
-                        sql.Val.Text(day.track_name.trim()),
-                        sql.Val.Text(e.wod_section.trim()),
-                        sql.Val.Text(e.wod_title.trim()),
-                        sql.Val.Text(e.wod_instructions.trim()),
-                        sql.Val.Text(links_json),
-                        sql.Val.Text(wname),
-                        sql.Val.Text(wdesc),
-                        sql.Val.Int(now_secs),
-                    ],
-                )?
-            } catch {
-                _ => fail svc_err("failed to insert wod"),
-            }
-            updated += 1
+            count
+        }?
+    } catch {
+        db_err => {
+            std.sys.Stdio.eprintln("vbc: failed to save BTWB workouts: $db_err")
+            fail svc_err("failed to save workouts")
         }
     }
     if updated > 0 {
-        let _ = try { gantry.db.bump_version()? } catch { _ => 0 }
+        bump_version_logged("sync btwb")
     }
     updated
 }
@@ -788,7 +838,11 @@ pub fn fetch_behold_feed(address: str, feed_base: str = "") -> BeholdFeed needs 
         fail svc_err("Behold's feed answered ${resp.status}")
     }
     let text = try { resp.text()? } catch { e => fail svc_err("Behold's feed: ${e.describe()}") }
-    let parsed = try { std.json.decode<BeholdFeedJson>(text)? } catch { _ => fail svc_err("Behold's feed: invalid JSON") }
+    let parsed = try {
+        std.json.decode<BeholdFeedJson>(text)?
+    } catch {
+        bad => fail svc_err("Behold's feed: invalid JSON: $bad"),
+    }
     if parsed.username.trim().is_empty() {
         fail svc_err("Behold's feed names no Instagram account")
     }
@@ -828,7 +882,11 @@ priv fn parse_behold_timestamp(ts: str) -> i64 {
     } else {
         ts.clone()
     }
-    try { std.time.parse_rfc3339(normalized)?.ns / 1_000_000_000 } catch { _ => 0 }
+    try {
+        std.time.parse_rfc3339(normalized)?.ns / 1_000_000_000
+    } catch {
+        std.Malformed { .. } => 0,
+    }
 }
 
 pub fn connect_instagram_feed(
@@ -836,37 +894,79 @@ pub fn connect_instagram_feed(
     address: str,
     now_secs: i64,
     feed_base: str = "",
-) -> BeholdFeed needs { sql.Db, std.sys.Fs, http.Client } fails { ServiceError } {
+) -> BeholdFeed needs { sql.Db, std.sys.Fs, std.sys.Stdio, http.Client } fails { ServiceError } {
     let feed = fetch_behold_feed(address, feed_base)?
-    let prev_opt = try { get_instagram_account()? } catch { _ => .None }
-    if prev_opt is .Some(prev) {
-        if prev.username != feed.username {
-            clear_instagram_posts(store)
+    let prev_opt = try {
+        get_instagram_account()?
+    } catch {
+        db_err => {
+            std.sys.Stdio.eprintln("vbc: failed to read Instagram account: $db_err")
+            fail svc_err("failed to read Instagram account")
         }
     }
-    let _ = try {
-        gantry.db.exec(
+    if prev_opt is .Some(prev) {
+        if prev.username != feed.username {
+            try {
+                clear_instagram_posts(store)?
+            } catch {
+                gantry.db.Error.Sql(e) => {
+                    std.sys.Stdio.eprintln("vbc: failed to clear previous Instagram posts: $e")
+                    fail svc_err("failed to clear previous Instagram posts")
+                }
+                gantry.db.Error.Io(e) => {
+                    std.sys.Stdio.eprintln("vbc: failed to clear previous Instagram posts: $e")
+                    fail svc_err("failed to clear previous Instagram posts")
+                }
+                gantry.db.Error.InvalidUrl { .. }
+                | gantry.db.Error.InvalidMigration { .. }
+                | gantry.db.Error.DuplicateVersion { .. }
+                | gantry.db.Error.UnknownAppliedVersion { .. }
+                | gantry.db.Error.Irreversible { .. }
+                | gantry.db.Error.InvalidTableName { .. }
+                | gantry.db.Error.Stale
+                | gantry.db.Error.NoVersion
+                | gantry.db.Error.MalformedUtf8 => fail svc_err("failed to clear previous Instagram posts"),
+                gantry.storage.Error.Db(e) => {
+                    std.sys.Stdio.eprintln("vbc: failed to purge Instagram photos: $e")
+                    fail svc_err("failed to purge Instagram photos")
+                }
+                gantry.storage.Error.Io(e) => {
+                    std.sys.Stdio.eprintln("vbc: failed to purge Instagram photos: $e")
+                    fail svc_err("failed to purge Instagram photos")
+                }
+                gantry.storage.Error.NotFound
+                | gantry.storage.Error.TooManyPixels { .. }
+                | gantry.storage.Error.RandomFailed
+                | gantry.storage.Error.Image(_) => fail svc_err("failed to purge Instagram photos"),
+            }
+        }
+    }
+    try {
+        let _ = gantry.db.exec(
             "INSERT INTO instagram_accounts (id, username, feed_url, error, created_at, updated_at) VALUES (1, $1, $2, '', $3, $3) ON CONFLICT(id) DO UPDATE SET username = excluded.username, feed_url = excluded.feed_url, error = '', updated_at = excluded.updated_at",
             [sql.Val.Text(feed.username.clone()), sql.Val.Text(address.clone()), sql.Val.Int(now_secs)],
         )?
     } catch {
-        _ => fail svc_err("failed to save Instagram account"),
+        db_err => {
+            std.sys.Stdio.eprintln("vbc: failed to save Instagram account: $db_err")
+            fail svc_err("failed to save Instagram account")
+        }
     }
-    let _ = try { gantry.db.bump_version()? } catch { _ => 0 }
+    bump_version_logged("connect instagram")
     feed
 }
 
-pub fn disconnect_instagram(store: gantry.storage.Store) needs { sql.Db, std.sys.Fs } {
-    let _ = try { gantry.db.exec("DELETE FROM instagram_accounts WHERE id = 1", [])? } catch { _ => 0 }
-    clear_instagram_posts(store)
-    let _ = try { gantry.db.bump_version()? } catch { _ => 0 }
+pub fn disconnect_instagram(store: gantry.storage.Store) needs { sql.Db, std.sys.Fs, std.sys.Stdio } fails { gantry.db.Error, gantry.storage.Error } {
+    clear_instagram_posts(store)?
+    let _ = gantry.db.exec("DELETE FROM instagram_accounts WHERE id = 1", [])?
+    bump_version_logged("disconnect instagram")
 }
 
-priv fn clear_instagram_posts(store: gantry.storage.Store) needs { sql.Db, std.sys.Fs } {
-    let posts = try { list_instagram_posts()? } catch { _ => [] }
+priv fn clear_instagram_posts(store: gantry.storage.Store) needs { sql.Db, std.sys.Fs, std.sys.Stdio } fails { gantry.db.Error, gantry.storage.Error } {
+    let posts = list_instagram_posts()?
     for p in posts {
-        let _ = try { store.purge_slot(gantry.storage.Ref { record_type: INSTAGRAM_RECORD_TYPE, record_id: p.id, name: "photo" })? } catch { _ => () }
-        let _ = try { gantry.db.exec("DELETE FROM instagram_posts WHERE id = $1", [sql.Val.Int(p.id)])? } catch { _ => 0 }
+        store.purge_slot(gantry.storage.Ref { record_type: INSTAGRAM_RECORD_TYPE, record_id: p.id, name: "photo" })?
+        let _ = gantry.db.exec("DELETE FROM instagram_posts WHERE id = $1", [sql.Val.Int(p.id)])?
     }
 }
 
@@ -874,23 +974,48 @@ pub fn sync_instagram(
     store: gantry.storage.Store,
     now_secs: i64,
     feed_base: str = "",
-) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Clock, gantry.native.Native, http.Client } fails { ServiceError } {
-    let acct_opt = try { get_instagram_account()? } catch { _ => fail svc_err("failed to read Instagram account") }
+) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio, gantry.native.Native, http.Client } fails { ServiceError } {
+    let acct_opt = try {
+        get_instagram_account()?
+    } catch {
+        db_err => {
+            std.sys.Stdio.eprintln("vbc: failed to read Instagram account: $db_err")
+            fail svc_err("failed to read Instagram account")
+        }
+    }
     let .Some(acct) = acct_opt else { return 0u64 }
     let feed = try {
         fetch_behold_feed(acct.feed_url, feed_base)?
     } catch {
         err => {
-            let _ = try { gantry.db.exec("UPDATE instagram_accounts SET error = $1, updated_at = $2 WHERE id = 1", [sql.Val.Text("fetching the feed: ${err.message}"), sql.Val.Int(now_secs)])? } catch { _ => 0 }
+            try {
+                let _ = gantry.db.exec("UPDATE instagram_accounts SET error = $1, updated_at = $2 WHERE id = 1", [sql.Val.Text("fetching the feed: ${err.message}"), sql.Val.Int(now_secs)])?
+            } catch {
+                db_err => std.sys.Stdio.eprintln("vbc: failed to record Instagram fetch error: $db_err"),
+            }
             fail svc_err("fetching the feed: ${err.message}")
         }
     }
-    let existing = try { list_instagram_posts()? } catch { _ => [] }
+    let existing = try {
+        list_instagram_posts()?
+    } catch {
+        db_err => {
+            std.sys.Stdio.eprintln("vbc: failed to list Instagram posts: $db_err")
+            fail svc_err("failed to read existing Instagram posts")
+        }
+    }
     let by_media = Map.new<str, InstagramPost>()
     for ex in existing {
         by_media.insert(ex.media_id.clone(), ex.clone())
     }
-    let attached = try { store.list_attached(INSTAGRAM_RECORD_TYPE, "photo")? } catch { _ => Map.new<i64, gantry.storage.Blob>() }
+    let attached = try {
+        store.list_attached(INSTAGRAM_RECORD_TYPE, "photo")?
+    } catch {
+        st_err => {
+            std.sys.Stdio.eprintln("vbc: failed to list attached Instagram photos: $st_err")
+            fail svc_err("failed to read attached Instagram photos")
+        }
+    }
     let listed = Set.new<str>()
     let added: u64 = 0u64
     let problems: Vec<str> = []
@@ -901,10 +1026,13 @@ pub fn sync_instagram(
         if by_media.lookup(p.id) is .Some(h) {
             rec_id = h.id
             if h.permalink != p.permalink || h.caption != p.caption {
-                let _ = try {
-                    gantry.db.exec("UPDATE instagram_posts SET permalink = $1, caption = $2 WHERE id = $3", [sql.Val.Text(p.permalink.clone()), sql.Val.Text(p.caption.clone()), sql.Val.Int(h.id)])?
+                try {
+                    let _ = gantry.db.exec("UPDATE instagram_posts SET permalink = $1, caption = $2 WHERE id = $3", [sql.Val.Text(p.permalink.clone()), sql.Val.Text(p.caption.clone()), sql.Val.Int(h.id)])?
                 } catch {
-                    _ => 0,
+                    db_err => {
+                        std.sys.Stdio.eprintln("vbc: failed to update Instagram post ${p.id}: $db_err")
+                        problems.push("post ${p.id}: failed to update metadata")
+                    }
                 }
             }
             if attached.contains(h.id) {
@@ -918,37 +1046,56 @@ pub fn sync_instagram(
             for b in ir.bytes() { out.push(b) }
             out
         }
-        let .Ok(img_bytes) = img_res else {
-            problems.push("post ${p.id}: failed to download image")
-            continue
+        let img_bytes = match img_res {
+            .Ok(bs) => bs,
+            .Err(err) => {
+                std.sys.Stdio.eprintln("vbc: failed to download Instagram photo ${p.id}: ${err.message}")
+                problems.push("post ${p.id}: failed to download image")
+                continue
+            }
         }
         if rec_id == 0 {
             let new_id_opt: Option<i64> = try {
-                let _ = gantry.db.exec(
-                    "INSERT INTO instagram_posts (media_id, permalink, caption, posted_at, created_at) VALUES ($1, $2, $3, $4, $5)",
-                    [sql.Val.Text(p.id.clone()), sql.Val.Text(p.permalink.clone()), sql.Val.Text(p.caption.clone()), sql.Val.Int(p.posted_at), sql.Val.Int(now_secs)],
-                )?
-                let id_rows = gantry.db.query_rows("SELECT id FROM instagram_posts WHERE media_id = $1", [sql.Val.Text(p.id.clone())])?
-                if !id_rows.items.is_empty() { .Some(id_rows.items[0].vals[0].as_i64() ?? 0) } else { .None }
+                let inserted_id = gantry.db.tx_write { tx_id =>
+                    let _ = gantry.db.tx_exec_id(
+                        tx_id,
+                        "INSERT INTO instagram_posts (media_id, permalink, caption, posted_at, created_at) VALUES ($1, $2, $3, $4, $5)",
+                        [sql.Val.Text(p.id.clone()), sql.Val.Text(p.permalink.clone()), sql.Val.Text(p.caption.clone()), sql.Val.Int(p.posted_at), sql.Val.Int(now_secs)],
+                    )?
+                    let id_rows = gantry.db.tx_query_rows_id(tx_id, "SELECT id FROM instagram_posts WHERE media_id = $1", [sql.Val.Text(p.id.clone())])?
+                    if !id_rows.items.is_empty() { id_rows.items[0].vals[0].as_i64() ?? 0 } else { 0 }
+                }?
+                if inserted_id > 0 { .Some(inserted_id) } else { .None }
             } catch {
-                _ => .None,
+                db_err => {
+                    std.sys.Stdio.eprintln("vbc: failed to insert Instagram post ${p.id}: $db_err")
+                    problems.push("post ${p.id}: failed to save post")
+                    .None
+                }
             }
             rec_id = new_id_opt ?? 0
         }
         if rec_id > 0 {
-            let ok = try {
+            let attach_err: Option<str> = try {
                 let _ = store.attach(
                     gantry.storage.Ref { record_type: INSTAGRAM_RECORD_TYPE, record_id: rec_id, name: "photo" },
                     gantry.storage.UploadFile { filename: "${p.id}.jpg", data: img_bytes },
                 )?
-                true
+                .None
             } catch {
-                _ => false,
+                st_err => {
+                    std.sys.Stdio.eprintln("vbc: failed to attach Instagram photo ${p.id}: $st_err")
+                    .Some("failed to attach photo")
+                }
             }
-            if ok {
+            if attach_err.is_none() {
                 added += 1
             } else {
-                let _ = try { gantry.db.exec("DELETE FROM instagram_posts WHERE id = $1", [sql.Val.Int(rec_id)])? } catch { _ => 0 }
+                try {
+                    let _ = gantry.db.exec("DELETE FROM instagram_posts WHERE id = $1", [sql.Val.Int(rec_id)])?
+                } catch {
+                    db_err => std.sys.Stdio.eprintln("vbc: failed to clean up unattached Instagram post ${rec_id}: $db_err"),
+                }
                 problems.push("post ${p.id}: failed to attach photo")
             }
         }
@@ -956,18 +1103,35 @@ pub fn sync_instagram(
 
     for ex in existing {
         if !listed.contains(ex.media_id) {
-            let _ = try { store.purge_slot(gantry.storage.Ref { record_type: INSTAGRAM_RECORD_TYPE, record_id: ex.id, name: "photo" })? } catch { _ => () }
-            let _ = try { gantry.db.exec("DELETE FROM instagram_posts WHERE id = $1", [sql.Val.Int(ex.id)])? } catch { _ => 0 }
+            try {
+                store.purge_slot(gantry.storage.Ref { record_type: INSTAGRAM_RECORD_TYPE, record_id: ex.id, name: "photo" })?
+            } catch {
+                st_err => {
+                    std.sys.Stdio.eprintln("vbc: failed to purge removed Instagram photo ${ex.id}: $st_err")
+                    problems.push("post ${ex.media_id}: failed to purge removed photo")
+                }
+            }
+            try {
+                let _ = gantry.db.exec("DELETE FROM instagram_posts WHERE id = $1", [sql.Val.Int(ex.id)])?
+            } catch {
+                db_err => {
+                    std.sys.Stdio.eprintln("vbc: failed to delete removed Instagram post ${ex.id}: $db_err")
+                    problems.push("post ${ex.media_id}: failed to delete removed post")
+                }
+            }
         }
     }
 
     let err_str = std.text.join(problems, "; ")
-    let _ = try {
-        gantry.db.exec("UPDATE instagram_accounts SET synced_at = $1, error = $2, updated_at = $1 WHERE id = 1", [sql.Val.Int(now_secs), sql.Val.Text(err_str.clone())])?
+    try {
+        let _ = gantry.db.exec("UPDATE instagram_accounts SET synced_at = $1, error = $2, updated_at = $1 WHERE id = 1", [sql.Val.Int(now_secs), sql.Val.Text(err_str.clone())])?
     } catch {
-        _ => 0,
+        db_err => {
+            std.sys.Stdio.eprintln("vbc: failed to update Instagram sync status: $db_err")
+            fail svc_err("failed to update Instagram sync status")
+        }
     }
-    let _ = try { gantry.db.bump_version()? } catch { _ => 0 }
+    bump_version_logged("sync instagram")
     if !err_str.is_empty() {
         fail svc_err(err_str)
     }

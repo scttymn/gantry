@@ -101,7 +101,10 @@ priv fn new_blob_key(salt_hint: str) -> str needs { gantry.native.Native, std.sy
     let raw = try {
         gantry.native.Native.random_bytes(18u64)?
     } catch {
-        _ => fail Error.RandomFailed,
+        gantry.native.Error.CryptoFailed
+            | gantry.native.Error.AuthFailed
+            | gantry.native.Error.EncodeFailed
+            | gantry.native.Error.InvalidInput => fail Error.RandomFailed,
     }
     let buf = std.bytes.Bytes.new()
     buf.push_bytes(raw)
@@ -133,7 +136,7 @@ priv struct BlobMeta {
 pub fn Store.store(
     s: Store,
     file: UploadFile,
-) -> Blob needs { sql.Db, std.sys.Fs, std.sys.Clock, gantry.native.Native } fails { Error } {
+) -> Blob needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio, gantry.native.Native } fails { Error } {
     s.store_internal(.None, file)?
 }
 
@@ -141,7 +144,7 @@ pub fn Store.attach(
     s: Store,
     at: Ref,
     file: UploadFile,
-) -> Blob needs { sql.Db, std.sys.Fs, std.sys.Clock, gantry.native.Native } fails { Error } {
+) -> Blob needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio, gantry.native.Native } fails { Error } {
     s.store_internal(.Some(at.clone()), file)?
 }
 
@@ -149,7 +152,7 @@ pub fn Store.attach_if_empty(
     s: Store,
     at: Ref,
     file: UploadFile,
-) -> Blob needs { sql.Db, std.sys.Fs, std.sys.Clock, gantry.native.Native } fails { Error } {
+) -> Blob needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio, gantry.native.Native } fails { Error } {
     if s.find(at)? is .Some(existing) {
         return existing
     }
@@ -181,7 +184,7 @@ pub fn Store.list_attached(
 pub fn Store.purge_slot(
     s: Store,
     at: Ref,
-) needs { sql.Db, std.sys.Fs } fails { Error } {
+) needs { sql.Db, std.sys.Fs, std.sys.Stdio } fails { Error } {
     if s.find(at)? is .Some(b) {
         s.purge(b.id)?
     }
@@ -191,7 +194,7 @@ priv fn Store.store_internal(
     s: Store,
     at: Option<Ref>,
     file: UploadFile,
-) -> Blob needs { sql.Db, std.sys.Fs, std.sys.Clock, gantry.native.Native } fails { Error } {
+) -> Blob needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio, gantry.native.Native } fails { Error } {
     let key = new_blob_key(file.filename)?
     let width: u32 = 0u32
     let height: u32 = 0u32
@@ -276,10 +279,18 @@ priv fn Store.store_internal(
     }
 
     if old_blob_id > 0 {
-        let _ = try { s.purge(old_blob_id)? } catch { _ => () }
+        try {
+            s.purge(old_blob_id)?
+        } catch {
+            err => std.sys.Stdio.eprintln("gantry.storage: failed to purge replaced blob $old_blob_id: $err")
+        }
     }
     if analyzed {
-        let _ = try { let _ = s.images.prepare(key, file.data)? } catch { _ => () }
+        try {
+            let _ = s.images.prepare(key, file.data)?
+        } catch {
+            err => std.sys.Stdio.eprintln("gantry.storage: failed to pre-generate image variants for $key: $err")
+        }
     }
 
     Blob {
@@ -338,7 +349,7 @@ pub fn Store.detach(s: Store, at: Ref) needs { sql.Db } fails { Error } {
     }
 }
 
-pub fn Store.purge(s: Store, blob_id: i64) needs { sql.Db, std.sys.Fs } fails { Error } {
+pub fn Store.purge(s: Store, blob_id: i64) needs { sql.Db, std.sys.Fs, std.sys.Stdio } fails { Error } {
     let rows = try {
         gantry.db.query_rows("SELECT key FROM active_storage_blobs WHERE id = $1", [sql.Val.Int(blob_id)])?
     } catch {
@@ -355,9 +366,20 @@ pub fn Store.purge(s: Store, blob_id: i64) needs { sql.Db, std.sys.Fs } fails { 
         e => fail Error.Db(e),
     }
     let path = s.disk_path(key)
-    let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        err => fail Error.Io(err)
+    }
     if exists {
-        let _ = try { std.sys.Fs.remove(path)? } catch { _ => () }
+        try {
+            std.sys.Fs.remove(path)?
+        } catch {
+            std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => {
+                std.sys.Stdio.eprintln("gantry.storage.purge: blob file already absent for $key")
+            }
+            err => fail Error.Io(err)
+        }
     }
     s.images.forget(key)
 }
@@ -385,7 +407,7 @@ pub fn Store.img(s: Store, blob: Blob, opts: gantry.images.ImgOptions = gantry.i
     gantry.images.img_tag(s.prefix, blob.key, blob.width, blob.height, s.images.widths, s.images.format, effective)
 }
 
-pub fn Store.serve(s: Store, req: http.Request, request_path: str) -> Option<http.Response> needs { sql.Db, std.sys.Fs, gantry.native.Native } {
+pub fn Store.serve(s: Store, req: http.Request, request_path: str) -> Option<http.Response> needs { sql.Db, std.sys.Fs, std.sys.Stdio, gantry.native.Native } {
     let clean_pre = if s.prefix.ends_with("/") { s.prefix.clone() } else { "${s.prefix}/" }
     if !request_path.starts_with(clean_pre) {
         return .None
@@ -411,20 +433,35 @@ pub fn Store.serve(s: Store, req: http.Request, request_path: str) -> Option<htt
         let bytes: Vec<u8> = match cached_opt {
             .Some(b) => b,
             .None => {
-                let blob_opt = try { s.find_by_key(key)? } catch { _ => .None }
+                let blob_opt = try {
+                    s.find_by_key(key)?
+                } catch {
+                    err => {
+                        std.sys.Stdio.eprintln("gantry.storage.serve: failed to look up blob $key: $err")
+                        return .Some(http.Response.text(500u16, "Internal Server Error"))
+                    }
+                }
                 let .Some(blob) = blob_opt else { return .None }
                 if !blob.is_image() {
                     return .None
                 }
-                let src_opt: Option<Vec<u8>> = try { .Some(s.read_bytes(blob)?) } catch { _ => .None }
-                let .Some(src) = src_opt else { return .None }
-                let var_opt: Option<Vec<u8>> = try {
-                    .Some(s.images.get_or_make_variant(key, src, width, .Some(fmt))?)
+                let src = try {
+                    s.read_bytes(blob)?
                 } catch {
-                    _ => .None,
+                    Error.Io(std.sys.IoError { kind: std.sys.IoKind.NotFound, .. }) => return .None
+                    err => {
+                        std.sys.Stdio.eprintln("gantry.storage.serve: failed to read blob $key: $err")
+                        return .Some(http.Response.text(500u16, "Internal Server Error"))
+                    }
                 }
-                let .Some(made) = var_opt else { return .None }
-                made
+                try {
+                    s.images.get_or_make_variant(key, src, width, .Some(fmt))?
+                } catch {
+                    err => {
+                        std.sys.Stdio.eprintln("gantry.storage.serve: failed to build variant for $key: $err")
+                        return .Some(http.Response.text(500u16, "Internal Server Error"))
+                    }
+                }
             }
         }
         return .Some(
@@ -435,15 +472,28 @@ pub fn Store.serve(s: Store, req: http.Request, request_path: str) -> Option<htt
         )
     }
 
-    // 2. Direct blob download: /storage/<key> -> Content-Disposition: attachment
     let key = request_path[clean_pre.len()..request_path.len()].clone()
     if key.is_empty() || key.contains("/") {
         return .None
     }
-    let blob_opt = try { s.find_by_key(key)? } catch { _ => .None }
+    let blob_opt = try {
+        s.find_by_key(key)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("gantry.storage.serve: failed to look up blob $key: $err")
+            return .Some(http.Response.text(500u16, "Internal Server Error"))
+        }
+    }
     let .Some(blob) = blob_opt else { return .None }
-    let raw_opt: Option<Vec<u8>> = try { .Some(s.read_bytes(blob)?) } catch { _ => .None }
-    let .Some(raw) = raw_opt else { return .None }
+    let raw = try {
+        s.read_bytes(blob)?
+    } catch {
+        Error.Io(std.sys.IoError { kind: std.sys.IoKind.NotFound, .. }) => return .None
+        err => {
+            std.sys.Stdio.eprintln("gantry.storage.serve: failed to read blob $key: $err")
+            return .Some(http.Response.text(500u16, "Internal Server Error"))
+        }
+    }
     let safe_name = sanitize_filename(blob.filename)
     .Some(
         http.Response.bytes(200u16, move raw)

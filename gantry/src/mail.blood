@@ -143,7 +143,11 @@ pub fn Config.from_values(
         let port: u16 = if raw_port.trim().is_empty() {
             587u16
         } else {
-            let parsed = try { std.num.parse_u64(raw_port.trim())? } catch { _ => 0u64 }
+            let parsed = try {
+                std.num.parse_u64(raw_port.trim())?
+            } catch {
+                Malformed { .. } | std.Overflow { .. } => fail Error.ConfigError { detail: "mail: SMTP_PORT must be between 1 and 65535" },
+            }
             if parsed < 1u64 || parsed > 65535u64 {
                 fail Error.ConfigError { detail: "mail: SMTP_PORT must be between 1 and 65535" }
             }
@@ -359,7 +363,7 @@ pub fn ensure_inbox_table() needs { sql.Db } fails { Error } {
     }
 }
 
-pub fn capture_to_inbox(m: Message) needs { sql.Db, std.sys.Clock } fails { Error } {
+pub fn capture_to_inbox(m: Message) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { Error } {
     validate(m)?
     ensure_inbox_table()?
     let now_ms = std.sys.Clock.wall().ns / 1_000_000
@@ -389,7 +393,7 @@ pub fn capture_to_inbox(m: Message) needs { sql.Db, std.sys.Clock } fails { Erro
     }
 }
 
-pub layer Mailer.DbInbox: Mailer needs { sql.Db, std.sys.Clock } {
+pub layer Mailer.DbInbox: Mailer needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
     fn send(m: Message) fails { Error } {
         capture_to_inbox(m)?
     }
@@ -401,7 +405,7 @@ pub layer Mailer.Disabled: Mailer {
     }
 }
 
-pub layer Mailer.Configured(cfg: Config): Mailer needs { sql.Db, std.sys.Clock, gantry.native.Native } {
+pub layer Mailer.Configured(cfg: Config): Mailer needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native } {
     fn send(m: Message) fails { Error } {
         let eff = Message {
             from: if m.from.trim().is_empty() { cfg.from.clone() } else { m.from.clone() },
@@ -586,7 +590,6 @@ priv fn format_snippet(s: str) -> str {
             if c < 128u32 {
                 out.push_byte(c.to_u8())
             } else {
-                // Keep non-ASCII UTF-8 bytes cleanly
                 if c < 0x800u32 {
                     out.push_byte((0xC0u32 | (c >> 6u32)).to_u8())
                     out.push_byte((0x80u32 | (c & 0x3Fu32)).to_u8())
@@ -879,7 +882,6 @@ pub fn inbox_html(messages: [Captured]) -> html.Html {
 
 priv fn is_local_inbox_host(raw_host: str) -> bool {
     let h = std.text.ascii_lower_str(raw_host.trim())
-    // Strip port if present (ignoring IPv6 bracketed form)
     let host = if h.starts_with("[") {
         let rb: Option<u64> = try { .Some(h.find("]")?) } catch { NotFound { .. } => .None }
         match rb {
@@ -937,7 +939,7 @@ pub fn handle_inbox_request(
     ctx: gantry.web.Context,
     base_prefix: str,
     is_dev: bool,
-) -> http.Response needs { sql.Db } {
+) -> http.Response needs { sql.Db, std.sys.Stdio } {
     let base = if base_prefix.ends_with("/") && base_prefix.len() > 1 {
         base_prefix[0..(base_prefix.len() - 1)].clone()
     } else {
@@ -965,16 +967,34 @@ pub fn handle_inbox_request(
 
     if ctx.req.head.method is .Post {
         if suffix == "clear" {
-            let _ = try { inbox_clear()?; true } catch { _ => return http.Response.text(500u16, "Unable to clear inbox.") }
+            try {
+                inbox_clear()?
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("gantry.mail.inbox: failed to clear inbox: $err")
+                    return http.Response.text(500u16, "Unable to clear inbox.")
+                }
+            }
             return http.Response.empty(303u16)
                 .with_header("Location", base)
                 .with_header("Cache-Control", "no-store")
                 .with_header("Referrer-Policy", "no-referrer")
         }
         if parts.len() == 2 && parts[1] == "delete" {
-            let id = std.num.parse_i64(parts[0]) catch { _ => return http.Response.text(404u16, "Not Found") }
+            let id = try {
+                std.num.parse_i64(parts[0])?
+            } catch {
+                Malformed { .. } | std.Overflow { .. } => return http.Response.text(404u16, "Not Found")
+            }
             if id < 1 { return http.Response.text(404u16, "Not Found") }
-            let _ = try { inbox_delete(id)?; true } catch { _ => return http.Response.text(500u16, "Unable to delete message.") }
+            try {
+                inbox_delete(id)?
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("gantry.mail.inbox: failed to delete message $id: $err")
+                    return http.Response.text(500u16, "Unable to delete message.")
+                }
+            }
             return http.Response.empty(303u16)
                 .with_header("Location", base)
                 .with_header("Cache-Control", "no-store")
@@ -994,20 +1014,38 @@ pub fn handle_inbox_request(
             .with_header("Referrer-Policy", "no-referrer")
     }
 
-    let rev = inbox_revision() catch { _ => "0:0" }
+    let rev = try {
+        inbox_revision()?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("gantry.mail.inbox: failed to load inbox revision: $err")
+            return http.Response.text(500u16, "Unable to load inbox.")
+        }
+    }
     let q_val = ctx.query_value("q") ?? ""
     let view_val = ctx.query_value("view") ?? ""
 
     if suffix == "updates" {
         let sel_str = ctx.query_value("selected") ?? "0"
-        let sel_id = std.num.parse_i64(sel_str) catch { _ => 0 }
+        let sel_id = try {
+            std.num.parse_i64(sel_str)?
+        } catch {
+            Malformed { .. } | std.Overflow { .. } => 0
+        }
         let client_rev = ctx.query_value("revision") ?? ""
         if !client_rev.is_empty() && client_rev == rev {
             return http.Response.empty(204u16)
                 .with_header("Cache-Control", "no-store")
                 .with_header("Referrer-Policy", "no-referrer")
         }
-        let msgs = inbox_messages() catch { _ => [] }
+        let msgs = try {
+            inbox_messages()?
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("gantry.mail.inbox: failed to load inbox messages: $err")
+                return http.Response.text(500u16, "Unable to load inbox.")
+            }
+        }
         let snap = make_snapshot(base, q_val, view_val, sel_id, msgs)
         let out_sel_id: i64 = match snap.selected { .Some(s) => s.id, .None => 0 }
         let w = std.json.Writer.new()
@@ -1030,14 +1068,25 @@ pub fn handle_inbox_request(
         if parts.len() > 2 {
             return http.Response.text(404u16, "Not Found")
         }
-        let parsed = std.num.parse_i64(parts[0]) catch { _ => return http.Response.text(404u16, "Not Found") }
+        let parsed = try {
+            std.num.parse_i64(parts[0])?
+        } catch {
+            Malformed { .. } | std.Overflow { .. } => return http.Response.text(404u16, "Not Found")
+        }
         if parsed < 1 { return http.Response.text(404u16, "Not Found") }
         parsed
     } else {
         0
     }
 
-    let msgs = inbox_messages() catch { _ => [] }
+    let msgs = try {
+        inbox_messages()?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("gantry.mail.inbox: failed to load inbox messages: $err")
+            return http.Response.text(500u16, "Unable to load inbox.")
+        }
+    }
     let snap = make_snapshot(base, q_val, view_val, id, msgs)
     if id != 0 {
         let matched = match snap.selected {

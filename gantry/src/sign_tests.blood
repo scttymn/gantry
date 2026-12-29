@@ -17,7 +17,7 @@ test "signer rejects short keys" {
         false
     } catch {
         Error.ShortKey { len } => len == 9,
-        _ => false,
+        other => fail other,
     }
     assert res
 }
@@ -39,7 +39,7 @@ test "key_from_db persists dev key and refuses blank prod secret" {
             false
         } catch {
             Error.BlankSecretInProd => true,
-            _ => false,
+            other => fail other,
         }
         assert prod_refused
 

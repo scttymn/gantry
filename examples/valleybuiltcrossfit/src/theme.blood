@@ -258,12 +258,12 @@ pub fn rgb_to_lab(hex: str) -> (f64, f64, f64) {
 priv fn hex2(v: i64) -> str {
     let clamped = std.num.clamp<i64>(v, 0, 255)
     let digits = "0123456789abcdef"
-    let hi = (clamped / 16).to_u64()
-    let lo = (clamped % 16).to_u64()
-    let b = std.bytes.Bytes.with_capacity(2)
-    b.push_byte(digits.byte(hi))
-    b.push_byte(digits.byte(lo))
-    b.to_str() ?? "00"
+    let hi = digits.byte((clamped / 16).to_u64())
+    let lo = digits.byte((clamped % 16).to_u64())
+    let out = ""
+    if hi < 128u8 { std.text.push_byte(mut out, hi) }
+    if lo < 128u8 { std.text.push_byte(mut out, lo) }
+    out
 }
 
 pub fn lab_to_hex(lab: (f64, f64, f64)) -> str {
@@ -441,16 +441,15 @@ pub fn Theme.crossfit_mark(t: Theme) -> str {
 }
 
 pub fn Theme.css(t: Theme) -> str {
-    let b = std.bytes.Bytes.new()
-    b.push_str(":root{")
+    let out = ":root{"
     for i in 0..t.vars.len() {
         if i > 0 {
-            b.push_byte(';')
+            out.push(";")
         }
-        b.push_str("${t.vars[i].name}:${t.vars[i].value}")
+        out.push("${t.vars[i].name}:${t.vars[i].value}")
     }
-    b.push_byte('}')
-    b.to_str() ?? ""
+    out.push("}")
+    out
 }
 
 pub fn Theme.pairings(t: Theme) -> Vec<PairingResult> {
@@ -518,7 +517,7 @@ pub fn Theme.with_overrides(t: Theme, raw: Map<str, str>) -> Theme {
         if ok && is_hex_color(c) { p.danger = c }
     }
     if raw.lookup("border_width") is .Some(v) {
-        let w_opt: Option<i64> = try { .Some(std.num.parse_i64(v.trim())?) } catch { _ => .None }
+        let w_opt: Option<i64> = try { .Some(std.num.parse_i64(v.trim())?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
         if w_opt is .Some(w) {
             if w >= MIN_BORDER_WIDTH && w <= MAX_BORDER_WIDTH { p.border_width = w }
         }

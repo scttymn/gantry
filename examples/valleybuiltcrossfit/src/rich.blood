@@ -126,8 +126,10 @@ pub fn render_rich_with(
             } else if tag == "strong" || tag == "em" {
                 if closing {
                     if !open_stack.is_empty() && open_stack[open_stack.len() - 1] == tag {
-                        let _ = try { open_stack.pop()? } catch { _ => "" }
-                        b.close(tag)
+                        let popped: Option<str> = try { .Some(open_stack.pop()?) } catch { NotFound { .. } => .None }
+                        if popped is .Some(closed_tag) {
+                            b.close(closed_tag)
+                        }
                     }
                 } else {
                     b.open(tag, [])
@@ -136,8 +138,10 @@ pub fn render_rich_with(
             } else if tag == "a" {
                 if closing {
                     if !open_stack.is_empty() && open_stack[open_stack.len() - 1] == "a" {
-                        let _ = try { open_stack.pop()? } catch { _ => "" }
-                        b.close("a")
+                        let popped: Option<str> = try { .Some(open_stack.pop()?) } catch { NotFound { .. } => .None }
+                        if popped is .Some(closed_tag) {
+                            b.close(closed_tag)
+                        }
                     }
                 } else {
                     let attrs: Vec<(str, str)> = []
@@ -166,7 +170,7 @@ pub fn render_rich_with(
             i = gt + 1
         }
         while !open_stack.is_empty() {
-            let top_opt: Option<str> = try { .Some(open_stack.pop()?) } catch { _ => .None }
+            let top_opt: Option<str> = try { .Some(open_stack.pop()?) } catch { NotFound { .. } => .None }
             if top_opt is .Some(t) {
                 b.close(t)
             }
@@ -182,7 +186,7 @@ pub fn rich_to_plain(text: str) -> str {
     if text.is_empty() {
         return ""
     }
-    let out = std.bytes.Bytes.with_capacity(text.len())
+    let out = ""
     let skip_depth: u64 = 0u64
     let skip_tag = ""
     let i: u64 = 0u64
@@ -191,17 +195,17 @@ pub fn rich_to_plain(text: str) -> str {
         let lt_opt: Option<u64> = try { .Some(text.find_from("<", i)?) } catch { NotFound { .. } => .None }
         let .Some(lt) = lt_opt else {
             if skip_depth == 0 {
-                out.push_str(decode_basic_entities(text[i..n].clone()))
+                out.push(decode_basic_entities(text[i..n].clone()))
             }
             break
         }
         if lt > i && skip_depth == 0 {
-            out.push_str(decode_basic_entities(text[i..lt].clone()))
+            out.push(decode_basic_entities(text[i..lt].clone()))
         }
         let gt_opt: Option<u64> = try { .Some(text.find_from(">", lt + 1)?) } catch { NotFound { .. } => .None }
         let .Some(gt) = gt_opt else {
             if skip_depth == 0 {
-                out.push_str(decode_basic_entities(text[lt..n].clone()))
+                out.push(decode_basic_entities(text[lt..n].clone()))
             }
             break
         }
@@ -218,9 +222,9 @@ pub fn rich_to_plain(text: str) -> str {
                 skip_tag = tag
             }
         } else if tag == "br" && !closing {
-            out.push_byte('\n')
+            out.push("\n")
         }
         i = gt + 1
     }
-    (out.to_str() ?? "").trim()
+    out.trim()
 }

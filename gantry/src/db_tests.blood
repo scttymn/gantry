@@ -11,13 +11,13 @@ test "parse_url recognizes sqlite and postgres forms" {
         false
     } catch {
         Error.InvalidUrl { .. } => true,
-        _ => false,
+        other => fail other,
     }
     assert bad
 }
 
 test "migrate, status, and rollback run transactionally on sqlite" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.SystemStdio, sql.sqlite.Memory } {
         let m1 = MigrationSource {
             name: "00001_create_posts.sql",
             sql: "-- migrate:up\nCREATE TABLE posts (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL);\n-- migrate:down\nDROP TABLE posts;\n",
@@ -28,13 +28,11 @@ test "migrate, status, and rollback run transactionally on sqlite" {
         }
         let migrations: Vec<MigrationSource> = [m2.clone(), m1.clone()]
 
-        // Before migrate: both pending, ordered by version
         let st0 = status(migrations, "app_migrations")?
         assert st0.len() == 2
         assert st0[0].version == 1 && !st0[0].applied
         assert st0[1].version == 2 && !st0[1].applied
 
-        // Apply both
         let n1 = migrate(migrations, "app_migrations")?
         assert n1 == 2
         let n2 = migrate(migrations, "app_migrations")?
@@ -43,13 +41,11 @@ test "migrate, status, and rollback run transactionally on sqlite" {
         let st1 = status(migrations, "app_migrations")?
         assert st1[0].applied && st1[1].applied
 
-        // Table actually works
         let _ = exec("INSERT INTO posts (title, body) VALUES ($1, $2)", [sql.Val.Text("Hello"), sql.Val.Text("Blood")])?
         let rows = query_rows("SELECT title, body FROM posts", [])?
         assert rows.items.len() == 1
         assert rows.items[0].vals[0].as_str() == .Some("Hello")
 
-        // Rollback 1 step
         let undone = rollback(migrations, "app_migrations", 1u64)?
         assert undone.len() == 1
         assert undone[0] == "00002_add_body.sql"
@@ -59,7 +55,7 @@ test "migrate, status, and rollback run transactionally on sqlite" {
 }
 
 test "irreversible migration refuses rollback and data_version increments on bump" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.SystemStdio, sql.sqlite.Memory } {
         let m1 = MigrationSource {
             name: "00001_irrev.sql",
             sql: "-- migrate:up\nCREATE TABLE logs (id INTEGER PRIMARY KEY);\n-- migrate:down\n",
@@ -70,7 +66,7 @@ test "irreversible migration refuses rollback and data_version increments on bum
             false
         } catch {
             Error.Irreversible { name } => name == "00001_irrev.sql",
-            _ => false,
+            other => fail other,
         }
         assert refused
 
@@ -83,9 +79,9 @@ test "irreversible migration refuses rollback and data_version increments on bum
 }
 
 test "sqlite PRAGMA cache_size defaults to -16384 (16 MiB rw) and tunes cleanly to -256 (256 KiB)" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
-        assert sqlite_cache_size() == .Some(-16384)
+    provide { std.sys.Clock.Fixed, std.sys.SystemStdio, sql.sqlite.Memory } {
+        assert sqlite_cache_size()? == .Some(-16384)
         tune_sqlite_cache_kib(256)
-        assert sqlite_cache_size() == .Some(-256)
+        assert sqlite_cache_size()? == .Some(-256)
     }
 }

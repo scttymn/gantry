@@ -1,0 +1,94 @@
+{
+  "exceptions": [
+    {
+      "rule": "env-outside-config",
+      "file": "cli/src/generators.blood",
+      "reason": "CLI code generator template string emits config.blood source code for scaffolded apps."
+    },
+    {
+      "rule": "shared-layout",
+      "file": "cli/src/generators.blood",
+      "reason": "CLI code generator template string emits layout/scaffold HTML for generated apps."
+    },
+    {
+      "rule": "raw-html",
+      "file": "gantry/src/assets.blood",
+      "reason": "Framework helper emits trusted importmap and stylesheet HTML tags."
+    },
+    {
+      "rule": "raw-html",
+      "file": "gantry/src/devcheck.blood",
+      "reason": "Devcheck itself inspects raw-html strings and renders the development warning panel."
+    },
+    {
+      "rule": "env-outside-config",
+      "file": "gantry/src/devcheck.blood",
+      "reason": "Devcheck inspects std.sys.Env.var patterns as rule metadata."
+    },
+    {
+      "rule": "shared-layout",
+      "file": "gantry/src/devcheck.blood",
+      "reason": "Devcheck inspects <!DOCTYPE html> patterns as rule metadata."
+    },
+    {
+      "rule": "cross-origin-bypass",
+      "file": "gantry/src/devcheck.blood",
+      "reason": "Devcheck inspects Access-Control-Allow-Origin patterns as rule metadata."
+    },
+    {
+      "rule": "raw-html",
+      "file": "gantry/src/images.blood",
+      "reason": "Framework image helper renders trusted responsive <picture> markup."
+    },
+    {
+      "rule": "env-outside-config",
+      "file": "gantry/src/mail.blood",
+      "reason": "Framework mail Config.from_env reads SMTP/MAILER environment variables."
+    },
+    {
+      "rule": "raw-html",
+      "file": "gantry/src/mail.blood",
+      "reason": "Framework development inbox renders HTML mail previews inside sandboxed iframes."
+    },
+    {
+      "rule": "raw-html",
+      "file": "gantry/src/meta.blood",
+      "reason": "Framework meta helper emits trusted <head> meta tags."
+    },
+    {
+      "rule": "raw-html",
+      "file": "gantry/src/turbo.blood",
+      "reason": "Framework turbo helper emits trusted <turbo-stream> wrappers."
+    },
+    {
+      "rule": "env-outside-config",
+      "file": "gantry/src/web.blood",
+      "reason": "Framework web layer reads TRUSTED_PROXIES and runtime settings."
+    },
+    {
+      "rule": "shared-layout",
+      "file": "gantry/src/web.blood",
+      "reason": "Framework default error page renders a fallback HTML document."
+    },
+    {
+      "rule": "raw-html",
+      "file": "examples/valleybuiltcrossfit/src/shared/layout.blood",
+      "reason": "Renders trusted static brand SVG logos and derived :root theme CSS variables in shared layout."
+    },
+    {
+      "rule": "js-timer",
+      "file": "examples/valleybuiltcrossfit/assets/js/admin.js",
+      "reason": "Debounces theme color-picker input events by 150ms."
+    },
+    {
+      "rule": "js-timer",
+      "file": "examples/valleybuiltcrossfit/assets/js/site.js",
+      "reason": "Defers loading third-party PushPress Grow chat widget."
+    },
+    {
+      "rule": "js-timer",
+      "file": "examples/valleybuiltcrossfit/assets/js/wod.js",
+      "reason": "Gym TV kiosk burn-in drift and offline-resilient polling."
+    }
+  ]
+}

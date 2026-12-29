@@ -273,7 +273,6 @@ pub fn time_ago(at: std.time.Timestamp, now: std.time.Timestamp) -> str {
 }
 
 priv fn format_sig3(val: f64) -> str {
-    // Format positive value >= 1.0 to 3 significant figures, trimming trailing zeros
     let (scale, decimals): (f64, u64) = if val >= 100.0 {
         (1.0, 0u64)
     } else if val >= 10.0 {

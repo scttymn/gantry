@@ -75,6 +75,10 @@ priv fn FnCatalog.seed_std_defaults(mut c: FnCatalog) {
     let res_flag = SigFlags { returns_result: true }
     let fallible_flag = SigFlags { fallible: true }
     let bool_flag = SigFlags { returns_status_bool: true }
+    let pure_flag = SigFlags {}
+    c.register("std.Map.remove", pure_flag)
+    c.register("std.Set.remove", pure_flag)
+    c.register("std.OrderedMap.remove", pure_flag)
     c.register("std.sync.Sink.try_send", res_flag)
     c.register("std.sync.Sink.send", res_flag)
     c.register("std.sync.Channel.try_send", res_flag)

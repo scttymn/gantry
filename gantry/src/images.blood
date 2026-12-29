@@ -111,7 +111,6 @@ pub fn Pipeline.new(dir: str = "") -> Pipeline {
 pub fn Pipeline.dimensions(p: Pipeline, data: [u8]) -> Dimensions fails { Error } {
     let caps = image.Caps { max_pixels: p.max_pixels }
     let .Some(hdr) = image.probe(data, caps) else {
-        // Re-probe with huge cap to distinguish TooManyPixels from non-image
         let huge = image.Caps { max_pixels: 1_000_000_000u64 }
         if image.probe(data, huge) is .Some(big) {
             let pixels = big.w.to_u64() * big.h.to_u64()
@@ -143,7 +142,13 @@ priv fn encode_image(
             .Png => image.png_encode(img)?,
         }
     } catch {
-        _ => fail Error.EncodeFailed,
+        gantry.native.Error.CryptoFailed
+            | gantry.native.Error.AuthFailed
+            | gantry.native.Error.EncodeFailed
+            | gantry.native.Error.InvalidInput => fail Error.EncodeFailed,
+        image.Error.Malformed
+            | image.Error.Unsupported
+            | image.Error.PixelLimit { .. } => fail Error.EncodeFailed,
     }
 }
 
@@ -158,10 +163,10 @@ pub fn Pipeline.resize_bytes(
     let decoded = try {
         image.decode(data, caps)?
     } catch {
-        _ => fail Error.DecodeFailed,
+        image.Error.PixelLimit { w, h } => fail Error.TooManyPixels { pixels: w.to_u64() * h.to_u64(), max: p.max_pixels },
+        image.Error.Malformed | image.Error.Unsupported => fail Error.DecodeFailed,
     }
     let out_fmt = fmt ?? p.format
-    // Never enlarge beyond natural width
     let w = if target_width == 0u32 || target_width >= dims.width {
         dims.width
     } else {
@@ -179,7 +184,8 @@ pub fn Pipeline.resize_bytes(
         try {
             image.resize_with_cap(decoded, w, h, p.max_pixels)?
         } catch {
-            _ => fail Error.EncodeFailed,
+            image.Error.PixelLimit { w: rw, h: rh } => fail Error.TooManyPixels { pixels: rw.to_u64() * rh.to_u64(), max: p.max_pixels },
+            image.Error.Malformed | image.Error.Unsupported => fail Error.EncodeFailed,
         }
     }
     encode_image(final_img, out_fmt, p.quality, p.avif_quality, p.avif_speed)?
@@ -219,31 +225,70 @@ pub fn Pipeline.placeholder_svg_uri(p: Pipeline, data: [u8]) -> str fails { Erro
     let h_u64 = (dims.height.to_u64() * w.to_u64() + (dims.width.to_u64() / 2u64)) / dims.width.to_u64()
     let h = if h_u64 == 0u64 { 1u32 } else { h_u64.to_u32() }
     let caps = image.Caps { max_pixels: p.max_pixels }
-    let decoded = try { image.decode(data, caps)? } catch { _ => fail Error.DecodeFailed }
+    let decoded = try {
+        image.decode(data, caps)?
+    } catch {
+        image.Error.PixelLimit { w: pw2, h: ph2 } => fail Error.TooManyPixels { pixels: pw2.to_u64() * ph2.to_u64(), max: p.max_pixels },
+        image.Error.Malformed | image.Error.Unsupported => fail Error.DecodeFailed,
+    }
     let resized = if w == dims.width && h == dims.height {
         decoded
     } else {
-        try { image.resize_with_cap(decoded, w, h, p.max_pixels)? } catch { _ => fail Error.EncodeFailed }
+        try {
+            image.resize_with_cap(decoded, w, h, p.max_pixels)?
+        } catch {
+            image.Error.PixelLimit { w: rw, h: rh } => fail Error.TooManyPixels { pixels: rw.to_u64() * rh.to_u64(), max: p.max_pixels },
+            image.Error.Malformed | image.Error.Unsupported => fail Error.EncodeFailed,
+        }
     }
-    let small = try { image.jpeg_encode_420(resized, 55u32)? } catch { _ => fail Error.EncodeFailed }
+    let small = try {
+        image.jpeg_encode_420(resized, 55u32)?
+    } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => fail Error.EncodeFailed,
+    }
     let b64 = std.enc.base64_str(small, std.enc.Base64.Standard)
     let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 $w $h\"><filter id=\"b\" color-interpolation-filters=\"sRGB\"><feGaussianBlur stdDeviation=\"1.2\"/><feComponentTransfer><feFuncA type=\"discrete\" tableValues=\"1 1\"/></feComponentTransfer></filter><image width=\"$w\" height=\"$h\" preserveAspectRatio=\"none\" filter=\"url(#b)\" href=\"data:image/jpeg;base64,$b64\"/></svg>"
     "data:image/svg+xml,${svg_uri_encode(svg)}"
 }
 
-pub fn Pipeline.placeholder_cached(p: Pipeline, key: str, source_bytes: [u8]) -> str needs { std.sys.Fs } fails { Error } {
+pub fn Pipeline.placeholder_cached(p: Pipeline, key: str, source_bytes: [u8]) -> str needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
     if !p.dir.is_empty() {
         let dir = std.path.join(p.dir, key)
         let path = std.path.join(dir, "placeholder-svg.uri")
-        let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
+        let exists = try {
+            std.sys.Fs.exists(path)?
+        } catch {
+            std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => false
+            err => {
+                std.sys.Stdio.eprintln("gantry.images.placeholder_cached: stat failed: $err")
+                false
+            }
+        }
         if exists {
-            let cached_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
+            let cached_opt: Option<str> = try {
+                .Some(std.sys.Fs.read_text(path)?)
+            } catch {
+                std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .None
+                std.sys.IoError { path: io_p, kind: io_k } => {
+                    std.sys.Stdio.eprintln("gantry.images.placeholder_cached: cache read failed ($io_k: $io_p)")
+                    .None
+                }
+                Malformed { .. } => {
+                    std.sys.Stdio.eprintln("gantry.images.placeholder_cached: corrupt UTF-8 in cache for $key")
+                    .None
+                }
+            }
             if cached_opt is .Some(cached) {
                 return cached
             }
         }
         let uri = p.placeholder_svg_uri(source_bytes)?
-        let _ = try { std.sys.Fs.make_dir_all(dir)?; std.sys.write_text(path, uri.clone())?; true } catch { _ => false }
+        try {
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.write_text(path, uri.clone())?
+        } catch {
+            err => std.sys.Stdio.eprintln("gantry.images.placeholder_cached: failed to cache placeholder for $key: $err")
+        }
         return uri
     }
     p.placeholder_svg_uri(source_bytes)?
@@ -254,16 +299,32 @@ pub fn Pipeline.read_cached_variant(
     key: str,
     width: u32,
     fmt: Option<Format> = .None,
-) -> Option<Vec<u8>> needs { std.sys.Fs } {
+) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Stdio } {
     if p.dir.is_empty() {
         return .None
     }
     let path = p.variant_path(key, width, fmt)
-    let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => false
+        err => {
+            std.sys.Stdio.eprintln("gantry.images.read_cached_variant: stat failed: $err")
+            false
+        }
+    }
     if !exists {
         return .None
     }
-    try { .Some(std.sys.Fs.read(path)?) } catch { _ => .None }
+    try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .None
+        err => {
+            std.sys.Stdio.eprintln("gantry.images.read_cached_variant: read failed: $err")
+            .None
+        }
+    }
 }
 
 pub fn Pipeline.variant_path(p: Pipeline, key: str, width: u32, fmt: Option<Format> = .None) -> str {
@@ -273,20 +334,50 @@ pub fn Pipeline.variant_path(p: Pipeline, key: str, width: u32, fmt: Option<Form
     std.path.join(sub, "w$width$ext")
 }
 
-pub fn Pipeline.forget(p: Pipeline, key: str) needs { std.sys.Fs } {
+pub fn Pipeline.forget(p: Pipeline, key: str) needs { std.sys.Fs, std.sys.Stdio } {
     if p.dir.is_empty() {
         return
     }
     let dir = std.path.join(p.dir, key)
-    let exists = try { std.sys.Fs.exists(dir)? } catch { _ => false }
+    let exists = try {
+        std.sys.Fs.exists(dir)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => false
+        err => {
+            std.sys.Stdio.eprintln("gantry.images.forget: stat failed for $key: $err")
+            false
+        }
+    }
     if !exists {
         return
     }
-    let entries = try { std.sys.Fs.list(dir)? } catch { _ => [] }
-    for item in entries {
-        let _ = try { std.sys.Fs.remove(std.path.join(dir, item.name))?; true } catch { _ => false }
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return
+        err => {
+            std.sys.Stdio.eprintln("gantry.images.forget: list failed for $key: $err")
+            return
+        }
     }
-    let _ = try { std.sys.Fs.remove(dir)?; true } catch { _ => false }
+    for item in entries {
+        try {
+            std.sys.Fs.remove(std.path.join(dir, item.name))?
+        } catch {
+            std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => {
+                std.sys.Stdio.eprintln("gantry.images.forget: variant already absent for $key")
+            }
+            err => std.sys.Stdio.eprintln("gantry.images.forget: failed to remove variant for $key: $err")
+        }
+    }
+    try {
+        std.sys.Fs.remove(dir)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => {
+            std.sys.Stdio.eprintln("gantry.images.forget: dir already absent for $key")
+        }
+        err => std.sys.Stdio.eprintln("gantry.images.forget: failed to remove cache dir for $key: $err")
+    }
 }
 
 pub fn Pipeline.prepare(

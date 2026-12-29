@@ -1,8 +1,5 @@
 namespace gantry.verify_spec
 
-// Formal state-machine model checking mirroring Go Gantry's TLA+ specs
-// (spec/Jobs.tla, spec/Jobs.MutStaleFence.cfg, spec/PageCache.tla),
-// executed natively by Blood's first-party `verify` model checker inside `blood test`.
 
 @derive(Copy, Eq, Hash, Show)
 priv enum JobState {
@@ -86,10 +83,8 @@ impl verify.Model<JobModelState, JobAction> for JobsModel {
                 }
                 if worker != s.owner {
                     if m.enforce_fence {
-                        // Fenced UPDATE rejects stale worker
                         return .Some(s)
                     }
-                    // Mutant without fence allows stale worker to settle job
                     return .Some(JobModelState {
                         state: JobState.Done,
                         owner: 0u8,
@@ -246,11 +241,9 @@ impl verify.Model<CacheModelState, CacheAction> for PageCacheModel {
                 })
             }
             .AuthGet => {
-                // Authenticated request bypasses cache completely
                 .Some(s)
             }
             .PrivateResponseGet => {
-                // Response with Set-Cookie or Cache-Control: private is never stored
                 .Some(s)
             }
         }
@@ -276,7 +269,6 @@ test "verify jobs state machine proves fencing and crash limits and catches unfe
     assert space.is_exhausted()
     assert space.states_len() > 10u64
 
-    // Mutation test mirroring spec/Jobs.MutStaleFence.cfg: dropping fence MUST violate invariant
     let mut_sp = verify.spec<JobsModel, JobModelState, JobAction>(JobsModel {
         enforce_fence: false,
         max_attempts: 2u8,

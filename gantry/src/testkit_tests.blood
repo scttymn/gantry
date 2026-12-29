@@ -1,7 +1,7 @@
 namespace gantry.testkit
 
 test "test_migrations verifies up, down, and re-up cleanly" {
-    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Fixed, std.sys.SystemStdio, sql.sqlite.Memory } {
         let migs = [
             gantry.db.MigrationSource {
                 name: "00001_posts.sql",
@@ -17,7 +17,7 @@ test "test_migrations verifies up, down, and re-up cleanly" {
 }
 
 test "parse_features_yaml, verify_features, and crawl detect coverage, cache, roles, and broken links" {
-    provide { std.sys.Clock.Test, gantry.native.Live } {
+    provide { std.sys.Clock.Test, std.sys.SystemStdio, gantry.native.Live } {
         let yaml_src = """
 features:
   - name: home
@@ -55,7 +55,10 @@ features:
             let req = try {
                 gantry.web.test_request("GET", path, hdrs)?
             } catch {
-                _ => return http.Response.status(500u16),
+                err => {
+                    std.sys.Stdio.eprintln("testkit test_request failed: $err")
+                    return http.Response.status(500u16)
+                }
             }
             rt.dispatch(move req, "127.0.0.1", .Some(1), mut cache) { id, mut ctx =>
                 match id {

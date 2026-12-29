@@ -118,9 +118,9 @@ pub fn build_app(
     cfg: Config,
     fast_hash: bool = false,
     panel_html: str = "",
-) -> App needs { std.sys.Fs, std.sys.Random } fails { gantry.sign.Error } {
+) -> App needs { std.sys.Fs, std.sys.Random } fails { gantry.sign.Error, std.sys.IoError } {
     let signer = gantry.sign.Signer.from_str(cfg.secret_key)?
-    build_app_with_signer(cfg, move signer, fast_hash, panel_html)
+    build_app_with_signer(cfg, move signer, fast_hash, panel_html)?
 }
 
 pub fn build_app_with_signer(
@@ -128,9 +128,9 @@ pub fn build_app_with_signer(
     move signer: gantry.sign.Signer,
     fast_hash: bool = false,
     panel_html: str = "",
-) -> App needs { std.sys.Fs, std.sys.Random } {
+) -> App needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
     let assets = gantry.assets.Assets.new("/assets/")
-    let _ = try { assets.load_dir(cfg.assets_dir)?; true } catch { _ => false }
+    assets.load_dir(cfg.assets_dir)?
     assets.bundle_css("site-bundle.css", ["application.css", "fonts.css", "site.css"])
     assets.bundle_css("wod-bundle.css", ["fonts.css", "wod.css"])
     assets.bundle_css("admin-bundle.css", ["admin.css", "application.css", "fonts.css", "site.css"])
@@ -278,19 +278,117 @@ pub fn build_app_with_signer(
     }
 }
 
-priv fn current_admin(ctx: gantry.web.Context) -> Option<gantry.auth.User> needs { sql.Db, std.sys.Clock, gantry.native.Native } {
+priv fn current_admin(ctx: gantry.web.Context) -> Option<gantry.auth.User> needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native } fails { gantry.auth.Error } {
     let .Some(raw_tok) = ctx.cookie("session") else { return .None }
-    let pair = try { gantry.auth.authenticate(raw_tok)? } catch { _ => .None }
+    let pair = try {
+        gantry.auth.authenticate(raw_tok)?
+    } catch {
+        gantry.auth.Error.NoSession
+        | gantry.auth.Error.InvalidToken
+        | gantry.auth.Error.ExpiredToken
+        | gantry.auth.Error.InvalidCredentials => .None,
+        other => fail other,
+    }
     match pair {
         .Some(p) => .Some(p.0),
         .None => .None,
     }
 }
 
-priv fn require_admin_or_redirect(app: App, mut ctx: gantry.web.Context) -> Result<gantry.auth.User, http.Response> needs { sql.Db, std.sys.Clock, gantry.native.Native } {
-    match current_admin(ctx) {
+priv fn require_admin_or_redirect(app: App, mut ctx: gantry.web.Context) -> Result<gantry.auth.User, http.Response> needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native } fails { gantry.auth.Error } {
+    match current_admin(ctx)? {
         .Some(u) => .Ok(u),
         .None => .Err(ctx.flash_redirect(app.signer, "/login", "alert", "Sign in to continue.")),
+    }
+}
+
+priv fn map_dispatch_error(
+    app: App,
+    route_id: u32,
+    mut ctx: gantry.web.Context,
+) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, gantry.native.Native, http.Client, gantry.mail.Mailer } fails { gantry.web.Error } {
+    try {
+        dispatch_route(app, route_id, mut ctx)?
+    } catch {
+        gantry.db.Error.Sql(e) => {
+            std.sys.Stdio.eprintln("vbc: database error on ${ctx.path}: $e")
+            fail gantry.web.Error.Internal { message: "database error" }
+        }
+        gantry.db.Error.Io(e) => {
+            std.sys.Stdio.eprintln("vbc: database io error on ${ctx.path}: $e")
+            fail gantry.web.Error.Internal { message: "database error" }
+        }
+        gantry.db.Error.InvalidUrl { detail }
+        | gantry.db.Error.InvalidMigration { detail, .. } => {
+            std.sys.Stdio.eprintln("vbc: database config error on ${ctx.path}: $detail")
+            fail gantry.web.Error.Internal { message: "database error" }
+        }
+        gantry.db.Error.DuplicateVersion { .. }
+        | gantry.db.Error.UnknownAppliedVersion { .. }
+        | gantry.db.Error.Irreversible { .. }
+        | gantry.db.Error.InvalidTableName { .. }
+        | gantry.db.Error.Stale
+        | gantry.db.Error.NoVersion
+        | gantry.db.Error.MalformedUtf8 => {
+            std.sys.Stdio.eprintln("vbc: database error on ${ctx.path}")
+            fail gantry.web.Error.Internal { message: "database error" }
+        }
+        gantry.storage.Error.TooManyPixels { pixels, max } => {
+            fail gantry.web.Error.BadRequest { message: "image too large ($pixels pixels, max $max)" }
+        }
+        gantry.storage.Error.Image(e) => {
+            fail gantry.web.Error.BadRequest { message: "invalid image: $e" }
+        }
+        gantry.storage.Error.Db(e) => {
+            std.sys.Stdio.eprintln("vbc: storage db error on ${ctx.path}: $e")
+            fail gantry.web.Error.Internal { message: "storage error" }
+        }
+        gantry.storage.Error.Io(e) => {
+            std.sys.Stdio.eprintln("vbc: storage io error on ${ctx.path}: $e")
+            fail gantry.web.Error.Internal { message: "storage error" }
+        }
+        gantry.storage.Error.NotFound => {
+            fail gantry.web.Error.NotFound
+        }
+        gantry.storage.Error.RandomFailed => {
+            std.sys.Stdio.eprintln("vbc: storage random error on ${ctx.path}")
+            fail gantry.web.Error.Internal { message: "storage error" }
+        }
+        gantry.auth.Error.Db(e) => {
+            std.sys.Stdio.eprintln("vbc: auth db error on ${ctx.path}: $e")
+            fail gantry.web.Error.Internal { message: "authentication service unavailable" }
+        }
+        gantry.auth.Error.Mail(e) => {
+            std.sys.Stdio.eprintln("vbc: auth mail error on ${ctx.path}: $e")
+            fail gantry.web.Error.Internal { message: "mail service unavailable" }
+        }
+        gantry.auth.Error.InvalidCredentials
+        | gantry.auth.Error.InvalidToken
+        | gantry.auth.Error.ExpiredToken
+        | gantry.auth.Error.NoSession => {
+            fail gantry.web.Error.Unauthorized
+        }
+        gantry.auth.Error.InvalidEmail
+        | gantry.auth.Error.EmailAlreadyTaken
+        | gantry.auth.Error.EmailUnchanged
+        | gantry.auth.Error.WeakPassword { .. }
+        | gantry.auth.Error.UnverifiedEmail => {
+            fail gantry.web.Error.BadRequest { message: "invalid account input" }
+        }
+        gantry.auth.Error.RateLimited { .. }
+        | gantry.auth.Error.TooManyAttempts => {
+            fail gantry.web.Error.TooManyRequests
+        }
+        gantry.auth.Error.DeliveryFailed
+        | gantry.auth.Error.InvalidConfig { .. }
+        | gantry.auth.Error.SignupDisabled
+        | gantry.auth.Error.SetupAlreadyDone
+        | gantry.auth.Error.HashFailed
+        | gantry.auth.Error.RandomFailed => {
+            std.sys.Stdio.eprintln("vbc: auth service error on ${ctx.path}")
+            fail gantry.web.Error.Internal { message: "authentication error" }
+        }
+        web_err => fail web_err,
     }
 }
 
@@ -299,11 +397,18 @@ pub fn handle_request(
     move req: http.Request,
     peer_ip: str,
     mut page_cache: gantry.web.PageCache,
-) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, gantry.native.Native, http.Client, gantry.mail.Mailer } {
-    let ver: Option<i64> = try { .Some(gantry.db.data_version()?) } catch { _ => .None }
+) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, gantry.native.Native, http.Client, gantry.mail.Mailer } {
+    let ver: Option<i64> = try {
+        .Some(gantry.db.data_version()?)
+    } catch {
+        db_err => {
+            std.sys.Stdio.eprintln("vbc: data_version check failed (bypassing page cache): $db_err")
+            .None
+        }
+    }
     app.router.dispatch(move req, peer_ip, ver, mut page_cache) { route_id, mut ctx =>
         try {
-            dispatch_route(app, route_id, mut ctx)?
+            map_dispatch_error(app, route_id, mut ctx)?
         }
     }
 }
@@ -312,11 +417,15 @@ priv fn dispatch_route(
     app: App,
     route_id: u32,
     mut ctx: gantry.web.Context,
-) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, gantry.native.Native, http.Client, gantry.mail.Mailer } fails { gantry.web.Error } {
+) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, gantry.native.Native, http.Client, gantry.mail.Mailer } fails { gantry.web.Error, gantry.db.Error, gantry.storage.Error, gantry.auth.Error } {
     let now_s = chicago_now_secs()
     if route_id == gantry.web.ROUTE_ERROR {
         let code_str = ctx.get_value("_error_status") ?? "500"
-        let code = (try { std.num.parse_u64(code_str)? } catch { _ => 500u64 }).to_u16()
+        let code = (try {
+            std.num.parse_u64(code_str)?
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => 500u64,
+        }).to_u16()
         let (st_code, doc) = render_error_page(app.assets, app.origin, now_s, code)
         return ctx.html(st_code, move doc)
     }
@@ -331,9 +440,9 @@ priv fn dispatch_route(
             ctx.html(200u16, render_area_page(app.assets, app.photos, app.origin, now_s, area)?)
         }
         R_SCHEDULE_HTMX => {
-            let s = try { get_or_create_site()? } catch { _ => fail gantry.web.Error.Internal { message: "site load failed" } }
-            let offset = parse_week_offset(ctx.query_value("week"))
-            let week = load_schedule_week(app.pp, now_s, offset, schedule_settings_of(s), true)
+            let s = get_or_create_site()?
+            let offset = parse_week_offset(ctx.query_value("week"))?
+            let week = load_schedule_week(app.pp, now_s, offset, schedule_settings_of(s), true)?
             ctx.add_header("Vary", "HX-Request")
             ctx.add_header("X-Robots-Tag", "noindex")
             ctx.html(200u16, render_schedule_fragment(s, week, offset, now_s, false))
@@ -344,15 +453,15 @@ priv fn dispatch_route(
             if has_week { ctx.add_header("X-Robots-Tag", "noindex") }
             ctx.html(200u16, move doc)
         }
-        R_WOD => ctx.html(200u16, render_wod_page(app.assets, now_s, ctx.query_value("date"))),
+        R_WOD => ctx.html(200u16, render_wod_page(app.assets, now_s, ctx.query_value("date"))?),
         R_PRIVACY => ctx.html(200u16, render_legal_page(app.assets, app.origin, now_s, true)?),
         R_TERMS => ctx.html(200u16, render_legal_page(app.assets, app.origin, now_s, false)?),
         R_PHOTOS => {
             let .Some(resp) = app.photos.serve(ctx.req, ctx.path) else { fail gantry.web.Error.NotFound }
             resp
         }
-        R_FAVICON => render_favicon_response(app.assets, ctx.query_value("v")),
-        R_MANIFEST => render_manifest_response(app.assets),
+        R_FAVICON => render_favicon_response(app.assets, ctx.query_value("v"))?,
+        R_MANIFEST => render_manifest_response(app.assets)?,
         R_ROBOTS => render_robots_response(app.origin),
         R_SITEMAP => render_sitemap_response(app.origin),
         R_LEGACY => {
@@ -381,8 +490,8 @@ priv fn dispatch_route(
         }
 
         R_LOGIN_FORM => {
-            if current_admin(ctx).is_some() { return ctx.redirect("/admin") }
-            let p = admin_page_meta(app.assets, app.signer, mut ctx, "Sign in", false)
+            if current_admin(ctx)?.is_some() { return ctx.redirect("/admin") }
+            let p = admin_page_meta(app.assets, app.signer, mut ctx, "Sign in", false)?
             ctx.html(200u16, render_login_page(app.assets, p))
         }
         R_LOGIN_SUBMIT => {
@@ -396,51 +505,79 @@ priv fn dispatch_route(
                     ctx.set_cookie("session", signed.token, .Some(gantry.auth.DEFAULT_IDLE_SECS.to_u64()))
                     ctx.redirect_see_other("/admin")
                 }
-                .Err(_) => ctx.flash_redirect(app.signer, "/login", "alert", "Invalid email or password."),
+                .Err(gantry.auth.Error.InvalidCredentials)
+                | .Err(gantry.auth.Error.InvalidEmail) => {
+                    ctx.flash_redirect(app.signer, "/login", "alert", "Invalid email or password.")
+                }
+                .Err(gantry.auth.Error.RateLimited { .. })
+                | .Err(gantry.auth.Error.TooManyAttempts) => {
+                    ctx.flash_redirect(app.signer, "/login", "alert", "Too many sign-in attempts. Please wait a few minutes and try again.")
+                }
+                .Err(other) => fail other,
             }
         }
         R_LOGOUT => {
             if ctx.cookie("session") is .Some(tok) {
-                let _ = try { gantry.auth.sign_out(tok)? } catch { _ => () }
+                try {
+                    gantry.auth.sign_out(tok)?
+                } catch {
+                    auth_err => std.sys.Stdio.eprintln("vbc: sign_out failed while clearing session cookie: $auth_err"),
+                }
             }
             ctx.clear_cookie("session")
             ctx.redirect_see_other("/login")
         }
         R_PWD_NEW => {
-            let p = admin_page_meta(app.assets, app.signer, mut ctx, "Forgot password", false)
+            let p = admin_page_meta(app.assets, app.signer, mut ctx, "Forgot password", false)?
             ctx.html(200u16, render_forgot_password_page(app.assets, p))
         }
         R_PWD_CREATE => {
             let email = gantry.auth.normalize_email(ctx.form_value("email_address"))
-            if try { gantry.auth.find_user_by_email(email)? } catch { _ => .None } is .Some(u) {
+            if gantry.auth.find_user_by_email(email)? is .Some(u) {
                 let tok = gantry.auth.reset_token(app.signer, u)
                 let link = "${app.origin}/passwords/$tok/edit"
-                let _ = try {
+                try {
                     gantry.mail.Mailer.send(gantry.mail.Message {
                         from: app.mail_from.clone(),
                         to: u.email_address,
                         subject: "Reset your password",
                         text: "Reset your password: $link",
                     })?
-                    true
                 } catch {
-                    _ => false,
+                    mail_err => {
+                        std.sys.Stdio.eprintln("vbc: password reset email delivery failed: $mail_err")
+                        fail gantry.web.Error.Internal { message: "unable to send password reset email" }
+                    }
                 }
             }
             ctx.flash_redirect(app.signer, "/login", "notice", "Password reset instructions sent (if user with that email address exists).")
         }
         R_PWD_EDIT => {
             let tok = ctx.param("token")
-            let valid = try { let _ = gantry.auth.verify_reset_token(app.signer, tok)?; true } catch { _ => false }
-            if !valid {
+            let verified: Option<gantry.auth.User> = try {
+                .Some(gantry.auth.verify_reset_token(app.signer, tok)?)
+            } catch {
+                gantry.auth.Error.InvalidToken
+                | gantry.auth.Error.ExpiredToken
+                | gantry.auth.Error.InvalidCredentials => .None,
+                other => fail other,
+            }
+            if verified.is_none() {
                 return ctx.flash_redirect(app.signer, "/passwords/new", "alert", "Password reset link is invalid or has expired.")
             }
-            let p = admin_page_meta(app.assets, app.signer, mut ctx, "Update password", false)
+            let p = admin_page_meta(app.assets, app.signer, mut ctx, "Update password", false)?
             ctx.html(200u16, render_edit_password_page(app.assets, p, tok))
         }
         R_PWD_UPDATE => {
             let tok = ctx.param("token")
-            let user_opt: Option<gantry.auth.User> = try { .Some(gantry.auth.verify_reset_token(app.signer, tok)?) } catch { _ => .None }
+            let user_opt: Option<gantry.auth.User> = try {
+                .Some(gantry.auth.verify_reset_token(app.signer, tok)?)
+            } catch {
+                gantry.auth.Error.InvalidToken
+                | gantry.auth.Error.ExpiredToken
+                | gantry.auth.Error.InvalidCredentials => .None,
+                other => fail other,
+            }
             let .Some(u) = user_opt else {
                 return ctx.flash_redirect(app.signer, "/passwords/new", "alert", "Password reset link is invalid or has expired.")
             }
@@ -450,11 +587,7 @@ priv fn dispatch_route(
             if !errs.is_empty() {
                 return ctx.flash_redirect(app.signer, "/passwords/$tok/edit", "alert", "${join_sentence(errs)}.")
             }
-            try {
-                gantry.auth.set_password(u.id, pwd, app.hash_cfg)?
-            } catch {
-                _ => fail gantry.web.Error.Internal { message: "update failed" },
-            }
+            gantry.auth.set_password(u.id, pwd, app.hash_cfg)?
             ctx.flash_redirect(app.signer, "/login", "notice", "Password has been reset.")
         }
 
@@ -467,21 +600,21 @@ priv fn dispatch_admin_route(
     route_id: u32,
     mut ctx: gantry.web.Context,
     now_s: i64,
-) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, gantry.native.Native, http.Client } fails { gantry.web.Error } {
-    let me = match require_admin_or_redirect(app, mut ctx) {
+) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, gantry.native.Native, http.Client } fails { gantry.web.Error, gantry.db.Error, gantry.storage.Error, gantry.auth.Error } {
+    let me = match require_admin_or_redirect(app, mut ctx)? {
         .Ok(u) => u,
         .Err(redir) => return redir,
     }
 
     match route_id {
         R_ADMIN_DASH => {
-            let s = try { get_or_create_site()? } catch { _ => fail gantry.web.Error.Internal { message: "site load failed" } }
-            let week = load_schedule_week(app.pp, now_s, 0, schedule_settings_of(s), false)
-            let p = admin_page_meta(app.assets, app.signer, mut ctx, "Dashboard", true)
+            let s = get_or_create_site()?
+            let week = load_schedule_week(app.pp, now_s, 0, schedule_settings_of(s), false)?
+            let p = admin_page_meta(app.assets, app.signer, mut ctx, "Dashboard", true)?
             ctx.html(200u16, render_dashboard_page(app.assets, p, week))
         }
         R_ADMIN_SCHED_REFRESH => {
-            let s = try { get_or_create_site()? } catch { _ => fail gantry.web.Error.Internal { message: "site load failed" } }
+            let s = get_or_create_site()?
             let res: Result<(), ServiceError> = try { refresh_schedule_weeks(app.pp, now_s, 0, SCHEDULE_NEAR_WEEKS, schedule_settings_of(s))? }
             match res {
                 .Ok(_) => ctx.flash_redirect(app.signer, "/admin", "notice", "Schedule refreshed from PushPress."),
@@ -491,20 +624,20 @@ priv fn dispatch_admin_route(
         R_ADMIN_FALLBACK => fail gantry.web.Error.NotFound,
 
         R_PILLARS_INDEX => {
-            let list = try { list_pillars()? } catch { _ => [] }
-            let p = admin_page_meta(app.assets, app.signer, mut ctx, "Pillars", true)
+            let list = list_pillars()?
+            let p = admin_page_meta(app.assets, app.signer, mut ctx, "Pillars", true)?
             ctx.html(200u16, render_resource_index(app.assets, p, "pillars", "Pillars", "Pillar", ["title", "body"], pillar_rows(list)))
         }
         R_PILLARS_NEW => {
-            let p = admin_page_meta(app.assets, app.signer, mut ctx, "New pillar", true)
+            let p = admin_page_meta(app.assets, app.signer, mut ctx, "New pillar", true)?
             let f = AdminForm { param: "pillar", action: "/admin/pillars", method: "post", values: Map.new(), errors: [], fields: pillar_fields(), cancel: "/admin/pillars" }
             ctx.html(200u16, render_resource_form_page(app.assets, app.photos, p, "New pillar", f))
         }
         R_PILLARS_CREATE => {
             let v = ctx.sent("pillar")
-            let errs = try { create_or_update_pillar(.None, v.clone())? } catch { _ => fail gantry.web.Error.Internal { message: "save failed" } }
+            let errs = create_or_update_pillar(.None, v.clone())?
             if !errs.is_empty() {
-                let p = admin_page_meta(app.assets, app.signer, mut ctx, "New pillar", true)
+                let p = admin_page_meta(app.assets, app.signer, mut ctx, "New pillar", true)?
                 let f = AdminForm { param: "pillar", action: "/admin/pillars", method: "post", values: v, errors: errs, fields: pillar_fields(), cancel: "/admin/pillars" }
                 return ctx.html(422u16, render_resource_form_page(app.assets, app.photos, p, "New pillar", f))
             }
@@ -512,18 +645,18 @@ priv fn dispatch_admin_route(
         }
         R_PILLARS_EDIT => {
             let id = ctx.param_i64("id")?
-            let .Some(item) = (try { get_pillar(id)? } catch { _ => .None }) else { fail gantry.web.Error.NotFound }
-            let p = admin_page_meta(app.assets, app.signer, mut ctx, "Edit pillar", true)
+            let .Some(item) = get_pillar(id)? else { fail gantry.web.Error.NotFound }
+            let p = admin_page_meta(app.assets, app.signer, mut ctx, "Edit pillar", true)?
             let f = AdminForm { param: "pillar", action: "/admin/pillars/$id", method: "patch", values: pillar_values(item), errors: [], fields: pillar_fields(), cancel: "/admin/pillars" }
             ctx.html(200u16, render_resource_form_page(app.assets, app.photos, p, "Edit pillar", f))
         }
         R_PILLARS_UPDATE => {
             let id = ctx.param_i64("id")?
-            let .Some(was) = (try { get_pillar(id)? } catch { _ => .None }) else { fail gantry.web.Error.NotFound }
+            let .Some(was) = get_pillar(id)? else { fail gantry.web.Error.NotFound }
             let v = merge_maps(pillar_values(was), ctx.sent("pillar"))
-            let errs = try { create_or_update_pillar(.Some(id), v.clone())? } catch { _ => fail gantry.web.Error.Internal { message: "save failed" } }
+            let errs = create_or_update_pillar(.Some(id), v.clone())?
             if !errs.is_empty() {
-                let p = admin_page_meta(app.assets, app.signer, mut ctx, "Edit pillar", true)
+                let p = admin_page_meta(app.assets, app.signer, mut ctx, "Edit pillar", true)?
                 let f = AdminForm { param: "pillar", action: "/admin/pillars/$id", method: "patch", values: v, errors: errs, fields: pillar_fields(), cancel: "/admin/pillars" }
                 return ctx.html(422u16, render_resource_form_page(app.assets, app.photos, p, "Edit pillar", f))
             }
@@ -531,26 +664,26 @@ priv fn dispatch_admin_route(
         }
         R_PILLARS_DELETE => {
             let id = ctx.param_i64("id")?
-            let _ = try { gantry.db.exec("DELETE FROM pillars WHERE id = $1", [sql.Val.Int(id)])? } catch { _ => fail gantry.web.Error.Internal { message: "delete failed" } }
-            let _ = try { gantry.db.bump_version()? } catch { _ => 0 }
+            let _ = gantry.db.exec("DELETE FROM pillars WHERE id = $1", [sql.Val.Int(id)])?
+            bump_version_logged("delete pillar")
             ctx.flash_redirect(app.signer, "/admin/pillars", "notice", "Pillar deleted.")
         }
 
         R_SERVICES_INDEX => {
-            let list = try { list_services()? } catch { _ => [] }
-            let p = admin_page_meta(app.assets, app.signer, mut ctx, "Services", true)
+            let list = list_services()?
+            let p = admin_page_meta(app.assets, app.signer, mut ctx, "Services", true)?
             ctx.html(200u16, render_resource_index(app.assets, p, "services", "Services", "Service", ["name", "blurb"], service_rows(list)))
         }
         R_SERVICES_NEW => {
-            let p = admin_page_meta(app.assets, app.signer, mut ctx, "New service", true)
+            let p = admin_page_meta(app.assets, app.signer, mut ctx, "New service", true)?
             let f = AdminForm { param: "service", action: "/admin/services", method: "post", values: Map.new(), errors: [], fields: service_fields(), cancel: "/admin/services" }
             ctx.html(200u16, render_resource_form_page(app.assets, app.photos, p, "New service", f))
         }
         R_SERVICES_CREATE => {
             let v = ctx.sent("service")
-            let (new_id, errs) = try { create_or_update_service(.None, mut v, false)? } catch { _ => fail gantry.web.Error.Internal { message: "save failed" } }
+            let (new_id, errs) = create_or_update_service(.None, mut v, false)?
             if !errs.is_empty() {
-                let p = admin_page_meta(app.assets, app.signer, mut ctx, "New service", true)
+                let p = admin_page_meta(app.assets, app.signer, mut ctx, "New service", true)?
                 let f = AdminForm { param: "service", action: "/admin/services", method: "post", values: v, errors: errs, fields: service_fields(), cancel: "/admin/services" }
                 return ctx.html(422u16, render_resource_form_page(app.assets, app.photos, p, "New service", f))
             }
@@ -559,21 +692,21 @@ priv fn dispatch_admin_route(
         }
         R_SERVICES_EDIT => {
             let id = ctx.param_i64("id")?
-            let .Some(item) = (try { get_service(id)? } catch { _ => .None }) else { fail gantry.web.Error.NotFound }
-            let p = admin_page_meta(app.assets, app.signer, mut ctx, "Edit service", true)
-            let blob = try { app.photos.find(gantry.storage.Ref { record_type: "Service", record_id: id, name: "photo" })? } catch { _ => .None }
+            let .Some(item) = get_service(id)? else { fail gantry.web.Error.NotFound }
+            let p = admin_page_meta(app.assets, app.signer, mut ctx, "Edit service", true)?
+            let blob = app.photos.find(gantry.storage.Ref { record_type: "Service", record_id: id, name: "photo" })?
             let f = AdminForm { param: "service", action: "/admin/services/$id", method: "patch", values: service_values(item), errors: [], fields: service_fields(), photo_blob: blob, cancel: "/admin/services" }
             ctx.html(200u16, render_resource_form_page(app.assets, app.photos, p, "Edit service", f))
         }
         R_SERVICES_UPDATE => {
             let id = ctx.param_i64("id")?
-            let .Some(was) = (try { get_service(id)? } catch { _ => .None }) else { fail gantry.web.Error.NotFound }
+            let .Some(was) = get_service(id)? else { fail gantry.web.Error.NotFound }
             let v = merge_maps(service_values(was), ctx.sent("service"))
             let removed = photo_removed_in_form(ctx, "service", "photo")
-            let (_, errs) = try { create_or_update_service(.Some(id), mut v, removed)? } catch { _ => fail gantry.web.Error.Internal { message: "save failed" } }
+            let (_, errs) = create_or_update_service(.Some(id), mut v, removed)?
             if !errs.is_empty() {
-                let p = admin_page_meta(app.assets, app.signer, mut ctx, "Edit service", true)
-                let blob = try { app.photos.find(gantry.storage.Ref { record_type: "Service", record_id: id, name: "photo" })? } catch { _ => .None }
+                let p = admin_page_meta(app.assets, app.signer, mut ctx, "Edit service", true)?
+                let blob = app.photos.find(gantry.storage.Ref { record_type: "Service", record_id: id, name: "photo" })?
                 let f = AdminForm { param: "service", action: "/admin/services/$id", method: "patch", values: v, errors: errs, fields: service_fields(), photo_blob: blob, cancel: "/admin/services" }
                 return ctx.html(422u16, render_resource_form_page(app.assets, app.photos, p, "Edit service", f))
             }
@@ -582,27 +715,27 @@ priv fn dispatch_admin_route(
         }
         R_SERVICES_DELETE => {
             let id = ctx.param_i64("id")?
-            let _ = try { app.photos.purge_slot(gantry.storage.Ref { record_type: "Service", record_id: id, name: "photo" })? } catch { _ => () }
-            let _ = try { gantry.db.exec("DELETE FROM services WHERE id = $1", [sql.Val.Int(id)])? } catch { _ => fail gantry.web.Error.Internal { message: "delete failed" } }
-            let _ = try { gantry.db.bump_version()? } catch { _ => 0 }
+            app.photos.purge_slot(gantry.storage.Ref { record_type: "Service", record_id: id, name: "photo" })?
+            let _ = gantry.db.exec("DELETE FROM services WHERE id = $1", [sql.Val.Int(id)])?
+            bump_version_logged("delete service")
             ctx.flash_redirect(app.signer, "/admin/services", "notice", "Service deleted.")
         }
 
         R_STEPS_INDEX => {
-            let list = try { list_steps()? } catch { _ => [] }
-            let p = admin_page_meta(app.assets, app.signer, mut ctx, "What to expect steps", true)
+            let list = list_steps()?
+            let p = admin_page_meta(app.assets, app.signer, mut ctx, "What to expect steps", true)?
             ctx.html(200u16, render_resource_index(app.assets, p, "steps", "What to expect steps", "What to expect step", ["title", "body"], step_rows(list)))
         }
         R_STEPS_NEW => {
-            let p = admin_page_meta(app.assets, app.signer, mut ctx, "New what to expect step", true)
+            let p = admin_page_meta(app.assets, app.signer, mut ctx, "New what to expect step", true)?
             let f = AdminForm { param: "step", action: "/admin/steps", method: "post", values: Map.new(), errors: [], fields: step_fields(), cancel: "/admin/steps" }
             ctx.html(200u16, render_resource_form_page(app.assets, app.photos, p, "New what to expect step", f))
         }
         R_STEPS_CREATE => {
             let v = ctx.sent("step")
-            let errs = try { create_or_update_step(.None, v.clone())? } catch { _ => fail gantry.web.Error.Internal { message: "save failed" } }
+            let errs = create_or_update_step(.None, v.clone())?
             if !errs.is_empty() {
-                let p = admin_page_meta(app.assets, app.signer, mut ctx, "New what to expect step", true)
+                let p = admin_page_meta(app.assets, app.signer, mut ctx, "New what to expect step", true)?
                 let f = AdminForm { param: "step", action: "/admin/steps", method: "post", values: v, errors: errs, fields: step_fields(), cancel: "/admin/steps" }
                 return ctx.html(422u16, render_resource_form_page(app.assets, app.photos, p, "New what to expect step", f))
             }
@@ -610,18 +743,18 @@ priv fn dispatch_admin_route(
         }
         R_STEPS_EDIT => {
             let id = ctx.param_i64("id")?
-            let .Some(item) = (try { get_step(id)? } catch { _ => .None }) else { fail gantry.web.Error.NotFound }
-            let p = admin_page_meta(app.assets, app.signer, mut ctx, "Edit what to expect step", true)
+            let .Some(item) = get_step(id)? else { fail gantry.web.Error.NotFound }
+            let p = admin_page_meta(app.assets, app.signer, mut ctx, "Edit what to expect step", true)?
             let f = AdminForm { param: "step", action: "/admin/steps/$id", method: "patch", values: step_values(item), errors: [], fields: step_fields(), cancel: "/admin/steps" }
             ctx.html(200u16, render_resource_form_page(app.assets, app.photos, p, "Edit what to expect step", f))
         }
         R_STEPS_UPDATE => {
             let id = ctx.param_i64("id")?
-            let .Some(was) = (try { get_step(id)? } catch { _ => .None }) else { fail gantry.web.Error.NotFound }
+            let .Some(was) = get_step(id)? else { fail gantry.web.Error.NotFound }
             let v = merge_maps(step_values(was), ctx.sent("step"))
-            let errs = try { create_or_update_step(.Some(id), v.clone())? } catch { _ => fail gantry.web.Error.Internal { message: "save failed" } }
+            let errs = create_or_update_step(.Some(id), v.clone())?
             if !errs.is_empty() {
-                let p = admin_page_meta(app.assets, app.signer, mut ctx, "Edit what to expect step", true)
+                let p = admin_page_meta(app.assets, app.signer, mut ctx, "Edit what to expect step", true)?
                 let f = AdminForm { param: "step", action: "/admin/steps/$id", method: "patch", values: v, errors: errs, fields: step_fields(), cancel: "/admin/steps" }
                 return ctx.html(422u16, render_resource_form_page(app.assets, app.photos, p, "Edit what to expect step", f))
             }
@@ -629,26 +762,26 @@ priv fn dispatch_admin_route(
         }
         R_STEPS_DELETE => {
             let id = ctx.param_i64("id")?
-            let _ = try { gantry.db.exec("DELETE FROM steps WHERE id = $1", [sql.Val.Int(id)])? } catch { _ => fail gantry.web.Error.Internal { message: "delete failed" } }
-            let _ = try { gantry.db.bump_version()? } catch { _ => 0 }
+            let _ = gantry.db.exec("DELETE FROM steps WHERE id = $1", [sql.Val.Int(id)])?
+            bump_version_logged("delete step")
             ctx.flash_redirect(app.signer, "/admin/steps", "notice", "What to expect step deleted.")
         }
 
         R_MEMOPTS_INDEX => {
-            let list = try { list_membership_options()? } catch { _ => [] }
-            let p = admin_page_meta(app.assets, app.signer, mut ctx, "Membership options", true)
+            let list = list_membership_options()?
+            let p = admin_page_meta(app.assets, app.signer, mut ctx, "Membership options", true)?
             ctx.html(200u16, render_resource_index(app.assets, p, "membership_options", "Membership options", "Membership option", ["name", "description"], membership_option_rows(list)))
         }
         R_MEMOPTS_NEW => {
-            let p = admin_page_meta(app.assets, app.signer, mut ctx, "New membership option", true)
+            let p = admin_page_meta(app.assets, app.signer, mut ctx, "New membership option", true)?
             let f = AdminForm { param: "membership_option", action: "/admin/membership_options", method: "post", values: Map.new(), errors: [], fields: membership_option_fields(), cancel: "/admin/membership_options" }
             ctx.html(200u16, render_resource_form_page(app.assets, app.photos, p, "New membership option", f))
         }
         R_MEMOPTS_CREATE => {
             let v = ctx.sent("membership_option")
-            let errs = try { create_or_update_membership_option(.None, v.clone())? } catch { _ => fail gantry.web.Error.Internal { message: "save failed" } }
+            let errs = create_or_update_membership_option(.None, v.clone())?
             if !errs.is_empty() {
-                let p = admin_page_meta(app.assets, app.signer, mut ctx, "New membership option", true)
+                let p = admin_page_meta(app.assets, app.signer, mut ctx, "New membership option", true)?
                 let f = AdminForm { param: "membership_option", action: "/admin/membership_options", method: "post", values: v, errors: errs, fields: membership_option_fields(), cancel: "/admin/membership_options" }
                 return ctx.html(422u16, render_resource_form_page(app.assets, app.photos, p, "New membership option", f))
             }
@@ -656,18 +789,18 @@ priv fn dispatch_admin_route(
         }
         R_MEMOPTS_EDIT => {
             let id = ctx.param_i64("id")?
-            let .Some(item) = (try { get_membership_option(id)? } catch { _ => .None }) else { fail gantry.web.Error.NotFound }
-            let p = admin_page_meta(app.assets, app.signer, mut ctx, "Edit membership option", true)
+            let .Some(item) = get_membership_option(id)? else { fail gantry.web.Error.NotFound }
+            let p = admin_page_meta(app.assets, app.signer, mut ctx, "Edit membership option", true)?
             let f = AdminForm { param: "membership_option", action: "/admin/membership_options/$id", method: "patch", values: membership_option_values(item), errors: [], fields: membership_option_fields(), cancel: "/admin/membership_options" }
             ctx.html(200u16, render_resource_form_page(app.assets, app.photos, p, "Edit membership option", f))
         }
         R_MEMOPTS_UPDATE => {
             let id = ctx.param_i64("id")?
-            let .Some(was) = (try { get_membership_option(id)? } catch { _ => .None }) else { fail gantry.web.Error.NotFound }
+            let .Some(was) = get_membership_option(id)? else { fail gantry.web.Error.NotFound }
             let v = merge_maps(membership_option_values(was), ctx.sent("membership_option"))
-            let errs = try { create_or_update_membership_option(.Some(id), v.clone())? } catch { _ => fail gantry.web.Error.Internal { message: "save failed" } }
+            let errs = create_or_update_membership_option(.Some(id), v.clone())?
             if !errs.is_empty() {
-                let p = admin_page_meta(app.assets, app.signer, mut ctx, "Edit membership option", true)
+                let p = admin_page_meta(app.assets, app.signer, mut ctx, "Edit membership option", true)?
                 let f = AdminForm { param: "membership_option", action: "/admin/membership_options/$id", method: "patch", values: v, errors: errs, fields: membership_option_fields(), cancel: "/admin/membership_options" }
                 return ctx.html(422u16, render_resource_form_page(app.assets, app.photos, p, "Edit membership option", f))
             }
@@ -675,18 +808,18 @@ priv fn dispatch_admin_route(
         }
         R_MEMOPTS_DELETE => {
             let id = ctx.param_i64("id")?
-            let _ = try { gantry.db.exec("DELETE FROM membership_options WHERE id = $1", [sql.Val.Int(id)])? } catch { _ => fail gantry.web.Error.Internal { message: "delete failed" } }
-            let _ = try { gantry.db.bump_version()? } catch { _ => 0 }
+            let _ = gantry.db.exec("DELETE FROM membership_options WHERE id = $1", [sql.Val.Int(id)])?
+            bump_version_logged("delete membership option")
             ctx.flash_redirect(app.signer, "/admin/membership_options", "notice", "Membership option deleted.")
         }
 
         R_STAFF_INDEX => {
-            let list = try { list_staff_members()? } catch { _ => [] }
-            let p = admin_page_meta(app.assets, app.signer, mut ctx, "Staff", true)
+            let list = list_staff_members()?
+            let p = admin_page_meta(app.assets, app.signer, mut ctx, "Staff", true)?
             ctx.html(200u16, render_resource_index(app.assets, p, "staff_members", "Staff", "Staff", ["name", "kind", "role", "certification"], staff_member_rows(list)))
         }
         R_STAFF_NEW => {
-            let p = admin_page_meta(app.assets, app.signer, mut ctx, "New staff", true)
+            let p = admin_page_meta(app.assets, app.signer, mut ctx, "New staff", true)?
             let defaults = Map.new<str, str>()
             defaults.insert("kind", "coach")
             let f = AdminForm { param: "staff_member", action: "/admin/staff_members", method: "post", values: defaults, errors: [], fields: staff_member_fields(), cancel: "/admin/staff_members" }
@@ -696,9 +829,9 @@ priv fn dispatch_admin_route(
             let defaults = Map.new<str, str>()
             defaults.insert("kind", "coach")
             let v = merge_maps(defaults, ctx.sent("staff_member"))
-            let (new_id, errs) = try { create_or_update_staff_member(.None, v.clone(), false)? } catch { _ => fail gantry.web.Error.Internal { message: "save failed" } }
+            let (new_id, errs) = create_or_update_staff_member(.None, v.clone(), false)?
             if !errs.is_empty() {
-                let p = admin_page_meta(app.assets, app.signer, mut ctx, "New staff", true)
+                let p = admin_page_meta(app.assets, app.signer, mut ctx, "New staff", true)?
                 let f = AdminForm { param: "staff_member", action: "/admin/staff_members", method: "post", values: v, errors: errs, fields: staff_member_fields(), cancel: "/admin/staff_members" }
                 return ctx.html(422u16, render_resource_form_page(app.assets, app.photos, p, "New staff", f))
             }
@@ -707,21 +840,21 @@ priv fn dispatch_admin_route(
         }
         R_STAFF_EDIT => {
             let id = ctx.param_i64("id")?
-            let .Some(item) = (try { get_staff_member(id)? } catch { _ => .None }) else { fail gantry.web.Error.NotFound }
-            let p = admin_page_meta(app.assets, app.signer, mut ctx, "Edit staff", true)
-            let blob = try { app.photos.find(gantry.storage.Ref { record_type: "StaffMember", record_id: id, name: "photo" })? } catch { _ => .None }
+            let .Some(item) = get_staff_member(id)? else { fail gantry.web.Error.NotFound }
+            let p = admin_page_meta(app.assets, app.signer, mut ctx, "Edit staff", true)?
+            let blob = app.photos.find(gantry.storage.Ref { record_type: "StaffMember", record_id: id, name: "photo" })?
             let f = AdminForm { param: "staff_member", action: "/admin/staff_members/$id", method: "patch", values: staff_member_values(item), errors: [], fields: staff_member_fields(), photo_blob: blob, cancel: "/admin/staff_members" }
             ctx.html(200u16, render_resource_form_page(app.assets, app.photos, p, "Edit staff", f))
         }
         R_STAFF_UPDATE => {
             let id = ctx.param_i64("id")?
-            let .Some(was) = (try { get_staff_member(id)? } catch { _ => .None }) else { fail gantry.web.Error.NotFound }
+            let .Some(was) = get_staff_member(id)? else { fail gantry.web.Error.NotFound }
             let v = merge_maps(staff_member_values(was), ctx.sent("staff_member"))
             let removed = photo_removed_in_form(ctx, "staff_member", "photo")
-            let (_, errs) = try { create_or_update_staff_member(.Some(id), v.clone(), removed)? } catch { _ => fail gantry.web.Error.Internal { message: "save failed" } }
+            let (_, errs) = create_or_update_staff_member(.Some(id), v.clone(), removed)?
             if !errs.is_empty() {
-                let p = admin_page_meta(app.assets, app.signer, mut ctx, "Edit staff", true)
-                let blob = try { app.photos.find(gantry.storage.Ref { record_type: "StaffMember", record_id: id, name: "photo" })? } catch { _ => .None }
+                let p = admin_page_meta(app.assets, app.signer, mut ctx, "Edit staff", true)?
+                let blob = app.photos.find(gantry.storage.Ref { record_type: "StaffMember", record_id: id, name: "photo" })?
                 let f = AdminForm { param: "staff_member", action: "/admin/staff_members/$id", method: "patch", values: v, errors: errs, fields: staff_member_fields(), photo_blob: blob, cancel: "/admin/staff_members" }
                 return ctx.html(422u16, render_resource_form_page(app.assets, app.photos, p, "Edit staff", f))
             }
@@ -730,27 +863,27 @@ priv fn dispatch_admin_route(
         }
         R_STAFF_DELETE => {
             let id = ctx.param_i64("id")?
-            let _ = try { app.photos.purge_slot(gantry.storage.Ref { record_type: "StaffMember", record_id: id, name: "photo" })? } catch { _ => () }
-            let _ = try { gantry.db.exec("DELETE FROM staff_members WHERE id = $1", [sql.Val.Int(id)])? } catch { _ => fail gantry.web.Error.Internal { message: "delete failed" } }
-            let _ = try { gantry.db.bump_version()? } catch { _ => 0 }
+            app.photos.purge_slot(gantry.storage.Ref { record_type: "StaffMember", record_id: id, name: "photo" })?
+            let _ = gantry.db.exec("DELETE FROM staff_members WHERE id = $1", [sql.Val.Int(id)])?
+            bump_version_logged("delete staff member")
             ctx.flash_redirect(app.signer, "/admin/staff_members", "notice", "Staff deleted.")
         }
 
         R_FAQS_INDEX => {
-            let list = try { list_faqs()? } catch { _ => [] }
-            let p = admin_page_meta(app.assets, app.signer, mut ctx, "FAQs", true)
+            let list = list_faqs()?
+            let p = admin_page_meta(app.assets, app.signer, mut ctx, "FAQs", true)?
             ctx.html(200u16, render_resource_index(app.assets, p, "faqs", "FAQs", "FAQ", ["question", "answer"], faq_rows(list)))
         }
         R_FAQS_NEW => {
-            let p = admin_page_meta(app.assets, app.signer, mut ctx, "New faq", true)
+            let p = admin_page_meta(app.assets, app.signer, mut ctx, "New faq", true)?
             let f = AdminForm { param: "faq", action: "/admin/faqs", method: "post", values: Map.new(), errors: [], fields: faq_fields(), cancel: "/admin/faqs" }
             ctx.html(200u16, render_resource_form_page(app.assets, app.photos, p, "New faq", f))
         }
         R_FAQS_CREATE => {
             let v = ctx.sent("faq")
-            let errs = try { create_or_update_faq(.None, v.clone())? } catch { _ => fail gantry.web.Error.Internal { message: "save failed" } }
+            let errs = create_or_update_faq(.None, v.clone())?
             if !errs.is_empty() {
-                let p = admin_page_meta(app.assets, app.signer, mut ctx, "New faq", true)
+                let p = admin_page_meta(app.assets, app.signer, mut ctx, "New faq", true)?
                 let f = AdminForm { param: "faq", action: "/admin/faqs", method: "post", values: v, errors: errs, fields: faq_fields(), cancel: "/admin/faqs" }
                 return ctx.html(422u16, render_resource_form_page(app.assets, app.photos, p, "New faq", f))
             }
@@ -758,18 +891,18 @@ priv fn dispatch_admin_route(
         }
         R_FAQS_EDIT => {
             let id = ctx.param_i64("id")?
-            let .Some(item) = (try { get_faq(id)? } catch { _ => .None }) else { fail gantry.web.Error.NotFound }
-            let p = admin_page_meta(app.assets, app.signer, mut ctx, "Edit faq", true)
+            let .Some(item) = get_faq(id)? else { fail gantry.web.Error.NotFound }
+            let p = admin_page_meta(app.assets, app.signer, mut ctx, "Edit faq", true)?
             let f = AdminForm { param: "faq", action: "/admin/faqs/$id", method: "patch", values: faq_values(item), errors: [], fields: faq_fields(), cancel: "/admin/faqs" }
             ctx.html(200u16, render_resource_form_page(app.assets, app.photos, p, "Edit faq", f))
         }
         R_FAQS_UPDATE => {
             let id = ctx.param_i64("id")?
-            let .Some(was) = (try { get_faq(id)? } catch { _ => .None }) else { fail gantry.web.Error.NotFound }
+            let .Some(was) = get_faq(id)? else { fail gantry.web.Error.NotFound }
             let v = merge_maps(faq_values(was), ctx.sent("faq"))
-            let errs = try { create_or_update_faq(.Some(id), v.clone())? } catch { _ => fail gantry.web.Error.Internal { message: "save failed" } }
+            let errs = create_or_update_faq(.Some(id), v.clone())?
             if !errs.is_empty() {
-                let p = admin_page_meta(app.assets, app.signer, mut ctx, "Edit faq", true)
+                let p = admin_page_meta(app.assets, app.signer, mut ctx, "Edit faq", true)?
                 let f = AdminForm { param: "faq", action: "/admin/faqs/$id", method: "patch", values: v, errors: errs, fields: faq_fields(), cancel: "/admin/faqs" }
                 return ctx.html(422u16, render_resource_form_page(app.assets, app.photos, p, "Edit faq", f))
             }
@@ -777,64 +910,52 @@ priv fn dispatch_admin_route(
         }
         R_FAQS_DELETE => {
             let id = ctx.param_i64("id")?
-            let _ = try { gantry.db.exec("DELETE FROM faqs WHERE id = $1", [sql.Val.Int(id)])? } catch { _ => fail gantry.web.Error.Internal { message: "delete failed" } }
-            let _ = try { gantry.db.bump_version()? } catch { _ => 0 }
+            let _ = gantry.db.exec("DELETE FROM faqs WHERE id = $1", [sql.Val.Int(id)])?
+            bump_version_logged("delete faq")
             ctx.flash_redirect(app.signer, "/admin/faqs", "notice", "FAQ deleted.")
         }
 
         R_USERS_INDEX => {
-            let users = try { list_users()? } catch { _ => [] }
-            let p = admin_page_meta(app.assets, app.signer, mut ctx, "Admins", true)
+            let users = list_users()?
+            let p = admin_page_meta(app.assets, app.signer, mut ctx, "Admins", true)?
             ctx.html(200u16, render_users_index_page(app.assets, p, users, me.id))
         }
         R_USERS_NEW => {
-            let p = admin_page_meta(app.assets, app.signer, mut ctx, "Add admin", true)
+            let p = admin_page_meta(app.assets, app.signer, mut ctx, "Add admin", true)?
             ctx.html(200u16, render_user_form_page(app.assets, p, "Add admin", "/admin/users", false, "", []))
         }
         R_USERS_CREATE => {
             let email = gantry.auth.normalize_email(ctx.form_value("user[email_address]"))
             let pwd = ctx.form_value("user[password]")
             let conf = ctx.form_value("user[password_confirmation]")
-            let errs = validate_admin_user(0, email, pwd, conf, true)
+            let errs = validate_admin_user(0, email, pwd, conf, true)?
             if !errs.is_empty() {
-                let p = admin_page_meta(app.assets, app.signer, mut ctx, "Add admin", true)
+                let p = admin_page_meta(app.assets, app.signer, mut ctx, "Add admin", true)?
                 return ctx.html(422u16, render_user_form_page(app.assets, p, "Add admin", "/admin/users", false, email, errs))
             }
-            let _ = try {
-                gantry.auth.create_user_direct(email, pwd, app.hash_cfg)?
-            } catch {
-                _ => fail gantry.web.Error.Internal { message: "create user failed" },
-            }
+            let _ = gantry.auth.create_user_direct(email, pwd, app.hash_cfg)?
             ctx.flash_redirect(app.signer, "/admin/users", "notice", "Admin added.")
         }
         R_USERS_EDIT => {
             let id = ctx.param_i64("id")?
-            let .Some(u) = (try { gantry.auth.find_user_by_id(id)? } catch { _ => .None }) else { fail gantry.web.Error.NotFound }
-            let p = admin_page_meta(app.assets, app.signer, mut ctx, "Edit admin", true)
+            let .Some(u) = gantry.auth.find_user_by_id(id)? else { fail gantry.web.Error.NotFound }
+            let p = admin_page_meta(app.assets, app.signer, mut ctx, "Edit admin", true)?
             ctx.html(200u16, render_user_form_page(app.assets, p, "Edit admin", "/admin/users/$id", true, u.email_address, []))
         }
         R_USERS_UPDATE => {
             let id = ctx.param_i64("id")?
-            let .Some(u) = (try { gantry.auth.find_user_by_id(id)? } catch { _ => .None }) else { fail gantry.web.Error.NotFound }
+            let .Some(u) = gantry.auth.find_user_by_id(id)? else { fail gantry.web.Error.NotFound }
             let email = gantry.auth.normalize_email(ctx.form_value("user[email_address]"))
             let pwd = ctx.form_value("user[password]")
             let conf = ctx.form_value("user[password_confirmation]")
-            let errs = validate_admin_user(u.id, email, pwd, conf, false)
+            let errs = validate_admin_user(u.id, email, pwd, conf, false)?
             if !errs.is_empty() {
-                let p = admin_page_meta(app.assets, app.signer, mut ctx, "Edit admin", true)
+                let p = admin_page_meta(app.assets, app.signer, mut ctx, "Edit admin", true)?
                 return ctx.html(422u16, render_user_form_page(app.assets, p, "Edit admin", "/admin/users/$id", true, email, errs))
             }
-            try {
-                gantry.auth.set_email(u.id, email)?
-            } catch {
-                _ => fail gantry.web.Error.Internal { message: "update failed" },
-            }
+            gantry.auth.set_email(u.id, email)?
             if !pwd.is_empty() {
-                try {
-                    gantry.auth.set_password(u.id, pwd, app.hash_cfg)?
-                } catch {
-                    _ => fail gantry.web.Error.Internal { message: "update failed" },
-                }
+                gantry.auth.set_password(u.id, pwd, app.hash_cfg)?
             }
             ctx.flash_redirect(app.signer, "/admin/users", "notice", "Admin saved.")
         }
@@ -843,23 +964,23 @@ priv fn dispatch_admin_route(
             if id == me.id {
                 return ctx.flash_redirect(app.signer, "/admin/users", "alert", "You can't remove yourself.")
             }
-            let _ = try { gantry.db.exec("DELETE FROM users WHERE id = $1", [sql.Val.Int(id)])? } catch { _ => fail gantry.web.Error.Internal { message: "delete failed" } }
+            let _ = gantry.db.exec("DELETE FROM users WHERE id = $1", [sql.Val.Int(id)])?
             ctx.flash_redirect(app.signer, "/admin/users", "notice", "Admin removed.")
         }
 
         R_SITE_EDIT_REDIRECT => ctx.redirect_permanent("/admin/site/contact/edit"),
         R_SITE_EDIT => {
             let .Some(sec) = find_site_section(ctx.param("section")) else { fail gantry.web.Error.NotFound }
-            let st = try { get_or_create_site()? } catch { _ => fail gantry.web.Error.Internal { message: "site load failed" } }
-            let vals = try { read_site_column_values(st.id, columns_of_fields(sec.fields))? } catch { _ => Map.new() }
-            let p = admin_page_meta(app.assets, app.signer, mut ctx, sec.name, true)
-            let blob = try { app.photos.find(gantry.storage.Ref { record_type: "Site", record_id: st.id, name: "hero_photo" })? } catch { _ => .None }
+            let st = get_or_create_site()?
+            let vals = read_site_column_values(st.id, columns_of_fields(sec.fields))?
+            let p = admin_page_meta(app.assets, app.signer, mut ctx, sec.name, true)?
+            let blob = app.photos.find(gantry.storage.Ref { record_type: "Site", record_id: st.id, name: "hero_photo" })?
             let f = AdminForm { param: "site", action: "/admin/site/${sec.slug}", method: "patch", values: vals, errors: [], fields: sec.fields, photo_blob: blob, section: true }
             ctx.html(200u16, render_site_section_page(app.assets, app.photos, p, sec.name, f))
         }
         R_SITE_UPDATE => {
             let .Some(sec) = find_site_section(ctx.param("section")) else { fail gantry.web.Error.NotFound }
-            let st = try { get_or_create_site()? } catch { _ => fail gantry.web.Error.Internal { message: "site load failed" } }
+            let st = get_or_create_site()?
             let cols = columns_of_fields(sec.fields)
             let sent = filter_sent(ctx.sent("site"), cols)
             for fld in sec.fields {
@@ -869,13 +990,13 @@ priv fn dispatch_admin_route(
             }
             let errs = validate_site_fields(mut sent)
             if !errs.is_empty() {
-                let vals = merge_maps(try { read_site_column_values(st.id, cols)? } catch { _ => Map.new() }, sent)
-                let p = admin_page_meta(app.assets, app.signer, mut ctx, sec.name, true)
-                let blob = try { app.photos.find(gantry.storage.Ref { record_type: "Site", record_id: st.id, name: "hero_photo" })? } catch { _ => .None }
+                let vals = merge_maps(read_site_column_values(st.id, cols)?, sent)
+                let p = admin_page_meta(app.assets, app.signer, mut ctx, sec.name, true)?
+                let blob = app.photos.find(gantry.storage.Ref { record_type: "Site", record_id: st.id, name: "hero_photo" })?
                 let f = AdminForm { param: "site", action: "/admin/site/${sec.slug}", method: "patch", values: vals, errors: errs, fields: sec.fields, photo_blob: blob, section: true }
                 return ctx.html(422u16, render_site_section_page(app.assets, app.photos, p, sec.name, f))
             }
-            try { save_site_columns(st.id, sent)? } catch { _ => fail gantry.web.Error.Internal { message: "save failed" } }
+            save_site_columns(st.id, sent)?
             for fld in sec.fields {
                 if fld.kind == "file" {
                     save_uploaded_photo(app.photos, ctx, "site", fld.name, "Site", st.id)?
@@ -884,95 +1005,95 @@ priv fn dispatch_admin_route(
             ctx.flash_redirect(app.signer, "/admin/site/${sec.slug}/edit", "notice", "${sec.name} saved.")
         }
         R_ANNOUNCE_EDIT => {
-            let st = try { get_or_create_site()? } catch { _ => fail gantry.web.Error.Internal { message: "site load failed" } }
-            let p = admin_page_meta(app.assets, app.signer, mut ctx, "Announcement bar", true)
+            let st = get_or_create_site()?
+            let p = admin_page_meta(app.assets, app.signer, mut ctx, "Announcement bar", true)?
             ctx.html(200u16, render_announcement_page(app.assets, p, st, []))
         }
         R_ANNOUNCE_UPDATE => {
-            let st = try { get_or_create_site()? } catch { _ => fail gantry.web.Error.Internal { message: "site load failed" } }
+            let st = get_or_create_site()?
             let sent = filter_sent(ctx.sent("site"), ["announcement", "announcement_url", "announcement_visible"])
-            try { save_site_columns(st.id, sent)? } catch { _ => fail gantry.web.Error.Internal { message: "save failed" } }
+            save_site_columns(st.id, sent)?
             ctx.flash_redirect(app.signer, "/admin/announcement/edit", "notice", "Announcement bar saved.")
         }
 
         R_SET_REDIRECT => ctx.redirect_permanent("/admin/settings/theme/edit"),
         R_SET_THEME_EDIT => {
-            let st = try { get_or_create_site()? } catch { _ => fail gantry.web.Error.Internal { message: "site load failed" } }
-            let p = admin_page_meta(app.assets, app.signer, mut ctx, "Theme", true)
+            let st = get_or_create_site()?
+            let p = admin_page_meta(app.assets, app.signer, mut ctx, "Theme", true)?
             ctx.html(200u16, render_theme_settings_page(app.assets, p, st, []))
         }
         R_SET_THEME_UPDATE => {
-            let st = try { get_or_create_site()? } catch { _ => fail gantry.web.Error.Internal { message: "site load failed" } }
+            let st = get_or_create_site()?
             let cols: Vec<str> = ["theme_background", "theme_text", "theme_accent", "theme_danger", "theme_border_width", "theme_photo_style"]
             if !ctx.form_value("reset_colors").is_empty() {
                 let clear = Map.new<str, str>()
                 for col in cols { clear.insert(col.clone(), "") }
-                try { save_site_columns(st.id, clear)? } catch { _ => fail gantry.web.Error.Internal { message: "reset failed" } }
+                save_site_columns(st.id, clear)?
                 return ctx.flash_redirect(app.signer, "/admin/settings/theme/edit", "notice", "Colors reset to the defaults.")
             }
             let sent = filter_sent(ctx.sent("site"), cols)
             let errs = validate_site_fields(mut sent)
             if !errs.is_empty() {
-                let p = admin_page_meta(app.assets, app.signer, mut ctx, "Theme", true)
+                let p = admin_page_meta(app.assets, app.signer, mut ctx, "Theme", true)?
                 return ctx.html(422u16, render_theme_settings_page(app.assets, p, st, errs))
             }
-            try { save_site_columns(st.id, sent)? } catch { _ => fail gantry.web.Error.Internal { message: "save failed" } }
+            save_site_columns(st.id, sent)?
             ctx.flash_redirect(app.signer, "/admin/settings/theme/edit", "notice", "Theme saved.")
         }
         R_SET_THEME_PREVIEW => {
-            let st = try { get_or_create_site()? } catch { _ => fail gantry.web.Error.Internal { message: "site load failed" } }
+            let st = get_or_create_site()?
             let theme = st.theme().with_overrides(ctx.query_params)
-            ctx.html(200u16, render_theme_preview_page(app.assets, app.photos, st, theme))
+            ctx.html(200u16, render_theme_preview_page(app.assets, app.photos, st, theme)?)
         }
         R_SET_PHOTOS_EDIT => {
-            let st = try { get_or_create_site()? } catch { _ => fail gantry.web.Error.Internal { message: "site load failed" } }
-            let p = admin_page_meta(app.assets, app.signer, mut ctx, "Photos", true)
+            let st = get_or_create_site()?
+            let p = admin_page_meta(app.assets, app.signer, mut ctx, "Photos", true)?
             ctx.html(200u16, render_photos_settings_page(app.assets, p, "${st.image_quality}", []))
         }
         R_SET_PHOTOS_UPDATE => {
-            let st = try { get_or_create_site()? } catch { _ => fail gantry.web.Error.Internal { message: "site load failed" } }
+            let st = get_or_create_site()?
             let sent = filter_sent(ctx.sent("site"), ["image_quality"])
             let errs = validate_site_fields(mut sent)
             if !errs.is_empty() {
-                let p = admin_page_meta(app.assets, app.signer, mut ctx, "Photos", true)
+                let p = admin_page_meta(app.assets, app.signer, mut ctx, "Photos", true)?
                 return ctx.html(422u16, render_photos_settings_page(app.assets, p, ctx.form_value("site[image_quality]"), errs))
             }
-            try { save_site_columns(st.id, sent)? } catch { _ => fail gantry.web.Error.Internal { message: "save failed" } }
+            save_site_columns(st.id, sent)?
             ctx.flash_redirect(app.signer, "/admin/settings/photos/edit", "notice", "Saved.")
         }
         R_SET_PP_EDIT => {
-            let st = try { get_or_create_site()? } catch { _ => fail gantry.web.Error.Internal { message: "site load failed" } }
-            let vals = try { read_site_column_values(st.id, columns_of_fields(pushpress_admin_fields()))? } catch { _ => Map.new() }
-            let p = admin_page_meta(app.assets, app.signer, mut ctx, "PushPress", true)
+            let st = get_or_create_site()?
+            let vals = read_site_column_values(st.id, columns_of_fields(pushpress_admin_fields()))?
+            let p = admin_page_meta(app.assets, app.signer, mut ctx, "PushPress", true)?
             ctx.html(200u16, render_pushpress_settings_page(app.assets, app.photos, p, vals, []))
         }
         R_SET_PP_UPDATE => {
-            let st = try { get_or_create_site()? } catch { _ => fail gantry.web.Error.Internal { message: "site load failed" } }
+            let st = get_or_create_site()?
             let cols = columns_of_fields(pushpress_admin_fields())
             let sent = filter_sent(ctx.sent("site"), cols)
             let errs = validate_site_fields(mut sent)
             if !errs.is_empty() {
-                let vals = merge_maps(try { read_site_column_values(st.id, cols)? } catch { _ => Map.new() }, sent)
-                let p = admin_page_meta(app.assets, app.signer, mut ctx, "PushPress", true)
+                let vals = merge_maps(read_site_column_values(st.id, cols)?, sent)
+                let p = admin_page_meta(app.assets, app.signer, mut ctx, "PushPress", true)?
                 return ctx.html(422u16, render_pushpress_settings_page(app.assets, app.photos, p, vals, errs))
             }
-            try { save_site_columns(st.id, sent)? } catch { _ => fail gantry.web.Error.Internal { message: "save failed" } }
+            save_site_columns(st.id, sent)?
             ctx.flash_redirect(app.signer, "/admin/settings/pushpress/edit", "notice", "Saved.")
         }
         R_SET_IG_EDIT => {
-            let acct = try { get_instagram_account()? } catch { _ => .None }
-            let posts = try { list_instagram_posts()? } catch { _ => [] }
+            let acct = get_instagram_account()?
+            let posts = list_instagram_posts()?
             let feed_val = match acct { .Some(a) => a.feed_url.clone(), .None => "" }
-            let p = admin_page_meta(app.assets, app.signer, mut ctx, "Instagram", true)
+            let p = admin_page_meta(app.assets, app.signer, mut ctx, "Instagram", true)?
             ctx.html(200u16, render_instagram_settings_page(app.assets, app.photos, p, acct, posts.len(), feed_val, [], now_s))
         }
         R_SET_IG_SAVE => {
             let raw = ctx.form_value("instagram[feed_url]")
-            let acct = try { get_instagram_account()? } catch { _ => .None }
-            let posts = try { list_instagram_posts()? } catch { _ => [] }
+            let acct = get_instagram_account()?
+            let posts = list_instagram_posts()?
             match validate_behold_url(raw) {
                 .Err(msg) => {
-                    let p = admin_page_meta(app.assets, app.signer, mut ctx, "Instagram", true)
+                    let p = admin_page_meta(app.assets, app.signer, mut ctx, "Instagram", true)?
                     ctx.html(422u16, render_instagram_settings_page(app.assets, app.photos, p, acct, posts.len(), raw, ["Behold feed URL: $msg"], now_s))
                 }
                 .Ok(valid_url) => {
@@ -980,7 +1101,7 @@ priv fn dispatch_admin_route(
                     match res {
                         .Ok(feed) => ctx.flash_redirect(app.signer, "/admin/settings/instagram/edit", "notice", "Connected @${feed.username}. Its posts reach the home page in a minute."),
                         .Err(err) => {
-                            let p = admin_page_meta(app.assets, app.signer, mut ctx, "Instagram", true)
+                            let p = admin_page_meta(app.assets, app.signer, mut ctx, "Instagram", true)?
                             ctx.html(422u16, render_instagram_settings_page(app.assets, app.photos, p, acct, posts.len(), raw, ["That feed didn't load: ${err.message}"], now_s))
                         }
                     }
@@ -988,7 +1109,7 @@ priv fn dispatch_admin_route(
             }
         }
         R_SET_IG_DELETE => {
-            disconnect_instagram(app.photos)
+            disconnect_instagram(app.photos)?
             ctx.flash_redirect(app.signer, "/admin/settings/instagram/edit", "notice", "Disconnected. The home page has no gallery until a feed is saved again.")
         }
 
@@ -1003,12 +1124,12 @@ priv fn merge_maps(base: Map<str, str>, overlay: Map<str, str>) -> Map<str, str>
     out
 }
 
-priv fn validate_admin_user(id: i64, email: str, password: str, confirmation: str, creating: bool) -> Vec<str> needs { sql.Db } {
+priv fn validate_admin_user(id: i64, email: str, password: str, confirmation: str, creating: bool) -> Vec<str> needs { sql.Db } fails { gantry.auth.Error } {
     let errs: Vec<str> = []
     if email.is_empty() {
         errs.push("Email address can't be blank")
     } else {
-        if try { gantry.auth.find_user_by_email(email)? } catch { _ => .None } is .Some(existing) {
+        if gantry.auth.find_user_by_email(email)? is .Some(existing) {
             if existing.id != id {
                 errs.push("Email address has already been taken")
             }
@@ -1028,7 +1149,7 @@ priv fn drop_cache_lock(move m: std.sync.Mutex<gantry.web.PageCache>) {
     let _ = std.sync.Mutex.into_inner(move m)
 }
 
-pub layer VbcExchange(app: App, peers: gantry.web.PeerTracker, workers: u64): http.Exchange needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, gantry.native.Native, http.Client, http.SseHub, gantry.mail.Mailer } {
+pub layer VbcExchange(app: App, peers: gantry.web.PeerTracker, workers: u64): http.Exchange needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, gantry.native.Native, http.Client, http.SseHub, gantry.mail.Mailer } {
     let cache_lock: std.sync.Mutex<gantry.web.PageCache> = new_cache_lock(workers)
     defer drop_cache_lock(move cache_lock)
 
@@ -1061,17 +1182,12 @@ pub layer VbcExchange(app: App, peers: gantry.web.PeerTracker, workers: u64): ht
     }
 }
 
-priv fn ensure_dev_admin(hash_cfg: gantry.auth.HashConfig) needs { sql.Db, std.sys.Clock, gantry.native.Native } {
-    let users = try { list_users()? } catch { _ => [] }
+priv fn ensure_dev_admin(hash_cfg: gantry.auth.HashConfig) needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native } fails { gantry.auth.Error } {
+    let users = list_users()?
     if !users.is_empty() {
         return
     }
-    let _ = try {
-        let _ = gantry.auth.create_user("admin@valleybuiltcrossfit.localhost", "ValleyBuilt2026!", "ValleyBuilt2026!", hash_cfg)?
-        true
-    } catch {
-        _ => false,
-    }
+    let _ = gantry.auth.create_user("admin@valleybuiltcrossfit.localhost", "ValleyBuilt2026!", "ValleyBuilt2026!", hash_cfg)?
 }
 
 priv fn run_one_worker(
@@ -1081,12 +1197,26 @@ priv fn run_one_worker(
     panel_html: str,
     reuseport: bool,
     total_workers: u64,
-) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, gantry.native.Native, http.Client } {
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, gantry.native.Native, http.Client } {
     let peers = gantry.web.PeerTracker.new()
     defer peers.release()
+    let signer = try {
+        gantry.sign.Signer.new(signer_key)?
+    } catch {
+        sign_err => {
+            std.sys.Stdio.eprintln("valleybuiltcrossfit: worker signer init failed: $sign_err")
+            return false
+        }
+    }
+    let w_app = try {
+        build_app_with_signer(cfg.clone(), move signer, false, panel_html.clone())?
+    } catch {
+        io_err => {
+            std.sys.Stdio.eprintln("valleybuiltcrossfit: worker asset load failed: $io_err")
+            return false
+        }
+    }
     try {
-        let signer = gantry.sign.Signer.new(signer_key)?
-        let w_app = build_app_with_signer(cfg.clone(), move signer, false, panel_html.clone())
         provide {
             sql.sqlite.Open(cfg.database_path.clone(), sql.sqlite.OpenOptions {}),
             gantry.mail.Mailer.Configured(mail_cfg.clone()),
@@ -1094,11 +1224,29 @@ priv fn run_one_worker(
             VbcExchange(w_app, peers, total_workers),
         } {
             gantry.db.tune_sqlite_cache_kib(256)
-            gantry.web.serve_exchange_addr_with_peers(cfg.addr.clone(), peers, reuseport)?
+            try {
+                gantry.web.serve_exchange_addr_with_peers(cfg.addr.clone(), peers, reuseport)?
+                true
+            } catch {
+                std.sys.IoError { path, kind } => {
+                    std.sys.Stdio.eprintln("valleybuiltcrossfit: worker I/O error ($path): $kind")
+                    false
+                }
+                route_err => {
+                    std.sys.Stdio.eprintln("valleybuiltcrossfit: worker route conflict: $route_err")
+                    false
+                }
+            }
         }
-        true
     } catch {
-        _ => false,
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("valleybuiltcrossfit: worker SSE hub I/O error ($path): $kind")
+            false
+        }
+        sql_err => {
+            std.sys.Stdio.eprintln("valleybuiltcrossfit: worker database open error: $sql_err")
+            false
+        }
     }
 }
 
@@ -1109,7 +1257,7 @@ priv fn run_workers(
     mail_cfg: gantry.mail.Config,
     signer_key: Vec<u8>,
     panel_html: str,
-) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, gantry.native.Native, http.Client, std.tasks.Tasks } {
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, gantry.native.Native, http.Client, std.tasks.Tasks } {
     if remaining <= 1u64 {
         return run_one_worker(cfg, mail_cfg, signer_key, panel_html, true, total_workers)
     }
@@ -1119,7 +1267,10 @@ priv fn run_workers(
         let rest_ok = run_workers(remaining - 1u64, total_workers, cfg, mail_cfg, signer_key, panel_html)
         let mine_ok = match std.tasks.Task.join<bool, std.tasks.NoError>(move t) {
             .Ok(v) => v,
-            .Err(_) => false,
+            .Err(join_err) => {
+                std.sys.Stdio.eprintln("valleybuiltcrossfit: worker task join failed: $join_err")
+                false
+            }
         }
         mine_ok && rest_ok
     }
@@ -1128,7 +1279,14 @@ priv fn run_workers(
 pub fn main() -> u8 {
     provide { std.sys.Host, gantry.native.Live } {
         let args = std.os.args()
-        let cfg = load_config()
+        let cfg = try {
+            load_config()?
+        } catch {
+            io_err => {
+                std.sys.Stdio.eprintln("valleybuiltcrossfit: failed to load config: $io_err")
+                return 1u8
+            }
+        }
         let mail_cfg = try {
             gantry.mail.Config.from_env(cfg.gantry_env)?
         } catch {
@@ -1147,12 +1305,40 @@ pub fn main() -> u8 {
         }
         if !args.is_empty() && args[0] == "--routes" {
             let tmp_key = Vec.filled<u8>(32u64, 1u8)
-            let tmp_signer = try { gantry.sign.Signer.new(tmp_key)? } catch { _ => return 1u8 }
-            let tmp_app = build_app_with_signer(cfg.clone(), move tmp_signer, false, panel_html)
-            let ok = try { std.sys.Stdio.write_out("${tmp_app.router.routes_json()}\n")?; true } catch { _ => false }
-            return if ok { 0u8 } else { 1u8 }
+            let tmp_signer = try {
+                gantry.sign.Signer.new(tmp_key)?
+            } catch {
+                sign_err => {
+                    std.sys.Stdio.eprintln("valleybuiltcrossfit: signer init failed: $sign_err")
+                    return 1u8
+                }
+            }
+            let tmp_app = try {
+                build_app_with_signer(cfg.clone(), move tmp_signer, false, panel_html)?
+            } catch {
+                io_err => {
+                    std.sys.Stdio.eprintln("valleybuiltcrossfit: failed to load assets: $io_err")
+                    return 1u8
+                }
+            }
+            try {
+                std.sys.Stdio.write_out("${tmp_app.router.routes_json()}\n")?
+            } catch {
+                io_err => {
+                    std.sys.Stdio.eprintln("valleybuiltcrossfit: failed to write routes JSON: $io_err")
+                    return 1u8
+                }
+            }
+            return 0u8
         }
-        let _ = try { std.sys.Fs.make_dir_all(cfg.data_dir)?; true } catch { _ => false }
+        try {
+            std.sys.Fs.make_dir_all(cfg.data_dir)?
+        } catch {
+            io_err => {
+                std.sys.Stdio.eprintln("valleybuiltcrossfit: failed to create data directory ${cfg.data_dir}: $io_err")
+                return 1u8
+            }
+        }
         try {
             provide {
                 sql.sqlite.Open(cfg.database_path, sql.sqlite.OpenOptions {}),
@@ -1171,18 +1357,76 @@ pub fn main() -> u8 {
                         std.sys.Stdio.eprintln("valleybuiltcrossfit: SECRET_KEY must be at least 32 bytes (got $len)")
                         return 1u8
                     }
-                    _ => {
-                        std.sys.Stdio.eprintln("valleybuiltcrossfit: failed to load signing key")
+                    other => {
+                        std.sys.Stdio.eprintln("valleybuiltcrossfit: failed to load signing key: $other")
                         return 1u8
                     }
                 }
-                let signer = try { gantry.sign.Signer.new(signer_key)? } catch { _ => return 1u8 }
-                let app = build_app_with_signer(cfg.clone(), move signer, false, panel_html.clone())
+                let signer = try {
+                    gantry.sign.Signer.new(signer_key)?
+                } catch {
+                    sign_err => {
+                        std.sys.Stdio.eprintln("valleybuiltcrossfit: failed to create signer: $sign_err")
+                        return 1u8
+                    }
+                }
+                let app = try {
+                    build_app_with_signer(cfg.clone(), move signer, false, panel_html.clone())?
+                } catch {
+                    io_err => {
+                        std.sys.Stdio.eprintln("valleybuiltcrossfit: failed to load assets: $io_err")
+                        return 1u8
+                    }
+                }
                 try {
                     migrate_all()?
                 } catch {
-                    _ => {
-                        std.sys.Stdio.eprintln("valleybuiltcrossfit: failed to run migrations")
+                    gantry.db.Error.Sql(e) => {
+                        std.sys.Stdio.eprintln("valleybuiltcrossfit: migration SQL error: $e")
+                        return 1u8
+                    }
+                    gantry.db.Error.Io(e) => {
+                        std.sys.Stdio.eprintln("valleybuiltcrossfit: migration I/O error: $e")
+                        return 1u8
+                    }
+                    gantry.db.Error.InvalidUrl { detail }
+                    | gantry.db.Error.InvalidMigration { detail, .. } => {
+                        std.sys.Stdio.eprintln("valleybuiltcrossfit: migration error: $detail")
+                        return 1u8
+                    }
+                    gantry.db.Error.DuplicateVersion { .. }
+                    | gantry.db.Error.UnknownAppliedVersion { .. }
+                    | gantry.db.Error.Irreversible { .. }
+                    | gantry.db.Error.InvalidTableName { .. }
+                    | gantry.db.Error.Stale
+                    | gantry.db.Error.NoVersion
+                    | gantry.db.Error.MalformedUtf8 => {
+                        std.sys.Stdio.eprintln("valleybuiltcrossfit: migration failed")
+                        return 1u8
+                    }
+                    gantry.auth.Error.Db(e) => {
+                        std.sys.Stdio.eprintln("valleybuiltcrossfit: auth identity migration failed: $e")
+                        return 1u8
+                    }
+                    gantry.auth.Error.InvalidCredentials
+                    | gantry.auth.Error.InvalidEmail
+                    | gantry.auth.Error.EmailAlreadyTaken
+                    | gantry.auth.Error.EmailUnchanged
+                    | gantry.auth.Error.WeakPassword { .. }
+                    | gantry.auth.Error.InvalidToken
+                    | gantry.auth.Error.ExpiredToken
+                    | gantry.auth.Error.RateLimited { .. }
+                    | gantry.auth.Error.TooManyAttempts
+                    | gantry.auth.Error.DeliveryFailed
+                    | gantry.auth.Error.InvalidConfig { .. }
+                    | gantry.auth.Error.NoSession
+                    | gantry.auth.Error.SignupDisabled
+                    | gantry.auth.Error.SetupAlreadyDone
+                    | gantry.auth.Error.UnverifiedEmail
+                    | gantry.auth.Error.HashFailed
+                    | gantry.auth.Error.RandomFailed
+                    | gantry.auth.Error.Mail(_) => {
+                        std.sys.Stdio.eprintln("valleybuiltcrossfit: auth identity migration failed")
                         return 1u8
                     }
                 }
@@ -1194,39 +1438,75 @@ pub fn main() -> u8 {
                         std.sys.Stdio.eprintln(join_sentence(errs))
                         return 1u8
                     }
-                    let ok = try {
+                    try {
                         let _ = gantry.auth.create_user_direct(email.clone(), pwd, app.hash_cfg)?
-                        true
                     } catch {
-                        _ => false,
+                        auth_err => {
+                            std.sys.Stdio.eprintln("valleybuiltcrossfit: adduser failed: $auth_err")
+                            return 1u8
+                        }
                     }
-                    if !ok {
-                        std.sys.Stdio.eprintln("valleybuiltcrossfit: adduser failed")
-                        return 1u8
+                    try {
+                        std.sys.Stdio.write_out("added admin user\n")?
+                    } catch {
+                        io_err => std.sys.Stdio.eprintln("valleybuiltcrossfit: failed to write adduser output: $io_err"),
                     }
-                    let _ = try { std.sys.Stdio.write_out("added $email\n")?; true } catch { _ => false }
                     return 0u8
                 }
                 if args.len() >= 2 && args[0] == "--db" && args[1] == "status" {
-                    let st = try { gantry.db.status(app_migrations(), "vbc_app_migrations")? } catch { _ => return 1u8 }
+                    let st = try {
+                        gantry.db.status(app_migrations(), "vbc_app_migrations")?
+                    } catch {
+                        db_err => {
+                            std.sys.Stdio.eprintln("valleybuiltcrossfit: failed to read migration status: $db_err")
+                            return 1u8
+                        }
+                    }
                     for m in st {
                         let state = if m.applied { "applied" } else { "pending" }
-                        let _ = try { std.sys.Stdio.write_out("${m.version} ${m.name}: $state\n")?; true } catch { _ => false }
+                        try {
+                            std.sys.Stdio.write_out("${m.version} ${m.name}: $state\n")?
+                        } catch {
+                            io_err => {
+                                std.sys.Stdio.eprintln("valleybuiltcrossfit: failed to write status output: $io_err")
+                                return 1u8
+                            }
+                        }
                     }
                     return 0u8
                 }
-                let _ = try { seed_all(app.photos, cfg.seed_photos_dir)?; true } catch { _ => false }
-                if cfg.is_dev() {
-                    ensure_dev_admin(app.hash_cfg)
-                }
-                let _ = try {
-                    std.sys.Stdio.write_out("Valley Built CrossFit (Blood) listening on http://${cfg.addr} (env=${cfg.gantry_env}, data=${cfg.data_dir})\n")?
-                    true
+                try {
+                    seed_all(app.photos, cfg.seed_photos_dir)?
                 } catch {
-                    _ => false,
+                    db_err => {
+                        std.sys.Stdio.eprintln("valleybuiltcrossfit: failed to seed database: $db_err")
+                        return 1u8
+                    }
                 }
-                let workers_str = std.sys.Env.var("GANTRY_WORKERS") ?? "1"
-                let workers = try { std.num.parse_u64(workers_str.trim())? } catch { _ => 1u64 }
+                if cfg.is_dev() {
+                    try {
+                        ensure_dev_admin(app.hash_cfg)?
+                    } catch {
+                        auth_err => {
+                            std.sys.Stdio.eprintln("valleybuiltcrossfit: failed to ensure dev admin: $auth_err")
+                            return 1u8
+                        }
+                    }
+                }
+                try {
+                    std.sys.Stdio.write_out("Valley Built CrossFit (Blood) listening on http://${cfg.addr} (env=${cfg.gantry_env}, data=${cfg.data_dir})\n")?
+                } catch {
+                    io_err => std.sys.Stdio.eprintln("valleybuiltcrossfit: failed to write startup banner: $io_err"),
+                }
+                let workers_str = (std.sys.Env.var("GANTRY_WORKERS") ?? "1").trim()
+                let workers = try {
+                    std.num.parse_u64(workers_str)?
+                } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => {
+                        std.sys.Stdio.eprintln("valleybuiltcrossfit: invalid GANTRY_WORKERS value")
+                        return 1u8
+                    }
+                }
                 if workers <= 1u64 {
                     gantry.db.tune_sqlite_cache_kib(2048)
                     let peers = gantry.web.PeerTracker.new()
@@ -1235,12 +1515,12 @@ pub fn main() -> u8 {
                         try {
                             gantry.web.serve_exchange_addr_with_peers(cfg.addr, peers)?
                         } catch {
-                            std.sys.IoError { .. } => {
-                                std.sys.Stdio.eprintln("valleybuiltcrossfit: server I/O error")
+                            std.sys.IoError { path, kind } => {
+                                std.sys.Stdio.eprintln("valleybuiltcrossfit: server I/O error ($path): $kind")
                                 return 1u8
                             }
-                            _ => {
-                                std.sys.Stdio.eprintln("valleybuiltcrossfit: route conflict")
+                            route_err => {
+                                std.sys.Stdio.eprintln("valleybuiltcrossfit: route conflict: $route_err")
                                 return 1u8
                             }
                         }
@@ -1254,8 +1534,12 @@ pub fn main() -> u8 {
                 }
             }
         } catch {
-            _ => {
-                std.sys.Stdio.eprintln("valleybuiltcrossfit: failed to open database at ${cfg.database_path}")
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("valleybuiltcrossfit: SSE hub I/O error ($path): $kind")
+                return 1u8
+            }
+            sql_err => {
+                std.sys.Stdio.eprintln("valleybuiltcrossfit: failed to open database at ${cfg.database_path}: $sql_err")
                 return 1u8
             }
         }

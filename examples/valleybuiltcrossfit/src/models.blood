@@ -196,8 +196,15 @@ pub fn Wod.title(w: Wod) -> str {
     if !t.is_empty() { t } else { w.workout_name.trim() }
 }
 
-pub fn Wod.links(w: Wod) -> Vec<WodLink> {
-    let parsed = try { std.json.decode<Vec<WodLink>>(w.wod_links)? } catch { _ => [] }
+pub fn Wod.links(w: Wod) -> Vec<WodLink> needs { std.sys.Stdio } {
+    let parsed = try {
+        std.json.decode<Vec<WodLink>>(w.wod_links)?
+    } catch {
+        bad => {
+            std.sys.Stdio.eprintln("vbc: invalid wod_links JSON on wod ${w.id}: $bad")
+            []
+        }
+    }
     let out: Vec<WodLink> = []
     for l in parsed {
         if l.url.starts_with("https://") || l.url.starts_with("http://") {
@@ -230,15 +237,14 @@ pub fn Site.announcement_showing(s: Site) -> bool {
 }
 
 pub fn Site.phone_href(s: Site) -> str {
-    let b = std.bytes.Bytes.with_capacity(s.phone.len() + 4)
-    b.push_str("tel:")
+    let out = "tel:"
     for i in 0..s.phone.len() {
         let c = s.phone.byte(i)
         if c >= '0' && c <= '9' {
-            b.push_byte(c)
+            std.text.push_byte(mut out, c)
         }
     }
-    b.to_str() ?? "tel:"
+    out
 }
 
 pub fn Site.street_line(s: Site) -> str {
@@ -324,7 +330,7 @@ pub fn Site.google_maps_cid(s: Site) -> str {
         }
         if end > start {
             let hex_part = u[start..end].clone()
-            let parsed_opt: Option<u64> = try { .Some(std.num.parse_u64_radix(hex_part, 16u8)?) } catch { _ => .None }
+            let parsed_opt: Option<u64> = try { .Some(std.num.parse_u64_radix(hex_part, 16u8)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
             if parsed_opt is .Some(cid) {
                 return "$cid"
             }
@@ -388,19 +394,18 @@ pub fn cta_errors(cta: str, label: str, link: str) -> Vec<str> {
 pub fn parameterize(s: str) -> str {
     let lower = std.text.ascii_lower_str(s)
         .replace("&", "-")
-    let b = std.bytes.Bytes.with_capacity(lower.len())
+    let out = ""
     let dash = false
     for i in 0..lower.len() {
         let c = lower.byte(i)
         if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
-            b.push_byte(c)
+            std.text.push_byte(mut out, c)
             dash = false
-        } else if !dash && !b.is_empty() {
-            b.push_byte('-')
+        } else if !dash && !out.is_empty() {
+            out.push("-")
             dash = true
         }
     }
-    let out = b.to_str() ?? ""
     if out.ends_with("-") { out[0..(out.len() - 1)].clone() } else { out }
 }
 
@@ -562,13 +567,13 @@ priv fn parse_clock_time(raw: str) -> Option<(i64, str, bool)> {
         if parts.len() != 2 || parts[1].len() != 2 {
             return .None
         }
-        hour = try { std.num.parse_i64(parts[0])? } catch { _ => return .None }
-        min = try { std.num.parse_i64(parts[1])? } catch { _ => return .None }
+        hour = try { std.num.parse_i64(parts[0])? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+        min = try { std.num.parse_i64(parts[1])? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
         if min < 0 || min > 59 {
             return .None
         }
     } else {
-        hour = try { std.num.parse_i64(core)? } catch { _ => return .None }
+        hour = try { std.num.parse_i64(core)? } catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
     }
     let has_m = !meridiem.is_empty()
     if has_m {
@@ -663,7 +668,7 @@ pub fn validate_site_fields(mut v: Map<str, str>) -> Vec<str> {
         }
     }
     if v.lookup("image_quality") is .Some(s) {
-        let n_opt: Option<i64> = try { .Some(std.num.parse_i64(s.trim())?) } catch { _ => .None }
+        let n_opt: Option<i64> = try { .Some(std.num.parse_i64(s.trim())?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
         let ok = match n_opt {
             .Some(n) => n >= 40 && n <= 100,
             .None => false,
@@ -675,14 +680,14 @@ pub fn validate_site_fields(mut v: Map<str, str>) -> Vec<str> {
     if v.lookup("class_capacity") is .Some(s) {
         let trimmed = s.trim()
         if !trimmed.is_empty() {
-            let n_opt: Option<i64> = try { .Some(std.num.parse_i64(trimmed)?) } catch { _ => .None }
+            let n_opt: Option<i64> = try { .Some(std.num.parse_i64(trimmed)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
             match n_opt {
                 .Some(n) => {
                     if n <= 0 { errs.push("Class capacity must be greater than 0") }
                 }
                 .None => {
-                    let is_float = try { let _ = std.num.parse_f64(trimmed)?; true } catch { _ => false }
-                    if is_float {
+                    let float_opt: Option<f64> = try { .Some(std.num.parse_f64(trimmed)?) } catch { std.Malformed { .. } => .None }
+                    if float_opt.is_some() {
                         errs.push("Class capacity must be an integer")
                     } else {
                         errs.push("Class capacity is not a number")
@@ -777,7 +782,7 @@ pub fn validate_site_fields(mut v: Map<str, str>) -> Vec<str> {
         if t.is_empty() || t == "$DEFAULT_BORDER_WIDTH" {
             v.insert("theme_border_width", "")
         } else {
-            let n_opt: Option<i64> = try { .Some(std.num.parse_i64(t)?) } catch { _ => .None }
+            let n_opt: Option<i64> = try { .Some(std.num.parse_i64(t)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
             let ok = match n_opt {
                 .Some(n) => n >= MIN_BORDER_WIDTH && n <= MAX_BORDER_WIDTH,
                 .None => false,
@@ -907,7 +912,7 @@ priv fn site_column_kind(name: str) -> Option<str> {
     }
 }
 
-pub fn save_site_columns(id: i64, values: Map<str, str>) needs { sql.Db, std.sys.Clock } fails { gantry.db.Error } {
+pub fn save_site_columns(id: i64, values: Map<str, str>) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { gantry.db.Error, gantry.web.Error } {
     if values.len() == 0 {
         return
     }
@@ -928,12 +933,24 @@ pub fn save_site_columns(id: i64, values: Map<str, str>) needs { sql.Db, std.sys
         let raw = values.lookup(k) ?? ""
         let val: sql.Val = match kind {
             "bool" => sql.Val.Int(if raw == "1" || raw == "true" { 1 } else { 0 }),
-            "int" => sql.Val.Int(try { std.num.parse_i64(raw.trim())? } catch { _ => 80 }),
+            "int" => {
+                let n = try {
+                    std.num.parse_i64(raw.trim())?
+                } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => fail gantry.web.Error.BadRequest { message: "invalid integer for $k" },
+                }
+                sql.Val.Int(n)
+            }
             "opt_int" => {
                 if raw.trim().is_empty() {
                     sql.Val.Null
                 } else {
-                    sql.Val.Int(try { std.num.parse_i64(raw.trim())? } catch { _ => 0 })
+                    let n = try {
+                        std.num.parse_i64(raw.trim())?
+                    } catch {
+                        std.Malformed { .. } | std.Overflow { .. } => fail gantry.web.Error.BadRequest { message: "invalid integer for $k" },
+                    }
+                    sql.Val.Int(n)
                 }
             }
             _ => sql.Val.Text(raw),
@@ -949,7 +966,7 @@ pub fn save_site_columns(id: i64, values: Map<str, str>) needs { sql.Db, std.sys
     let p_id = args.len()
     let q = "UPDATE sites SET ${std.text.join(sets, ", ")}, updated_at = $$$p_now WHERE id = $$$p_id"
     let _ = gantry.db.exec(q, args)?
-    let _ = try { gantry.db.bump_version()? } catch { _ => 0 }
+    bump_version_logged("save site columns")
 }
 
 pub fn read_site_column_values(id: i64, cols: [str]) -> Map<str, str> needs { sql.Db } fails { gantry.db.Error } {
@@ -1160,13 +1177,8 @@ pub fn get_faq(id: i64) -> Option<Faq> needs { sql.Db } fails { gantry.db.Error 
     })
 }
 
-pub fn list_users() -> Vec<gantry.auth.User> needs { sql.Db } fails { gantry.db.Error } {
-    try {
-        gantry.auth.list_users()?
-    } catch {
-        gantry.auth.Error.Db(e) => fail e,
-        _ => [],
-    }
+pub fn list_users() -> Vec<gantry.auth.User> needs { sql.Db } fails { gantry.auth.Error } {
+    gantry.auth.list_users()?
 }
 
 pub fn list_wods_between(first: str, last: str) -> Map<str, Vec<Wod>> needs { sql.Db } fails { gantry.db.Error } {

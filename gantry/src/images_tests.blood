@@ -24,34 +24,29 @@ test "images probes dimensions, enforces max_pixels, resizes without enlarging, 
         assert dims.width == 320u32 && dims.height == 200u32
         assert dims.content_type() == "image/png"
 
-        // Max pixels guard
         let tiny_cap = Pipeline { max_pixels: 1000u64 }
         let too_big = try {
             let _ = tiny_cap.dimensions(png)?
             false
         } catch {
             Error.TooManyPixels { .. } => true,
-            _ => false,
+            other => fail other,
         }
         assert too_big
 
-        // Resize down to 160w -> lossy WebP (160x100) via libwebp
         let webp = p.resize_bytes(png, 160u32)?
         let out_dims = p.dimensions(webp)?
         assert out_dims.width == 160u32 && out_dims.height == 100u32
         assert out_dims.content_type() == "image/webp"
 
-        // Resize down to 160w -> AVIF via libavif
         let avif = p.resize_bytes(png, 160u32, .Some(Format.Avif))?
         assert avif.len() > 20u64
         assert avif[4] == 'f' && avif[5] == 't' && avif[6] == 'y' && avif[7] == 'p'
 
-        // Requesting 1200w on a 320w photo never enlarges
         let capped = p.resize_bytes(png, 1200u32)?
         let cap_dims = p.dimensions(capped)?
         assert cap_dims.width == 320u32
 
-        // Blurred inline placeholder data URI
         let ph = p.placeholder_data_uri(png)?
         assert ph.starts_with("data:image/webp;base64,")
     }

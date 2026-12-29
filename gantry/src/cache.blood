@@ -60,7 +60,6 @@ priv fn Cache.read_raw(mut c: Cache, key: str) -> Option<str> needs { std.sys.Cl
     }
     let val = entry.value.clone()
     let k = entry.key.clone()
-    // Re-insert at the back (most recently used)
     c.entries.insert(move k, move entry)
     .Some(move val)
 }

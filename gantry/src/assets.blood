@@ -190,7 +190,6 @@ pub fn Assets.rewrite_css_urls(a: Assets, css: str) -> str {
 }
 
 pub fn Assets.load_dir(mut a: Assets, root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    // Load non-CSS assets first so CSS url(...) rewriting resolves fingerprinted font/image paths
     let subdirs: Vec<str> = ["fonts", "images", "js", "wasm"]
     for sub in subdirs {
         let full = std.path.join(root, sub)
@@ -298,7 +297,17 @@ pub fn Assets.style_tag(a: Assets, name: str, inline_limit: u64 = DEFAULT_INLINE
 
 pub fn Assets.script_tag(a: Assets, name: str, defer_load: bool = true, is_module: bool = false) -> html.Html {
     let .Some(src) = a.path(name) else { return html.Html.empty() }
-    let url = try { html.Url.parse_local(src.clone())? } catch { _ => html.Url.raw_trusted(src.clone()) }
+    let url = try {
+        html.Url.parse_local(src.clone())?
+    } catch {
+        html.Error.UnsafeUrl { .. } => return html.Html.empty()
+        html.Error.DisallowedHole { .. }
+            | html.Error.InvalidTag { .. }
+            | html.Error.InvalidAttr { .. }
+            | html.Error.InvalidCss { .. }
+            | html.Error.InvalidMediaType { .. }
+            | html.Error.MalformedTemplate { .. } => return html.Html.empty()
+    }
     let attrs = html.Attrs.new()
     if is_module {
         attrs = attrs.set("type", "module")

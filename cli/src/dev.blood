@@ -148,7 +148,6 @@ priv fn build_dev_binary(root: str, entry: str, out_path: str) -> bool needs { s
 }
 
 priv fn spawn_dev_server(root: str, bin_path: str, addr: str) -> Option<std.sys.IoChild> needs { std.sys.Process, std.sys.Env } {
-    // Wrap with `env` so GANTRY_ENV/ADDR/GANTRY_DEV_* are set while inheriting PATH and user env
     let cmd = std.sys.Command {
         program: "env",
         args: [
@@ -198,15 +197,21 @@ pub fn run_watch(
         .None => "app",
     }
     let work_dir = "/tmp/gantry-dev-$app_name"
-    let _ = try { std.sys.Fs.make_dir_all(work_dir)?; true } catch { std.sys.IoError { .. } => false }
+    try {
+        std.sys.Fs.make_dir_all(work_dir)?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("gantry watch: failed to create work dir $work_dir: $err")
+            return 1u8
+        }
+    }
     let bin_path = std.path.join(work_dir, "dev-app")
     let next_bin = std.path.join(work_dir, "dev-app.next")
 
-    let _ = try {
+    try {
         std.sys.Stdio.write_out("[gantry dev] building $entry for $addr...\n")?
-        true
     } catch {
-        std.sys.IoError { .. } => false,
+        err => std.sys.Stdio.eprintln("gantry watch: stdout write failed: $err")
     }
     let sigs = try {
         std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
@@ -238,11 +243,10 @@ pub fn run_watch(
             continue
         }
         fp = now_fp
-        let _ = try {
+        try {
             std.sys.Stdio.write_out("[gantry dev] change detected; checking and rebuilding $entry...\n")?
-            true
         } catch {
-            std.sys.IoError { .. } => false,
+            err => std.sys.Stdio.eprintln("gantry watch: stdout write failed: $err")
         }
         let rep = gantry.devcheck.check_dir(root)
         if !rep.findings.is_empty() {
@@ -270,7 +274,11 @@ pub fn run_watch(
         .Some(child) => child.abort(),
         .None => {}
     }
-    let _ = try { sigs.close()?; true } catch { std.sys.IoError { .. } => false }
+    try {
+        sigs.close()?
+    } catch {
+        err => std.sys.Stdio.eprintln("gantry watch: failed to close signal watcher: $err")
+    }
     0u8
 }
 

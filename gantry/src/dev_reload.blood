@@ -78,8 +78,13 @@ pub fn ReloadState.event_response(s: ReloadState) -> http.Response {
 }
 
 pub fn ReloadState.open_stream(s: ReloadState, conn: http.ConnId, heartbeat_ms: u64 = 25_000u64) -> http.Outcome needs { http.SseHub } {
-    let _ = http.SseHub.subscribe(conn, "_gantry_reload")
-    let _ = http.SseHub.push_to(conn, http.SseFrame { event: "version", id: "", data: s.version() })
+    if !http.SseHub.subscribe(conn, "_gantry_reload") {
+        return http.Outcome.Reply(http.Response.text(503u16, "Reload stream unavailable"))
+    }
+    if !http.SseHub.push_to(conn, http.SseFrame { event: "version", id: "", data: s.version() }) {
+        http.SseHub.unsubscribe_all(conn)
+        return http.Outcome.Reply(http.Response.text(503u16, "Reload stream queue full"))
+    }
     http.Outcome.Sse {
         head: http.ResponseHead.sse(),
         config: http.SseConfig { heartbeat_ms },

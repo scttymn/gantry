@@ -20,7 +20,6 @@ test "devcheck detects strict violations, respects exceptions, and refuses comme
         assert txt.contains("js-timer")
         assert txt.contains("comments")
 
-        // Exception suppresses js-timer but NOT comments (no_exceptions: true)
         std.sys.write_text("/app/.gantry-check.json", """
 {"exceptions":[
   {"file":"assets/js/poll.js","rule":"js-timer","reason":"intentional heartbeat (#12)"},
@@ -32,7 +31,6 @@ test "devcheck detects strict violations, respects exceptions, and refuses comme
         assert !txt2.contains("js-timer")
         assert txt2.contains("comments")
 
-        // Panel HTML renders cleanly when findings exist
         let panel = panel_html(rep2)
         assert panel.contains("gantry-dev-panel")
         assert panel.contains("Gantry Strict:")
@@ -95,10 +93,11 @@ pub fn bad_unused_payload() -> i64 {
     }
 }
 
-pub fn bad_let_discard(tx: std.sync.Sink<str>) {
+pub fn bad_let_discard(tx: std.sync.Sink<str>) needs { std.sys.Fs } {
     let _ = tx.try_send(
         "hello"
     )
+    let _ = std.sys.Fs.remove("/tmp/foo")
     let _ = save_thing()
     let _ = try_push()
     let _ = may_fail() catch {
@@ -172,7 +171,7 @@ test "wildcard in test is also forbidden" {
             }
         }
         assert saw_test_file
-        assert err_findings.len() >= 11u64
+        assert err_findings.len() >= 12u64
     }
 }
 
@@ -237,7 +236,11 @@ pub fn checked_try_bool() -> bool needs { std.sys.Stdio } {
 pub fn set_insert_not_status() -> u64 {
     let seen = Set.new<str>()
     let _ = seen.insert("a")
-    seen.len()
+    let _ = seen.remove("a")
+    let m = Map.new<str, i64>()
+    m.insert("k", 1)
+    let _ = m.remove("k")
+    seen.len() + m.len()
 }
 
 pub fn raw_hash_string_with_quotes() -> str {

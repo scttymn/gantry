@@ -304,7 +304,7 @@ priv fn curl_body_bytes(b: http.ClientBody) -> Vec<u8> {
     }
 }
 
-priv fn unpack_curl_headers(raw: [u8]) -> http.ClientHeaders {
+priv fn unpack_curl_headers(raw: [u8]) -> http.ClientHeaders needs { std.sys.Stdio } {
     let hdrs = http.ClientHeaders.new()
     let pos: u64 = 0u64
     let n = raw.len()
@@ -325,7 +325,13 @@ priv fn unpack_curl_headers(raw: [u8]) -> http.ClientHeaders {
             let name = std.text.from_utf8_slice(raw[name_start..name_end]) ?? ""
             let val = raw[val_start..val_end]
             if !name.is_empty() {
-                let _ = try { hdrs.append_bytes(name, val)?; true } catch { _ => false }
+                try {
+                    hdrs.append_bytes(name, val)?
+                } catch {
+                    err => {
+                        std.sys.Stdio.eprintln("gantry.native.CurlClient: skipped invalid response header '$name': $err")
+                    }
+                }
             }
         }
     }
@@ -358,7 +364,7 @@ priv fn curl_map_error(req: http.ClientRequest, code: i32) -> http.ClientError {
     }
 }
 
-priv fn curl_execute_raw(req: http.ClientRequest) -> (u16, http.ClientHeaders, Vec<u8>) needs { Sys } fails { http.ClientError } {
+priv fn curl_execute_raw(req: http.ClientRequest) -> (u16, http.ClientHeaders, Vec<u8>) needs { Sys, std.sys.Stdio } fails { http.ClientError } {
     let method_bytes = std.bytes.of_str(curl_method_str(req.method))
     let url_bytes = std.bytes.of_str(req.url)
     let hdr_bytes = pack_curl_headers(req)
@@ -397,7 +403,7 @@ priv fn curl_execute_raw(req: http.ClientRequest) -> (u16, http.ClientHeaders, V
     (status.to_u16(), move parsed_hdrs, move raw_body)
 }
 
-pub layer CurlClient: http.Client needs { Sys } {
+pub layer CurlClient: http.Client needs { Sys, std.sys.Stdio } {
     let pool: std.sync.Mutex<CurlPool> = new_curl_pool()
     defer drop_curl_pool(move pool)
 

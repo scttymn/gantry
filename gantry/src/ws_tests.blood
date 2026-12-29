@@ -11,32 +11,28 @@ test "ws hub rooms, limits, broadcast frame encoding, and drop_oldest" {
     hub.join("c1", "room:a", "10.0.0.1")?
     hub.join("c2", "room:a", "10.0.0.1")?
 
-    // IP limit enforced
     let ip_full = try {
         hub.join("c3", "room:b", "10.0.0.1")?
         false
     } catch {
         Error.IpFull => true,
-        _ => false,
+        other => fail other,
     }
     assert ip_full
 
-    // Room limit enforced
     let room_full = try {
         hub.join("c3", "room:a", "10.0.0.2")?
         false
     } catch {
         Error.RoomFull => true,
-        _ => false,
+        other => fail other,
     }
     assert room_full
 
-    // Broadcast excludes sender and encodes valid RFC 6455 frames
     assert hub.broadcast("room:a", std.bytes.of_str("msg1"), "c1") == 1
     assert hub.broadcast("room:a", std.bytes.of_str("msg2"), "c1") == 1
     assert hub.broadcast("room:a", std.bytes.of_str("msg3"), "c1") == 1
 
-    // drop_oldest kept msg2 and msg3
     let frames = hub.drain_client("c2")
     assert frames.len() == 2
     assert match http.ws_decode_frame(frames[0], 1024u64) {

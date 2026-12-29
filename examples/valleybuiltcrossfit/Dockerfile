@@ -22,7 +22,7 @@ CMD ["gantry", "watch", "--addr", "0.0.0.0:8080"]
 
 FROM toolchain AS test
 ENV GANTRY_ENV=test
-CMD ["sh", "-c", "blood check && blood test"]
+CMD ["sh", "-c", "gantry check --strict && (cd examples/valleybuiltcrossfit && gantry check --strict) && blood check && blood test"]
 
 FROM toolchain AS build
 RUN blood build valleybuiltcrossfit.main -o /out/app && mkdir -p /out/data

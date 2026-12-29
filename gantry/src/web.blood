@@ -125,12 +125,8 @@ pub struct Security {
     pub csp_nonce: bool = false
 }
 
-pub fn generate_csp_nonce() -> str needs { gantry.native.Native } {
-    let raw = try {
-        gantry.native.Native.random_bytes(16u64)?
-    } catch {
-        _ => [],
-    }
+pub fn generate_csp_nonce() -> str needs { gantry.native.Native } fails { gantry.native.Error } {
+    let raw = gantry.native.Native.random_bytes(16u64)?
     std.enc.base64_str(raw, std.enc.Base64.StandardNoPad)
 }
 
@@ -269,7 +265,6 @@ pub fn parse_ip(s: str) -> Option<IpAddr> {
     if !clean.contains(":") {
         return .None
     }
-    // Strip optional IPv6 zone (%eth0)
     let pct_opt: Option<u64> = try { .Some(clean.find("%")?) } catch { NotFound { .. } => .None }
     let no_zone = match pct_opt {
         .Some(pct) => clean[0..pct].clone(),
@@ -279,7 +274,6 @@ pub fn parse_ip(s: str) -> Option<IpAddr> {
     let dcolon_opt: Option<u64> = try { .Some(no_zone.find("::")?) } catch { NotFound { .. } => .None }
     match dcolon_opt {
         .Some(dc) => {
-            // Reject multiple ::
             let second_dc: Option<u64> = try { .Some(no_zone.find_from("::", dc + 2u64)?) } catch { NotFound { .. } => .None }
             if second_dc.is_some() { return .None }
             let left_str = no_zone[0..dc].clone()
@@ -332,7 +326,6 @@ pub fn parse_ip(s: str) -> Option<IpAddr> {
     if groups.len() != 8u64 {
         return .None
     }
-    // Unmap IPv4-mapped IPv6 ::ffff:a.b.c.d -> V4
     if groups[0] == 0u16 && groups[1] == 0u16 && groups[2] == 0u16 && groups[3] == 0u16
         && groups[4] == 0u16 && groups[5] == 0xffffu16 {
         let v4 = (groups[6].to_u32() << 16u32) | groups[7].to_u32()
@@ -564,7 +557,6 @@ pub fn Proxies.from_env(default_client_ip_header: str = "") -> Proxies needs { s
     } else if std.text.ascii_lower_str(raw_trusted) == "none" {
         .Some([])
     } else {
-        // Allow mixing CIDRs/IPs and DNS hostnames (like "cloudflared") in TRUSTED_PROXIES
         let prefs: Vec<IpPrefix> = []
         for part in raw_trusted.split(",") {
             for piece in part.trim().split(" ") {
@@ -1094,7 +1086,6 @@ pub fn Context.set_flash(mut ctx: Context, signer: gantry.sign.Signer, kind: str
         ctx.out_headers.push(("Set-Cookie", move formatted))
         return
     }
-    // Truncate message to fit MAX_COOKIE cleanly
     let lo: u64 = 0u64
     let hi: u64 = message.len()
     while hi - lo > 1u64 {
@@ -1334,7 +1325,6 @@ priv fn PageCache.serve_cached(c: PageCache, ctx: Context, p: CachedPage) -> htt
     if p.gzipped.is_some() {
         resp = resp.with_added_header("Vary", "Accept-Encoding")
     }
-    // RFC 9110: If-None-Match takes precedence over If-Modified-Since
     if ctx.req.header("If-None-Match") is .Some(inm) {
         if etag_matches(inm, p.etag) {
             return http.Response {
@@ -1829,7 +1819,7 @@ pub fn Router.dispatch(
     data_version: Option<i64>,
     mut page_cache: PageCache,
     handler: (u32, mut Context) -> Result<http.Response, Error> from { handler } fails E,
-) -> http.Response needs { std.sys.Clock, gantry.native.Native } fails E {
+) -> http.Response needs { std.sys.Clock, std.sys.Stdio, gantry.native.Native } fails E {
     let start_ns = std.sys.Clock.now()
     let origin = rt.proxies.resolve_origin(req, peer_ip)
     let raw_path = std.text.from_utf8_slice(req.path()) ?? "/"
@@ -1837,7 +1827,6 @@ pub fn Router.dispatch(
     let method = req.method()
     let body_bytes = req.body_bytes()
 
-    // Parse form + multipart + enforce body limits + apply _method override on POST
     let raw_ct = req.header("Content-Type") ?? ""
     let ct = std.text.ascii_lower_str(raw_ct)
     let is_form = ct.starts_with("application/x-www-form-urlencoded")
@@ -1881,7 +1870,14 @@ pub fn Router.dispatch(
     }
 
     let req_nonce = if rt.security.csp_nonce {
-        generate_csp_nonce()
+        try {
+            generate_csp_nonce()?
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("gantry.web.dispatch: failed to generate CSP nonce: $err")
+                return http.Response.text(500u16, "Internal Server Error")
+            }
+        }
     } else {
         ""
     }
@@ -2046,8 +2042,6 @@ pub fn Router.dispatch(
 }
 
 pub fn Router.register_http_routes(_rt: Router, mut b: http.RouterBuilder) fails { http.RouteConflict } {
-    // Register catch-all methods so Gantry's own Router handles method overrides (_method),
-    // header-constrained routes (HTMX), wildcard paths, and custom HTML error pages.
     b.add(http.Method.Get, "/*rest", 1u32)?
     b.add(http.Method.Post, "/*rest", 2u32)?
     b.add(http.Method.Put, "/*rest", 3u32)?

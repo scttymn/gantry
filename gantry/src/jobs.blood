@@ -92,7 +92,7 @@ pub fn enqueue(
     name: str,
     args_json: str,
     opts: EnqueueOpts = EnqueueOpts {},
-) -> i64 needs { sql.Db, std.sys.Clock } fails { Error } {
+) -> i64 needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { Error } {
     let now_s = std.sys.Clock.wall().ns / 1_000_000_000
     let run_at = now_s + opts.delay_secs
     let q = if opts.queue.is_empty() { "default" } else { opts.queue.clone() }
@@ -136,7 +136,7 @@ pub fn claim_next(
     queue: str = "default",
     concurrency_limit: i64 = 0,
     limit_ttl_secs: i64 = DEFAULT_LIMIT_SECS,
-) -> Option<JobRecord> needs { sql.Db, std.sys.Clock } fails { Error } {
+) -> Option<JobRecord> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { Error } {
     let now_s = std.sys.Clock.wall().ns / 1_000_000_000
     try {
         gantry.db.tx_write { tx_id =>
@@ -199,7 +199,7 @@ pub fn claim_next(
     }
 }
 
-pub fn complete(job_id: i64, proc_id: str, limit_key: str = "") needs { sql.Db, std.sys.Clock } fails { Error } {
+pub fn complete(job_id: i64, proc_id: str, limit_key: str = "") needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { Error } {
     let now_s = std.sys.Clock.wall().ns / 1_000_000_000
     let changed = try {
         gantry.db.tx_write { tx_id =>
@@ -231,8 +231,7 @@ pub fn fail_job(
     err_msg: str,
     max_attempts: i64 = 1,
     limit_key: str = "",
-) -> bool needs { sql.Db, std.sys.Clock } fails { Error } {
-    // Returns true if rescheduled for retry, false if permanently failed
+) -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { Error } {
     let now_s = std.sys.Clock.wall().ns / 1_000_000_000
     let outcome: i64 = try {
         gantry.db.tx_write<i64> { tx_id =>
@@ -278,7 +277,7 @@ pub fn fail_job(
     outcome == 1
 }
 
-pub fn recover_dead_processes(dead_after_secs: i64 = DEFAULT_DEAD_SECS) -> u64 needs { sql.Db, std.sys.Clock } fails { Error } {
+pub fn recover_dead_processes(dead_after_secs: i64 = DEFAULT_DEAD_SECS) -> u64 needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { Error } {
     let now_s = std.sys.Clock.wall().ns / 1_000_000_000
     let cutoff = now_s - dead_after_secs
     try {
@@ -334,7 +333,7 @@ pub fn tick_recurring(
     queue: str,
     job_name: str,
     args_json: str,
-) -> Option<i64> needs { sql.Db, std.sys.Clock } fails { Error } {
+) -> Option<i64> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { Error } {
     let sched = try {
         schedule.CronSchedule.parse(cron_expr)?
     } catch {

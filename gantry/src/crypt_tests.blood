@@ -16,24 +16,21 @@ test "keyring encrypts, decrypts, and supports key rotation" {
         assert enc.starts_with("gantry:v1:")
         assert ring1.decrypt(enc)?.reveal() == "cloudflare-api-token"
 
-        // Rotate: k2 is primary (encrypts new rows), k1 stays for old rows
         let rotated = KeyRing.new([k2.clone(), k1])?
         assert rotated.decrypt(enc)?.reveal() == "cloudflare-api-token"
         let enc2 = rotated.encrypt(SecretString.of("fresh-secret"))?
         assert rotated.decrypt(enc2)?.reveal() == "fresh-secret"
 
-        // Empty string stays empty
         assert rotated.encrypt(SecretString.of(""))? == ""
         assert rotated.decrypt("")?.reveal() == ""
 
-        // Unknown key fails cleanly
         let ring2_only = KeyRing.new([k2])?
         let unknown = try {
             let _ = ring2_only.decrypt(enc)?
             false
         } catch {
             Error.UnknownKey { .. } => true,
-            _ => false,
+            other => fail other,
         }
         assert unknown
     }

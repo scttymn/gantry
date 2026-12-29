@@ -1076,7 +1076,7 @@ pub fn render_schedule_fragment(
     offset: i64,
     now_secs: i64,
     standalone: bool,
-) -> html.Html {
+) -> html.Html needs { std.sys.Stdio } {
     let today = chicago_today(now_secs)
     let today_idx: u64 = 0u64
     for i in 0..week.days.len() {
@@ -1350,17 +1350,17 @@ pub fn render_home_page(
     pp: PushPressConfig,
     origin: str,
     now_secs: i64,
-) -> html.Html needs { sql.Db, std.sys.Fs, std.sys.Clock, http.Client } fails { gantry.web.Error } {
-    let s = try { get_or_create_site()? } catch { _ => fail gantry.web.Error.Internal { message: "failed to load site" } }
-    let pillars = try { list_pillars()? } catch { _ => [] }
-    let services = try { list_services()? } catch { _ => [] }
-    let steps = try { list_steps()? } catch { _ => [] }
-    let options = try { list_membership_options()? } catch { _ => [] }
-    let staff = try { list_staff_members()? } catch { _ => [] }
-    let faqs = try { list_faqs()? } catch { _ => [] }
-    let posts = try { list_instagram_posts()? } catch { _ => [] }
-    let photos = load_page_photos(store, s)
-    let week = load_schedule_week(pp, now_secs, 0, schedule_settings_of(s), false)
+) -> html.Html needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client } fails { gantry.db.Error, gantry.storage.Error } {
+    let s = get_or_create_site()?
+    let pillars = list_pillars()?
+    let services = list_services()?
+    let steps = list_steps()?
+    let options = list_membership_options()?
+    let staff = list_staff_members()?
+    let faqs = list_faqs()?
+    let posts = list_instagram_posts()?
+    let photos = load_page_photos(store, s)?
+    let week = load_schedule_week(pp, now_secs, 0, schedule_settings_of(s), false)?
     let year = chicago_today(now_secs).year
     let links = home_links()
     let page = page_meta_for(assets, s, origin, "/")
@@ -1440,11 +1440,11 @@ pub fn render_about_page(
     store: gantry.storage.Store,
     origin: str,
     now_secs: i64,
-) -> html.Html needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { gantry.web.Error } {
-    let s = try { get_or_create_site()? } catch { _ => fail gantry.web.Error.Internal { message: "failed to load site" } }
-    let pillars = try { list_pillars()? } catch { _ => [] }
-    let staff = try { list_staff_members()? } catch { _ => [] }
-    let photos = load_page_photos(store, s)
+) -> html.Html needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { gantry.db.Error, gantry.storage.Error } {
+    let s = get_or_create_site()?
+    let pillars = list_pillars()?
+    let staff = list_staff_members()?
+    let photos = load_page_photos(store, s)?
     let links = links_for(["coaches", "visit"])
     let page = page_meta_for(assets, s, origin, "/about")
     page.title = "About us — Valley Built CrossFit"
@@ -1495,11 +1495,11 @@ pub fn render_programs_page(
     store: gantry.storage.Store,
     origin: str,
     now_secs: i64,
-) -> html.Html needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { gantry.web.Error } {
-    let s = try { get_or_create_site()? } catch { _ => fail gantry.web.Error.Internal { message: "failed to load site" } }
-    let services = try { list_services()? } catch { _ => [] }
-    let steps = try { list_steps()? } catch { _ => [] }
-    let photos = load_page_photos(store, s)
+) -> html.Html needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { gantry.db.Error, gantry.storage.Error } {
+    let s = get_or_create_site()?
+    let services = list_services()?
+    let steps = list_steps()?
+    let photos = load_page_photos(store, s)?
     let links = if steps.is_empty() { links_for(["services", "dropin"]) } else { links_for(["services", "expect", "dropin"]) }
     let page = page_meta_for(assets, s, origin, "/programs")
     page.title = "Programs & services — Valley Built CrossFit"
@@ -1517,9 +1517,9 @@ pub fn render_pricing_page(
     assets: gantry.assets.Assets,
     origin: str,
     now_secs: i64,
-) -> html.Html needs { sql.Db, std.sys.Clock } fails { gantry.web.Error } {
-    let s = try { get_or_create_site()? } catch { _ => fail gantry.web.Error.Internal { message: "failed to load site" } }
-    let options = try { list_membership_options()? } catch { _ => [] }
+) -> html.Html needs { sql.Db, std.sys.Clock } fails { gantry.db.Error } {
+    let s = get_or_create_site()?
+    let options = list_membership_options()?
     let links = links_for(["membership", "trial", "dropin"])
     let page = page_meta_for(assets, s, origin, "/pricing")
     page.title = "Pricing & memberships — Valley Built CrossFit"
@@ -1564,11 +1564,11 @@ pub fn render_area_page(
     origin: str,
     now_secs: i64,
     a: AreaSpec,
-) -> html.Html needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { gantry.web.Error } {
-    let s = try { get_or_create_site()? } catch { _ => fail gantry.web.Error.Internal { message: "failed to load site" } }
-    let services = try { list_services()? } catch { _ => [] }
-    let staff = try { list_staff_members()? } catch { _ => [] }
-    let photos = load_page_photos(store, s)
+) -> html.Html needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { gantry.db.Error, gantry.storage.Error } {
+    let s = get_or_create_site()?
+    let services = list_services()?
+    let staff = list_staff_members()?
+    let photos = load_page_photos(store, s)?
     let links = links_for(["services", "coaches", "visit"])
     let page = page_meta_for(assets, s, origin, a.path)
     page.title = "CrossFit near ${a.town}, MO — $SITE_NAME"
@@ -1653,10 +1653,15 @@ pub fn render_area_page(
     render_landing_shell(assets, page, s, chicago_today(now_secs).year, links, move inner)
 }
 
-pub fn parse_week_offset(raw: Option<str>) -> i64 {
+pub fn parse_week_offset(raw: Option<str>) -> i64 fails { gantry.web.Error } {
     let .Some(s) = raw else { return 0 }
     let t = s.trim()
-    let n = try { std.num.parse_i64(t)? } catch { _ => 0 }
+    if t.is_empty() { return 0 }
+    let n = try {
+        std.num.parse_i64(t)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail gantry.web.Error.BadRequest { message: "invalid week parameter" },
+    }
     std.num.clamp<i64>(n, 0, SCHEDULE_MAX_OFFSET)
 }
 
@@ -1666,10 +1671,10 @@ pub fn render_schedule_page(
     origin: str,
     now_secs: i64,
     week_param: Option<str>,
-) -> (html.Html, bool) needs { sql.Db, std.sys.Clock, http.Client } fails { gantry.web.Error } {
-    let s = try { get_or_create_site()? } catch { _ => fail gantry.web.Error.Internal { message: "failed to load site" } }
-    let offset = parse_week_offset(week_param)
-    let week = load_schedule_week(pp, now_secs, offset, schedule_settings_of(s), true)
+) -> (html.Html, bool) needs { sql.Db, std.sys.Clock, std.sys.Stdio, http.Client } fails { gantry.web.Error, gantry.db.Error } {
+    let s = get_or_create_site()?
+    let offset = parse_week_offset(week_param)?
+    let week = load_schedule_week(pp, now_secs, offset, schedule_settings_of(s), true)?
     let has_week_q = week_param.is_some()
     let page = page_meta_for(assets, s, origin, "/schedule")
     page.title = "Class schedule — Valley Built CrossFit"
@@ -1696,16 +1701,20 @@ pub fn render_wod_page(
     assets: gantry.assets.Assets,
     now_secs: i64,
     date_param: Option<str>,
-) -> html.Html needs { sql.Db } {
+) -> html.Html needs { sql.Db } fails { gantry.web.Error, gantry.db.Error } {
     let day = chicago_today(now_secs)
     if date_param is .Some(raw) {
-        let parsed_opt: Option<std.time.Date> = try { .Some(std.time.parse_date(raw.trim())?) } catch { _ => .None }
-        if parsed_opt is .Some(parsed) {
-            day = parsed
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            day = try {
+                std.time.parse_date(trimmed)?
+            } catch {
+                std.Malformed { .. } => fail gantry.web.Error.BadRequest { message: "invalid date parameter" },
+            }
         }
     }
     let ds = std.time.format_date(day)
-    let wods_map = try { list_wods_between(ds.clone(), ds.clone())? } catch { _ => Map.new<str, Vec<Wod>>() }
+    let wods_map = list_wods_between(ds.clone(), ds.clone())?
     let wods = wods_map.lookup(ds) ?? []
     let body = html.build { mut b =>
         b.open("main", [("class", "wod"), ("data-wod", "")])
@@ -1733,8 +1742,8 @@ pub fn render_legal_page(
     origin: str,
     now_secs: i64,
     is_privacy: bool,
-) -> html.Html needs { sql.Db, std.sys.Clock } fails { gantry.web.Error } {
-    let s = try { get_or_create_site()? } catch { _ => fail gantry.web.Error.Internal { message: "failed to load site" } }
+) -> html.Html needs { sql.Db, std.sys.Clock } fails { gantry.db.Error } {
+    let s = get_or_create_site()?
     let path = if is_privacy { "/privacy-policy" } else { "/terms-of-use" }
     let title = if is_privacy { "Privacy policy" } else { "Terms of use" }
     let page = page_meta_for(assets, s, origin, path)
@@ -1796,13 +1805,21 @@ pub fn render_error_page(
     origin: str,
     now_secs: i64,
     status_code: u16,
-) -> (u16, html.Html) needs { sql.Db, std.sys.Clock } {
+) -> (u16, html.Html) needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
     let (code, heading, msg) = match status_code {
+        400u16 => (400u16, "Bad request", "That request had invalid input. Check the address or form and try again."),
         404u16 => (404u16, "Page not found", "That link doesn't lead anywhere. It may have moved, or the address may have a typo in it."),
         422u16 => (422u16, "That didn't go through", "The form was rejected — usually because the page sat open too long. Head back and send it again."),
         _ => (500u16, "Something broke", "That's on us, not on you. Try again in a minute; if it keeps happening, give us a call."),
     }
-    let s = try { get_or_create_site()? } catch { _ => Site {} }
+    let s = try {
+        get_or_create_site()?
+    } catch {
+        db_err => {
+            std.sys.Stdio.eprintln("vbc: failed to load site theme while rendering error $code: $db_err")
+            Site {}
+        }
+    }
     let page = page_meta_for(assets, s, origin, "")
     page.title = "$heading — Valley Built CrossFit"
     page.noindex = true
@@ -1826,8 +1843,8 @@ pub fn render_error_page(
     (code, render_site_layout(assets, page, move body))
 }
 
-pub fn render_favicon_response(assets: gantry.assets.Assets, query_v: Option<str>) -> http.Response needs { sql.Db, std.sys.Clock } {
-    let s = try { get_or_create_site()? } catch { _ => Site {} }
+pub fn render_favicon_response(assets: gantry.assets.Assets, query_v: Option<str>) -> http.Response needs { sql.Db, std.sys.Clock } fails { gantry.db.Error } {
+    let s = get_or_create_site()?
     let accent = s.theme().accent
     let cc = if (query_v ?? "") == favicon_version(assets, accent) {
         "max-age=31556952, public"
@@ -1850,8 +1867,8 @@ priv fn manifest_icon_json(src: str, sizes: str, purpose: str) -> std.json.Value
     std.json.Value.Object { keys: move k, values: move v }
 }
 
-pub fn render_manifest_response(assets: gantry.assets.Assets) -> http.Response needs { sql.Db, std.sys.Clock } {
-    let s = try { get_or_create_site()? } catch { _ => Site {} }
+pub fn render_manifest_response(assets: gantry.assets.Assets) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { gantry.db.Error } {
+    let s = get_or_create_site()?
     let bg = s.theme().var_value("--bg")
     let i192 = assets.public_path("app-icon-192.png")
     let i512 = assets.public_path("app-icon.png")
@@ -1875,7 +1892,14 @@ pub fn render_manifest_response(assets: gantry.assets.Assets) -> http.Response n
     push_j_kv(mut mk, mut mv, "icons", std.json.Value.List { items: move icons })
     let manifest = std.json.Value.Object { keys: move mk, values: move mv }
     let raw = std.json.encode<std.json.Value>(manifest)
-    let pretty = try { std.json.format_pretty(raw.clone())? } catch { _ => raw }
+    let pretty = try {
+        std.json.format_pretty(raw.clone())?
+    } catch {
+        bad => {
+            std.sys.Stdio.eprintln("vbc: failed to pretty-format manifest JSON: $bad")
+            raw
+        }
+    }
     http.Response.text(200u16, pretty).with_content_type("application/json; charset=utf-8")
 }
 
@@ -1889,12 +1913,10 @@ pub fn render_sitemap_response(origin: str) -> http.Response {
     for a in area_specs() { paths.push(a.path.clone()) }
     paths.push("/privacy-policy")
     paths.push("/terms-of-use")
-    let b = std.bytes.Bytes.new()
-    b.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
-    b.push_str("<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">")
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">"
     for p in paths {
-        b.push_str("<url><loc>$origin$p</loc></url>")
+        out.push("<url><loc>$origin$p</loc></url>")
     }
-    b.push_str("</urlset>")
-    http.Response.text(200u16, b.to_str() ?? "").with_content_type("application/xml; charset=utf-8")
+    out.push("</urlset>")
+    http.Response.text(200u16, out).with_content_type("application/xml; charset=utf-8")
 }

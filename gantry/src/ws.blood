@@ -114,7 +114,6 @@ pub fn Hub.broadcast(mut h: Hub, room: str, payload: [u8], exclude_id: str = "")
     if h.closed || room.is_empty() {
         return 0u64
     }
-    // Compile the WebSocket text frame ONCE for every client in the room
     let wire = http.ws_encode_frame(true, 1u8, payload, .None)
     let frame = std.bytes.Bytes.into_vec(move wire)
     let cap = if h.opts.send_buffer == 0u64 { 16u64 } else { h.opts.send_buffer }

@@ -63,7 +63,10 @@ pub fn new_key() -> str needs { gantry.native.Native } fails { Error } {
     let raw = try {
         gantry.native.Native.random_bytes(32u64)?
     } catch {
-        _ => fail Error.RandomFailed,
+        gantry.native.Error.CryptoFailed
+            | gantry.native.Error.AuthFailed
+            | gantry.native.Error.EncodeFailed
+            | gantry.native.Error.InvalidInput => fail Error.RandomFailed,
     }
     std.enc.base64_str(raw, std.enc.Base64.Standard)
 }
@@ -96,13 +99,19 @@ pub fn KeyRing.encrypt(ring: KeyRing, secret: SecretString) -> str needs { gantr
     let nonce = try {
         gantry.native.Native.random_bytes(AEAD_NONCE_LEN)?
     } catch {
-        _ => fail Error.RandomFailed,
+        gantry.native.Error.CryptoFailed
+            | gantry.native.Error.AuthFailed
+            | gantry.native.Error.EncodeFailed
+            | gantry.native.Error.InvalidInput => fail Error.RandomFailed,
     }
     let aad: [u8] = []
     let ct_and_tag = try {
         gantry.native.Native.aes256gcm_seal(entry.raw, nonce, aad, std.bytes.of_str(secret.value))?
     } catch {
-        _ => fail Error.InvalidCiphertext,
+        gantry.native.Error.CryptoFailed
+            | gantry.native.Error.AuthFailed
+            | gantry.native.Error.EncodeFailed
+            | gantry.native.Error.InvalidInput => fail Error.InvalidCiphertext,
     }
     let sealed = std.bytes.Bytes.with_capacity(AEAD_NONCE_LEN + ct_and_tag.len())
     sealed.push_bytes(nonce)
@@ -147,7 +156,10 @@ pub fn KeyRing.decrypt(ring: KeyRing, stored: str) -> SecretString needs { gantr
                 sealed[AEAD_NONCE_LEN..sealed.len()],
             )?
         } catch {
-            _ => fail Error.DecryptFailed,
+            gantry.native.Error.AuthFailed
+                | gantry.native.Error.CryptoFailed
+                | gantry.native.Error.EncodeFailed
+                | gantry.native.Error.InvalidInput => fail Error.DecryptFailed,
         }
         let text = try {
             std.text.from_utf8(plain)?

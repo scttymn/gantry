@@ -240,10 +240,7 @@ priv fn table_column_notnull(table: str, col: str) -> bool needs { sql.Db } fail
     false
 }
 
-/// Ensures auth_identities, auth_login_codes, auth_email_changes, auth_rate_limits,
-/// and sessions.bound_to exist, and migrates any legacy users.email_address/password_digest
-/// rows into auth_identities without losing any accounts.
-pub fn migrate_legacy_identities() needs { sql.Db, std.sys.Clock } fails { Error } {
+pub fn migrate_legacy_identities() needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { Error } {
     let now_s = std.sys.Clock.wall().ns / 1_000_000_000
     let verified_ts = if now_s > 0 { now_s } else { 1 }
     try {
@@ -315,8 +312,6 @@ CREATE TABLE IF NOT EXISTS auth_rate_limits (
         }
     }
 
-    // Check if auth_login_codes still has a legacy UNIQUE constraint on email_address;
-    // if so, rebuild it without UNIQUE so a stranger can never cancel someone else's code.
     let idx_rows = try {
         gantry.db.query_rows("PRAGMA index_list(auth_login_codes)", [])?
     } catch {
@@ -328,7 +323,11 @@ CREATE TABLE IF NOT EXISTS auth_rate_limits (
             let is_uniq = (ir.vals[2].as_i64() ?? 0) != 0
             if is_uniq {
                 let iname = gantry.db.val_str(ir.vals[1])
-                let info = try { gantry.db.query_rows("PRAGMA index_info($iname)", [])? } catch { _ => sql.Rows { columns: [], items: [] } }
+                let info = try {
+                    gantry.db.query_rows("PRAGMA index_info($iname)", [])?
+                } catch {
+                    e => fail Error.Db(e)
+                }
                 if info.items.len() == 1u64 && info.items[0].vals.len() >= 3 && gantry.db.val_str(info.items[0].vals[2]) == "email_address" {
                     has_unique_email_idx = true
                 }
@@ -349,7 +348,6 @@ CREATE TABLE IF NOT EXISTS auth_rate_limits (
         }
     }
 
-    // Backfill legacy users(email_address, password_digest) -> auth_identities without losing anyone
     let has_email_col = table_has_column("users", "email_address")?
     if has_email_col {
         let has_pwd_col = table_has_column("users", "password_digest")?
@@ -375,7 +373,6 @@ CREATE TABLE IF NOT EXISTS auth_rate_limits (
                 e => fail Error.Db(e),
             }
         }
-        // Clear legacy columns when nullable so emails & passwords live only in auth_identities
         let email_nn = table_column_notnull("users", "email_address")?
         if !email_nn {
             let pwd_nn = if has_pwd_col { table_column_notnull("users", "password_digest")? } else { true }
@@ -424,7 +421,10 @@ pub fn hash_password(password: str, cfg: HashConfig = HashConfig {}) -> str need
     let salt = try {
         gantry.native.Native.random_bytes(16u64)?
     } catch {
-        _ => fail Error.RandomFailed,
+        gantry.native.Error.CryptoFailed
+            | gantry.native.Error.AuthFailed
+            | gantry.native.Error.EncodeFailed
+            | gantry.native.Error.InvalidInput => fail Error.RandomFailed,
     }
     let digest = try {
         gantry.native.Native.argon2id(
@@ -435,7 +435,10 @@ pub fn hash_password(password: str, cfg: HashConfig = HashConfig {}) -> str need
             32u64,
         )?
     } catch {
-        _ => fail Error.HashFailed,
+        gantry.native.Error.CryptoFailed
+            | gantry.native.Error.AuthFailed
+            | gantry.native.Error.EncodeFailed
+            | gantry.native.Error.InvalidInput => fail Error.HashFailed,
     }
     let salt_b64 = std.enc.base64_str(salt, std.enc.Base64.StandardNoPad)
     let hash_b64 = std.enc.base64_str(digest, std.enc.Base64.StandardNoPad)
@@ -495,7 +498,10 @@ pub fn verify_password(password: str, stored: str) -> bool needs { gantry.native
             expected.len(),
         )?
     } catch {
-        _ => return false,
+        gantry.native.Error.CryptoFailed
+            | gantry.native.Error.AuthFailed
+            | gantry.native.Error.EncodeFailed
+            | gantry.native.Error.InvalidInput => return false,
     }
     gantry.native.Native.ct_eq(actual, expected)
 }
@@ -508,7 +514,11 @@ priv fn parse_ts_secs(v: sql.Val) -> i64 {
     if raw.is_empty() {
         return 0
     }
-    let int_opt: Option<i64> = try { .Some(std.num.parse_i64(raw)?) } catch { _ => .None }
+    let int_opt: Option<i64> = try {
+        .Some(std.num.parse_i64(raw)?)
+    } catch {
+        Malformed { .. } | std.Overflow { .. } => .None
+    }
     if int_opt is .Some(n) {
         return n
     }
@@ -525,12 +535,11 @@ priv fn parse_ts_secs(v: sql.Val) -> i64 {
     try {
         std.time.parse_rfc3339(with_tz)?.ns / 1_000_000_000
     } catch {
-        _ => 0,
+        Malformed { .. } => 0,
     }
 }
 
 priv fn insert_user_row_tx(tx_id: u64, now_s: i64) -> i64 needs { sql.Db } fails { gantry.db.Error } {
-    // Support both clean v0.21.2 users(id, created_at, updated_at) and legacy DBs with NOT NULL email_address
     let cols = gantry.db.tx_query_rows_id(tx_id, "PRAGMA table_info(users)", [])?
     let legacy_nn_email = false
     let has_pwd = false
@@ -642,7 +651,7 @@ pub fn create_user(
     password: str,
     confirmation: str,
     cfg: HashConfig = HashConfig {},
-) -> User needs { sql.Db, std.sys.Clock, gantry.native.Native } fails { Error } {
+) -> User needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native } fails { Error } {
     let reasons = validate_password(password, confirmation)
     if !reasons.is_empty() {
         fail Error.WeakPassword { reasons }
@@ -650,13 +659,11 @@ pub fn create_user(
     create_user_direct(email, password, cfg)?
 }
 
-/// Creates a user with a verified email identity and password hash without enforcing
-/// `validate_password` (for admin forms that run their own validation rules, matching Go Gantry v0.21.2).
 pub fn create_user_direct(
     email: str,
     password: str,
     cfg: HashConfig = HashConfig {},
-) -> User needs { sql.Db, std.sys.Clock, gantry.native.Native } fails { Error } {
+) -> User needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native } fails { Error } {
     let norm = normalize_email(email)
     if find_user_by_email(norm)?.is_some() {
         fail Error.EmailAlreadyTaken
@@ -742,7 +749,7 @@ pub fn set_password(
     user_id: i64,
     password: str,
     cfg: HashConfig = HashConfig {},
-) needs { sql.Db, std.sys.Clock, gantry.native.Native } fails { Error } {
+) needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native } fails { Error } {
     let digest = hash_password(password, cfg)?
     let changed = try {
         gantry.db.tx_write { tx_id =>
@@ -773,7 +780,10 @@ pub fn create_session(
     let issued = try {
         gantry.token.new("ses_")?
     } catch {
-        _ => fail Error.RandomFailed,
+        gantry.native.Error.CryptoFailed
+            | gantry.native.Error.AuthFailed
+            | gantry.native.Error.EncodeFailed
+            | gantry.native.Error.InvalidInput => fail Error.RandomFailed,
     }
     let now_s = std.sys.Clock.wall().ns / 1_000_000_000
     try {
@@ -815,7 +825,10 @@ pub fn renew_session(session: Session) -> str needs { sql.Db, std.sys.Clock, gan
     let issued = try {
         gantry.token.new("ses_")?
     } catch {
-        _ => fail Error.RandomFailed,
+        gantry.native.Error.CryptoFailed
+            | gantry.native.Error.AuthFailed
+            | gantry.native.Error.EncodeFailed
+            | gantry.native.Error.InvalidInput => fail Error.RandomFailed,
     }
     let changed = try {
         gantry.db.exec(
@@ -857,24 +870,32 @@ pub fn sign_in_with_password(
     user_agent: str = "",
     bound_to: str = "",
     dummy_cfg: HashConfig = HashConfig {},
-) -> SignedIn needs { sql.Db, std.sys.Clock, gantry.native.Native } fails { Error } {
+) -> SignedIn needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native } fails { Error } {
     let user_opt = find_user_by_email(email)?
     let .Some(user) = user_opt else {
-        // Equalize work for unknown email addresses (anti-enumeration)
-        let _ = hash_password(password, dummy_cfg) ?? ""
+        try {
+            let _ = hash_password(password, dummy_cfg)?
+        } catch {
+            err => std.sys.Stdio.eprintln("gantry.auth.sign_in_with_password: anti-enumeration dummy hash failed: $err")
+        }
         fail Error.InvalidCredentials
     }
     if user.password_digest.is_empty() || !verify_password(password, user.password_digest) {
         fail Error.InvalidCredentials
     }
-    // Unverified email identities cannot sign in with a password (Go Gantry v0.21.2)
     if user.verified_at == 0 {
         fail Error.InvalidCredentials
     }
-    // Seamlessly upgrade legacy bcrypt ($2a$/$2b$/$2y$) hashes to Argon2id on login
     let active_user = user
     if needs_rehash(active_user.password_digest) {
-        let upgraded_opt: Option<str> = try { .Some(hash_password(password, dummy_cfg)?) } catch { _ => .None }
+        let upgraded_opt: Option<str> = try {
+            .Some(hash_password(password, dummy_cfg)?)
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("gantry.auth.sign_in_with_password: password rehash failed: $err")
+                .None
+            }
+        }
         if upgraded_opt is .Some(new_digest) {
             let ok = try {
                 let _ = gantry.db.exec(
@@ -883,7 +904,10 @@ pub fn sign_in_with_password(
                 )?
                 true
             } catch {
-                _ => false,
+                err => {
+                    std.sys.Stdio.eprintln("gantry.auth.sign_in_with_password: failed to persist upgraded hash: $err")
+                    false
+                }
             }
             if ok {
                 active_user = User {
@@ -904,7 +928,7 @@ pub fn authenticate(
     bound_to: str = "",
     idle_secs: i64 = DEFAULT_IDLE_SECS,
     lifetime_secs: i64 = DEFAULT_LIFETIME_SECS,
-) -> Option<(User, Session)> needs { sql.Db, std.sys.Clock, gantry.native.Native } fails { Error } {
+) -> Option<(User, Session)> needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native } fails { Error } {
     if raw_token.is_empty() {
         return .None
     }
@@ -945,13 +969,15 @@ pub fn authenticate(
         return .None
     }
     let new_seen = if now_s - last_seen_at >= 3600 {
-        let _ = try {
+        try {
             let _ = gantry.db.exec("UPDATE sessions SET last_seen_at = $1 WHERE id = $2", [sql.Val.Int(now_s), sql.Val.Int(sid)])?
-            true
+            now_s
         } catch {
-            _ => false,
+            err => {
+                std.sys.Stdio.eprintln("gantry.auth.authenticate: failed to update session last_seen_at: $err")
+                last_seen_at
+            }
         }
-        now_s
     } else {
         last_seen_at
     }
@@ -1009,9 +1035,6 @@ pub fn verify_reset_token(signer: gantry.sign.Signer, tok: str) -> User needs { 
     user
 }
 
-// ---------------------------------------------------------------------------
-// Sliding-window + cooldown rate limiter (matches Go Gantry v0.21.2 limits.go)
-// ---------------------------------------------------------------------------
 
 @derive(Copy, Eq, Show)
 priv struct Hit {
@@ -1146,8 +1169,6 @@ priv fn count_bucket_tx(tx_id: u64, bucket: str, rate: Rate, now: i64) -> i64 ne
     0
 }
 
-/// Checks ALL quotas atomically: if any quota refuses, NONE of the quotas are incremented,
-/// and the maximum wait seconds is returned (> 0).
 priv fn check_quotas_tx(
     tx_id: u64,
     key: [u8],
@@ -1176,7 +1197,7 @@ pub fn throttle_rate(
     code_key: [u8],
     key: str,
     rate: Rate,
-) -> Option<i64> needs { sql.Db, std.sys.Clock, gantry.native.Native } fails { Error } {
+) -> Option<i64> needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native } fails { Error } {
     if code_key.len() < 32u64 {
         fail Error.InvalidConfig { detail: "auth: throttle_rate needs a >= 32-byte key" }
     }
@@ -1192,7 +1213,7 @@ pub fn throttle_rate(
     if wait > 0 { .Some(wait) } else { .None }
 }
 
-pub fn throttle(key: str, limit: i64, window_secs: i64) -> bool needs { sql.Db, std.sys.Clock } fails { Error } {
+pub fn throttle(key: str, limit: i64, window_secs: i64) -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { Error } {
     let now_s = std.sys.Clock.wall().ns / 1_000_000_000
     let cutoff = now_s - window_secs
     try {
@@ -1223,7 +1244,7 @@ pub fn throttle(key: str, limit: i64, window_secs: i64) -> bool needs { sql.Db, 
     }
 }
 
-pub fn prune_login_codes() needs { sql.Db, std.sys.Clock } fails { Error } {
+pub fn prune_login_codes() needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { Error } {
     let now_s = std.sys.Clock.wall().ns / 1_000_000_000
     try {
         gantry.db.tx_write { tx_id =>
@@ -1240,7 +1261,10 @@ priv fn generate_6_digit_code() -> str needs { gantry.native.Native } fails { Er
     let raw = try {
         gantry.native.Native.random_bytes(4u64)?
     } catch {
-        _ => fail Error.RandomFailed,
+        gantry.native.Error.CryptoFailed
+            | gantry.native.Error.AuthFailed
+            | gantry.native.Error.EncodeFailed
+            | gantry.native.Error.InvalidInput => fail Error.RandomFailed,
     }
     let num: u64 = (raw[0].to_u64() << 24)
         | (raw[1].to_u64() << 16)
@@ -1298,16 +1322,12 @@ priv fn prove_email_tx(tx_id: u64, user_id: i64, now_s: i64) -> User needs { sql
     }
 }
 
-/// Emails a 6-digit login code using the caller's custom message builder (`compose(email, code)`)
-/// and returns the random challenge to keep in an HttpOnly signed cookie.
-/// Enforces per-IP (20/15m), per-email (3/15m + 60s cooldown), and optional daily limits.
-/// Does NOT overwrite or cancel any other unexpired challenge for that email.
 pub fn request_login_code_with(
     cfg: EmailCodesConfig,
     email: str,
     ip: str,
     compose: (str, str) -> gantry.mail.Message,
-) -> str needs { sql.Db, std.sys.Clock, gantry.native.Native, gantry.mail.Mailer } fails { Error } {
+) -> str needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native, gantry.mail.Mailer } fails { Error } {
     validate_email_codes(cfg)?
     let norm = normalize_email(email)
     if !is_valid_email(norm) {
@@ -1321,7 +1341,10 @@ pub fn request_login_code_with(
     let issued = try {
         gantry.token.new("")?
     } catch {
-        _ => fail Error.RandomFailed,
+        gantry.native.Error.CryptoFailed
+            | gantry.native.Error.AuthFailed
+            | gantry.native.Error.EncodeFailed
+            | gantry.native.Error.InvalidInput => fail Error.RandomFailed,
     }
     let now_s = std.sys.Clock.wall().ns / 1_000_000_000
     let exp = now_s + CODE_VALIDITY_SECS
@@ -1363,28 +1386,28 @@ pub fn request_login_code_with(
         gantry.mail.Mailer.send(msg)?
         true
     } catch {
-        _ => false,
+        err => {
+            std.sys.Stdio.eprintln("gantry.auth.request_login_code: mail delivery failed: $err")
+            false
+        }
     }
     if !delivered {
-        let _ = try {
+        try {
             let _ = gantry.db.exec("DELETE FROM auth_login_codes WHERE challenge_digest = $1", [sql.Val.Text(issued.digest)])?
-            true
         } catch {
-            _ => false,
+            db_err => std.sys.Stdio.eprintln("gantry.auth.request_login_code: failed to delete unsent challenge: $db_err")
         }
         fail Error.DeliveryFailed
     }
     issued.value
 }
 
-/// Verifies a challenge + 6-digit code once, enforcing verify-per-IP (50/15m) and 5 attempts
-/// per challenge. Creates the user + verified email identity when `cfg.signup` is true.
 pub fn verify_login_code_with(
     cfg: EmailCodesConfig,
     challenge: str,
     code: str,
     ip: str,
-) -> User needs { sql.Db, std.sys.Clock, gantry.native.Native } fails { Error } {
+) -> User needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native } fails { Error } {
     validate_email_codes(cfg)?
     let clean_ip = ip.trim()
     if clean_ip.is_empty() {
@@ -1399,8 +1422,6 @@ pub fn verify_login_code_with(
     let ver_ts = if now_s > 0 { now_s } else { 1 }
     let verify_quotas: Vec<QuotaSpec> = [QuotaSpec { key: "verify-ip:$clean_ip", rate: verify_per_ip_rate() }]
 
-    // Outcome codes from tx:
-    // 0 = ok, 1 = rate limited (wait in out_wait), 2 = bad code, 3 = too many attempts, 4 = signup disabled
     let outcome: i64 = 2
     let out_wait: i64 = 0
     let out_user: Option<User> = .None
@@ -1446,7 +1467,6 @@ pub fn verify_login_code_with(
                 )?
                 return (2, 0, .None)
             }
-            // Correct code: consume challenge
             let _ = gantry.db.tx_exec_id(tx_id, "DELETE FROM auth_login_codes WHERE challenge_digest = $1", [sql.Val.Text(ch_digest.clone())])?
             let urows = gantry.db.tx_query_rows_id(
                 tx_id,
@@ -1499,16 +1519,13 @@ pub fn verify_login_code_with(
     }
 }
 
-/// Emails a 6-digit confirmation code for changing a signed-in user's email address.
-/// Does NOT change auth_identities until `confirm_email_change_with` succeeds.
-/// Enforces per-IP, per-email (cooldown + 3/15m), per-user (5/15m), and optional daily limits.
 pub fn request_email_change_with(
     cfg: EmailCodesConfig,
     user_id: i64,
     new_email: str,
     ip: str,
     compose: (str, str) -> gantry.mail.Message,
-) -> str needs { sql.Db, std.sys.Clock, gantry.native.Native, gantry.mail.Mailer } fails { Error } {
+) -> str needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native, gantry.mail.Mailer } fails { Error } {
     validate_email_codes(cfg)?
     let norm = normalize_email(new_email)
     if !is_valid_email(norm) {
@@ -1522,14 +1539,16 @@ pub fn request_email_change_with(
     let issued = try {
         gantry.token.new("")?
     } catch {
-        _ => fail Error.RandomFailed,
+        gantry.native.Error.CryptoFailed
+            | gantry.native.Error.AuthFailed
+            | gantry.native.Error.EncodeFailed
+            | gantry.native.Error.InvalidInput => fail Error.RandomFailed,
     }
     let now_s = std.sys.Clock.wall().ns / 1_000_000_000
     let exp = now_s + CODE_VALIDITY_SECS
     let digest = code_digest_hmac(cfg.key, "email-change", "${issued.digest}\0$user_id\0$norm\0$code")
     let quotas = send_quotas(cfg, norm, clean_ip, .Some(QuotaSpec { key: "change-user:$user_id", rate: change_per_user_rate() }))
 
-    // status: 0 = ok, 1 = rate limited, 2 = no user, 3 = unchanged
     let tx_res: Result<(i64, i64), gantry.db.Error> = try {
         gantry.db.tx_write { tx_id =>
             let w = check_quotas_tx(tx_id, cfg.key, quotas, now_s)?
@@ -1575,23 +1594,22 @@ pub fn request_email_change_with(
         gantry.mail.Mailer.send(msg)?
         true
     } catch {
-        _ => false,
+        err => {
+            std.sys.Stdio.eprintln("gantry.auth.request_email_change: mail delivery failed: $err")
+            false
+        }
     }
     if !delivered {
-        let _ = try {
+        try {
             let _ = gantry.db.exec("DELETE FROM auth_email_changes WHERE challenge_digest = $1", [sql.Val.Text(issued.digest)])?
-            true
         } catch {
-            _ => false,
+            db_err => std.sys.Stdio.eprintln("gantry.auth.request_email_change: failed to delete unsent challenge: $db_err")
         }
         fail Error.DeliveryFailed
     }
     issued.value
 }
 
-/// Verifies an email-change challenge + code once, updates auth_identities to the verified
-/// new email, ends all other sessions for the user (keeping `session.id`), and sends a
-/// security notice to the old email address.
 pub fn confirm_email_change_with(
     cfg: EmailCodesConfig,
     session: Session,
@@ -1599,7 +1617,7 @@ pub fn confirm_email_change_with(
     code: str,
     ip: str,
     compose_notice: (str) -> gantry.mail.Message,
-) -> User needs { sql.Db, std.sys.Clock, gantry.native.Native, gantry.mail.Mailer } fails { Error } {
+) -> User needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native, gantry.mail.Mailer } fails { Error } {
     validate_email_codes(cfg)?
     let clean_ip = ip.trim()
     if clean_ip.is_empty() {
@@ -1614,7 +1632,6 @@ pub fn confirm_email_change_with(
     let ver_ts = if now_s > 0 { now_s } else { 1 }
     let verify_quotas: Vec<QuotaSpec> = [QuotaSpec { key: "verify-ip:$clean_ip", rate: verify_per_ip_rate() }]
 
-    // status: 0=ok, 1=rate_limited, 2=bad_code, 3=too_many, 4=taken, 5=unchanged, 6=no_session
     let tx_res: Result<(i64, i64, str, Option<User>), gantry.db.Error> = try {
         gantry.db.tx_write { tx_id =>
             let w = check_quotas_tx(tx_id, cfg.key, verify_quotas, now_s)?
@@ -1673,7 +1690,6 @@ pub fn confirm_email_change_with(
                 )?
                 return (2, 0, "", .None)
             }
-            // Consume code
             let _ = gantry.db.tx_exec_id(tx_id, "DELETE FROM auth_email_changes WHERE user_id = $1", [sql.Val.Int(session.user_id)])?
             if normalize_email(old_email) == new_email {
                 return (5, 0, "", .None)
@@ -1721,7 +1737,11 @@ pub fn confirm_email_change_with(
     let .Some(updated) = updated_opt else { fail Error.InvalidCredentials }
     if !old_email.is_empty() {
         let notice = compose_notice(old_email)
-        let _ = try { gantry.mail.Mailer.send(notice)?; true } catch { _ => false }
+        try {
+            gantry.mail.Mailer.send(notice)?
+        } catch {
+            err => std.sys.Stdio.eprintln("gantry.auth.confirm_email_change: failed to send security notice email: $err")
+        }
     }
     updated
 }
@@ -1730,7 +1750,7 @@ pub fn request_login_code(
     cfg: EmailCodesConfig,
     email: str,
     ip: str,
-) -> str needs { sql.Db, std.sys.Clock, gantry.native.Native, gantry.mail.Mailer } fails { Error } {
+) -> str needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native, gantry.mail.Mailer } fails { Error } {
     let from = cfg.from.clone()
     request_login_code_with(cfg, email, ip, { to_addr, code =>
         gantry.mail.Message {
@@ -1747,7 +1767,7 @@ pub fn verify_login_code(
     challenge: str,
     code: str,
     ip: str,
-) -> User needs { sql.Db, std.sys.Clock, gantry.native.Native } fails { Error } {
+) -> User needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native } fails { Error } {
     verify_login_code_with(cfg, challenge, code, ip)?
 }
 
@@ -1756,7 +1776,7 @@ pub fn request_email_change(
     user_id: i64,
     new_email: str,
     ip: str,
-) -> str needs { sql.Db, std.sys.Clock, gantry.native.Native, gantry.mail.Mailer } fails { Error } {
+) -> str needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native, gantry.mail.Mailer } fails { Error } {
     let from = cfg.from.clone()
     request_email_change_with(cfg, user_id, new_email, ip, { to_addr, code =>
         gantry.mail.Message {
@@ -1774,7 +1794,7 @@ pub fn confirm_email_change(
     challenge: str,
     code: str,
     ip: str,
-) -> User needs { sql.Db, std.sys.Clock, gantry.native.Native, gantry.mail.Mailer } fails { Error } {
+) -> User needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native, gantry.mail.Mailer } fails { Error } {
     let from = cfg.from.clone()
     confirm_email_change_with(cfg, session, challenge, code, ip, { old_addr =>
         gantry.mail.Message {
@@ -1801,7 +1821,7 @@ pub fn setup_first_user(
     password: str,
     confirmation: str,
     cfg: HashConfig = HashConfig {},
-) -> User needs { sql.Db, std.sys.Clock, gantry.native.Native } fails { Error } {
+) -> User needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native } fails { Error } {
     if !needs_setup()? {
         fail Error.SetupAlreadyDone
     }
@@ -1837,7 +1857,7 @@ pub fn sign_in_social(
     email: str,
     email_verified: bool,
     allow_signup: bool = false,
-) -> SignedIn needs { sql.Db, std.sys.Clock, gantry.native.Native } fails { Error } {
+) -> SignedIn needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native } fails { Error } {
     let norm_provider = std.text.ascii_lower_str(provider.trim())
     let norm_email = normalize_email(email)
     let now_s = std.sys.Clock.wall().ns / 1_000_000_000
@@ -1911,7 +1931,10 @@ pub fn create_api_token(
     let issued = try {
         gantry.token.new("gnt_")?
     } catch {
-        _ => fail Error.RandomFailed,
+        gantry.native.Error.CryptoFailed
+            | gantry.native.Error.AuthFailed
+            | gantry.native.Error.EncodeFailed
+            | gantry.native.Error.InvalidInput => fail Error.RandomFailed,
     }
     let now_s = std.sys.Clock.wall().ns / 1_000_000_000
     try {
@@ -1931,7 +1954,7 @@ pub fn create_api_token(
     (ApiToken { id: tid, user_id, name: name.clone(), created_at: now_s }, issued.value)
 }
 
-pub fn authenticate_api_token(raw_token: str) -> Option<(User, ApiToken)> needs { sql.Db, std.sys.Clock, gantry.native.Native } fails { Error } {
+pub fn authenticate_api_token(raw_token: str) -> Option<(User, ApiToken)> needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native } fails { Error } {
     if raw_token.is_empty() {
         return .None
     }
@@ -1953,10 +1976,10 @@ pub fn authenticate_api_token(raw_token: str) -> Option<(User, ApiToken)> needs 
     let tname = gantry.db.val_str(rec.vals[2])
     let created_at = rec.vals[3].as_i64() ?? 0
     let now_s = std.sys.Clock.wall().ns / 1_000_000_000
-    let _ = try {
+    try {
         let _ = gantry.db.exec("UPDATE api_tokens SET last_used_at = $1 WHERE id = $2", [sql.Val.Int(now_s), sql.Val.Int(tid)])?
     } catch {
-        _ => (),
+        err => std.sys.Stdio.eprintln("gantry.auth.authenticate_api_token: failed to update last_used_at: $err")
     }
     let .Some(user) = find_user_by_id(uid)? else { return .None }
     .Some((user, ApiToken { id: tid, user_id: uid, name: tname, created_at }))

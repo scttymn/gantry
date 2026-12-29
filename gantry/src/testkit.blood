@@ -85,7 +85,7 @@ pub struct VerifyReport {
     pub features: Vec<FeatureResult>
 }
 
-pub fn test_migrations(sources: [gantry.db.MigrationSource], table: str = "app_migrations") needs { sql.Db } fails { Error } {
+pub fn test_migrations(sources: [gantry.db.MigrationSource], table: str = "app_migrations") needs { sql.Db, std.sys.Stdio } fails { Error } {
     let applied = try {
         gantry.db.migrate(sources, table)?
     } catch {
@@ -252,7 +252,6 @@ pub fn has_selector(html_body: str, selector: str) -> bool {
     if sel.is_empty() {
         return true
     }
-    // Support: tag ("h1"), #id ("#posts"), tag#id ("form#new_post"), .class (".flash"), tag.class ("div.flash")
     let hash_opt: Option<u64> = try { .Some(sel.find("#")?) } catch { NotFound { .. } => .None }
     if hash_opt is .Some(idx) {
         let tag = sel[0..idx].clone()
