@@ -486,13 +486,26 @@ pub fn main() -> u8 {
             let ok = try { std.sys.Stdio.write_out("$${app.router.routes_json()}\n")?; true } catch { std.sys.IoError { .. } => false }
             return if ok { 0u8 } else { 1u8 }
         }
-        let _ = try { std.sys.Stdio.write_out("$name listening on $${cfg.addr} (env=$${cfg.env})\n")?; true } catch { std.sys.IoError { .. } => false }
+        try {
+            std.sys.Stdio.write_out("$name listening on $${cfg.addr} (env=$${cfg.env})\n")?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("$name: failed to write startup banner ($${kind})")
+            }
+        }
         provide { AppServer(app) } {
             try {
                 gantry.web.serve_addr(cfg.addr)?
                 0u8
             } catch {
-                _ => 1u8,
+                std.sys.IoError { path, kind } => {
+                    std.sys.Stdio.eprintln("$name: server I/O error ($${kind}: $${path})")
+                    1u8
+                }
+                http.RouteConflict { .. } => {
+                    std.sys.Stdio.eprintln("$name: route conflict")
+                    1u8
+                }
             }
         }
     }

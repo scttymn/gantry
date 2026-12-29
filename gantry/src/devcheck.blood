@@ -188,6 +188,14 @@ pub fn default_rules() -> Vec<RuleInfo> {
             purpose: "Put intent in names, types, and tests rather than comments",
             guidance: "remove non-directive comments (only migration directives like -- migrate:up / -- migrate:down are allowed)",
         },
+        RuleInfo {
+            id: "ignored-error",
+            severity: "violation",
+            extensions: [".blood"],
+            no_exceptions: true,
+            purpose: "Handle every error explicitly: propagate with ?, return an error response, recover for a named error, or log and carry on",
+            guidance: "name the error and propagate, return an error, recover intentionally, or log it; never use catch { _ => ... }, unused caught errors, let _ = on fallible/Result/status calls, or discarded try/bool blocks",
+        },
     ]
 }
 
@@ -217,7 +225,7 @@ priv fn load_exceptions(root: str) -> Vec<ExceptionEntry> needs { std.sys.Fs } {
 }
 
 priv fn is_excepted(exceptions: [ExceptionEntry], file: str, rule_id: str) -> bool {
-    if rule_id == "comments" {
+    if rule_id == "comments" || rule_id == "ignored-error" {
         return false
     }
     for e in exceptions {
@@ -233,6 +241,7 @@ priv fn should_skip_dir(name: str) -> bool {
         || name == ".blood"
         || name == ".gantry"
         || name == "bin"
+        || name == "dist"
         || name == "node_modules"
         || name == "vendor"
         || name == "target"
@@ -360,10 +369,17 @@ priv fn check_sql_file(file: str, text: str, exceptions: [ExceptionEntry], mut f
     }
 }
 
-priv fn check_blood_file(file: str, text: str, exceptions: [ExceptionEntry], mut findings: Vec<Finding>) {
+priv fn check_blood_file(
+    file: str,
+    text: str,
+    catalog: FnCatalog,
+    exceptions: [ExceptionEntry],
+    mut findings: Vec<Finding>,
+) {
     let is_test = file.ends_with("_tests.blood") || file.ends_with("_spec.blood")
     let is_config_or_main = file.ends_with("config.blood") || file.ends_with("main.blood")
     let is_layout = file.contains("layout") || file.contains("shared")
+    check_blood_errors(file, text, catalog, exceptions, mut findings)
     let line_no: u64 = 0
     for line in text.lines() {
         line_no += 1
@@ -396,11 +412,32 @@ priv fn check_blood_file(file: str, text: str, exceptions: [ExceptionEntry], mut
     }
 }
 
-pub fn check_dir(root: str) -> Report needs { std.sys.Fs } {
+priv fn check_dir_inner(
+    root: str,
+    mut catalog: FnCatalog,
+) -> (Report, Vec<str>, Vec<ExceptionEntry>) needs { std.sys.Fs } {
     let exceptions = load_exceptions(root)
     let files: Vec<str> = []
     walk_files(root, "", mut files)
     files.sort()
+
+    let blood_files: Vec<str> = []
+    let blood_texts: Map<str, str> = Map.new()
+    for rel in files {
+        if rel.ends_with(".blood") && !rel.ends_with("package.blood") && !rel.ends_with("workspace.blood") {
+            let full = std.path.join(root, rel)
+            let text_opt: Option<str> = try {
+                .Some(std.sys.Fs.read_text(full)?)
+            } catch {
+                std.sys.IoError { .. } | Malformed { .. } => .None
+            }
+            if text_opt is .Some(text) {
+                index_blood_signatures(text, mut catalog)
+                blood_files.push(rel.clone())
+                blood_texts.insert(rel.clone(), move text)
+            }
+        }
+    }
 
     let findings: Vec<Finding> = []
     let scanned: u64 = 0u64
@@ -410,6 +447,13 @@ pub fn check_dir(root: str) -> Report needs { std.sys.Fs } {
         let is_blood = rel.ends_with(".blood") && !rel.ends_with("package.blood") && !rel.ends_with("workspace.blood")
         let is_html = rel.ends_with(".html")
         if !is_js && !is_sql && !is_blood && !is_html {
+            continue
+        }
+        if is_blood {
+            if blood_texts.lookup(rel) is .Some(text) {
+                scanned += 1
+                check_blood_file(rel, text, catalog, exceptions, mut findings)
+            }
             continue
         }
         let full = std.path.join(root, rel)
@@ -423,8 +467,6 @@ pub fn check_dir(root: str) -> Report needs { std.sys.Fs } {
             check_js_file(rel, text, exceptions, mut findings)
         } else if is_sql {
             check_sql_file(rel, text, exceptions, mut findings)
-        } else if is_blood {
-            check_blood_file(rel, text, exceptions, mut findings)
         } else if is_html {
             let line_no: u64 = 0
             for line in text.lines() {
@@ -445,13 +487,38 @@ pub fn check_dir(root: str) -> Report needs { std.sys.Fs } {
             advice += 1
         }
     }
-    Report {
+    let rep = Report {
         root: root.clone(),
         scanned_files: scanned,
         violations,
         advice,
         findings: move findings,
     }
+    (rep, move blood_files, move exceptions)
+}
+
+pub fn check_dir(root: str) -> Report needs { std.sys.Fs } {
+    let cat = FnCatalog.new()
+    let (rep, _, _) = check_dir_inner(root, mut cat)
+    rep
+}
+
+pub fn check_project(root: str) -> Report needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let cat = load_compiler_catalog(root)
+    let (rep, blood_files, exceptions) = check_dir_inner(root, mut cat)
+    merge_blood_lint_findings(root, blood_files, exceptions, mut rep.findings)
+    let violations: u64 = 0u64
+    let advice: u64 = 0u64
+    for f in rep.findings {
+        if f.severity == "violation" {
+            violations += 1
+        } else {
+            advice += 1
+        }
+    }
+    rep.violations = violations
+    rep.advice = advice
+    rep
 }
 
 pub fn Report.format_text(r: Report) -> str {

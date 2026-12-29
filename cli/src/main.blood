@@ -37,7 +37,7 @@ priv fn write_out_status(s: str) -> u8 needs { std.sys.Stdio } {
     }
 }
 
-priv fn run_check(root: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn run_check(root: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
     let strict = false
     let as_json = false
     let show_rules = false
@@ -49,7 +49,7 @@ priv fn run_check(root: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdi
     if show_rules {
         return write_out_status(gantry.devcheck.format_rules())
     }
-    let report = gantry.devcheck.check_dir(root)
+    let report = gantry.devcheck.check_project(root)
     let out = if as_json { "${report.to_json()}\n" } else { report.format_text() }
     let wrote = write_out_status(out)
     if wrote != 0u8 {

@@ -51,5 +51,223 @@ test "devcheck passes clean app and lists rule catalog" {
         assert rep.findings.is_empty()
         assert panel_html(rep).is_empty()
         assert format_rules().contains("migration-down")
+        assert format_rules().contains("ignored-error")
+    }
+}
+
+test "devcheck ignored-error catches bad forms including multi-line and tests, and cannot be excused" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/bad/src")?
+        std.sys.write_text("/bad/src/service.blood", """
+namespace bad
+
+pub enum E { Missing, Broken { detail: str } }
+
+pub fn may_fail() -> i64 fails { E } { fail E.Missing }
+pub fn save_thing() -> bool { false }
+pub fn try_push() -> Result<(), E> { .Err(E.Missing) }
+
+pub fn bad_wildcard() -> i64 {
+    may_fail() catch {
+        _ => fail E.Missing
+    }
+}
+
+pub fn bad_unused_named() -> i64 {
+    may_fail() catch {
+        err => 0
+    }
+}
+
+pub fn bad_fake_discard_named() -> i64 {
+    may_fail() catch {
+        err => {
+            let _ = err
+            0
+        }
+    }
+}
+
+pub fn bad_unused_payload() -> i64 {
+    may_fail() catch {
+        E.Broken { detail } => 0
+        E.Missing => 1
+    }
+}
+
+pub fn bad_let_discard(tx: std.sync.Sink<str>) {
+    let _ = tx.try_send(
+        "hello"
+    )
+    let _ = save_thing()
+    let _ = try_push()
+    let _ = may_fail() catch {
+        E.Missing => 0
+        E.Broken { detail } => {
+            std.sys.Stdio.eprintln(detail)
+            0
+        }
+    }
+}
+
+pub fn bad_try_bool_discarded() {
+    let _ = try {
+        let _ = may_fail()?
+        true
+    } catch {
+        E.Missing => false
+        E.Broken { detail } => {
+            std.sys.Stdio.eprintln(detail)
+            false
+        }
+    }
+    let ignored_ok = try {
+        let _ = may_fail()?
+        true
+    } catch {
+        E.Missing => false
+        E.Broken { detail } => {
+            std.sys.Stdio.eprintln(detail)
+            false
+        }
+    }
+    try {
+        let _ = may_fail()?
+        true
+    } catch {
+        E.Missing => false
+        E.Broken { detail } => {
+            std.sys.Stdio.eprintln(detail)
+            false
+        }
+    }
+    std.sys.Stdio.eprintln("done")
+}
+""")?
+        std.sys.write_text("/bad/src/service_tests.blood", """
+namespace bad
+
+test "wildcard in test is also forbidden" {
+    let x = may_fail() catch { _ => 0 }
+    assert x == 0
+}
+""")?
+        std.sys.write_text("/bad/.gantry-check.json", """
+{"exceptions":[
+  {"file":"src/service.blood","rule":"ignored-error","reason":"trying to bypass"},
+  {"file":"src/service_tests.blood","rule":"ignored-error","reason":"trying to bypass test"}
+]}
+""")?
+
+        let rep = check_dir("/bad")
+        assert rep.strict_failed()
+        let err_findings: Vec<Finding> = []
+        let saw_test_file = false
+        for f in rep.findings {
+            if f.rule == "ignored-error" {
+                err_findings.push(f.clone())
+                if f.file == "src/service_tests.blood" {
+                    saw_test_file = true
+                }
+            }
+        }
+        assert saw_test_file
+        assert err_findings.len() >= 11u64
+    }
+}
+
+test "devcheck ignored-error allows properly handled errors in code and tests" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/good/src")?
+        std.sys.write_text("/good/src/service.blood", """
+namespace good
+
+pub enum E { Missing, Broken { detail: str } }
+
+pub fn may_fail() -> i64 fails { E } { 1 }
+pub fn try_push() -> Result<(), E> { .Ok(()) }
+
+pub fn propagate_with_q() -> i64 fails { E } {
+    let _ = may_fail()?
+    may_fail()?
+}
+
+pub fn recover_named() -> Option<i64> fails { E } {
+    try {
+        .Some(may_fail()?)
+    } catch {
+        E.Missing => .None
+        E.Broken { detail } => fail E.Broken { detail }
+    }
+}
+
+pub fn log_named_error() -> i64 needs { std.sys.Stdio } {
+    may_fail() catch {
+        err => {
+            std.sys.Stdio.eprintln("failed: $$err")
+            -1
+        }
+    }
+}
+
+pub fn match_result() needs { std.sys.Stdio } {
+    match try_push() {
+        .Ok(_) => {}
+        .Err(err) => std.sys.Stdio.eprintln("push failed: $$err")
+    }
+}
+
+pub fn checked_try_bool() -> bool needs { std.sys.Stdio } {
+    let ok = try {
+        let _ = may_fail()?
+        true
+    } catch {
+        E.Missing => false
+        E.Broken { detail } => {
+            std.sys.Stdio.eprintln(detail)
+            false
+        }
+    }
+    if !ok {
+        return false
+    }
+    true
+}
+
+pub fn set_insert_not_status() -> u64 {
+    let seen = Set.new<str>()
+    let _ = seen.insert("a")
+    seen.len()
+}
+
+pub fn raw_hash_string_with_quotes() -> str {
+    r#"echo "catch { _ => 0 }" && let _ = try_send("x")"#
+}
+""")?
+        std.sys.write_text("/good/src/service_tests.blood", """
+namespace good
+
+test "named error in test is allowed" {
+    let saw_missing = false
+    try {
+        let _ = may_fail()?
+    } catch {
+        E.Missing => { saw_missing = true }
+        E.Broken { detail } => {
+            assert detail.is_empty()
+        }
+    }
+    assert saw_missing
+}
+""")?
+
+        let rep = check_dir("/good")
+        let err_count: u64 = 0u64
+        for f in rep.findings {
+            if f.rule == "ignored-error" {
+                err_count += 1u64
+            }
+        }
+        assert err_count == 0u64
     }
 }

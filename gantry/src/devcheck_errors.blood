@@ -1,0 +1,1422 @@
+namespace gantry.devcheck
+
+@derive(Copy, Eq, Show)
+priv enum TokKind {
+    Ident
+    Str
+    Num
+    Sym
+}
+
+priv struct Tok {
+    kind: TokKind
+    text: str
+    line: u64
+    interp_idents: Vec<str>
+}
+
+@derive(Copy, Eq, Show)
+pub struct SigFlags {
+    pub fallible: bool = false
+    pub returns_result: bool = false
+    pub returns_status_bool: bool = false
+    pub returns_exit_u8: bool = false
+}
+
+pub struct FnCatalog {
+    pub exact: Map<str, SigFlags>
+    pub suffix2: Map<str, SigFlags>
+    pub bare: Map<str, SigFlags>
+    pub ambiguous_bare: Set<str>
+}
+
+pub fn FnCatalog.new() -> FnCatalog {
+    let cat = FnCatalog {
+        exact: Map.new(),
+        suffix2: Map.new(),
+        bare: Map.new(),
+        ambiguous_bare: Set.new(),
+    }
+    cat.seed_std_defaults()
+    cat
+}
+
+priv fn is_pure_collection_bool_method(name: str) -> bool {
+    name == "insert"
+        || name == "remove"
+        || name == "shift_remove"
+        || name == "contains"
+        || name == "contains_key"
+        || name == "is_empty"
+        || name == "is_some"
+        || name == "is_none"
+        || name == "is_ok"
+        || name == "is_err"
+        || name == "starts_with"
+        || name == "ends_with"
+        || name == "eq"
+        || name == "is_ascii"
+        || name == "is_char_boundary"
+        || name == "is_finished"
+        || name == "is_closed"
+        || name == "is_alive"
+        || name == "is_valid"
+        || name == "wants_write"
+        || name == "needs_recv"
+        || name == "peer_closed"
+        || name == "at_end"
+}
+
+priv fn is_exit_status_fn_name(name: str) -> bool {
+    name.starts_with("run_") || name == "write_out_status" || name == "exec_status"
+}
+
+priv fn FnCatalog.seed_std_defaults(mut c: FnCatalog) {
+    let res_flag = SigFlags { returns_result: true }
+    let fallible_flag = SigFlags { fallible: true }
+    let bool_flag = SigFlags { returns_status_bool: true }
+    c.register("std.sync.Sink.try_send", res_flag)
+    c.register("std.sync.Sink.send", res_flag)
+    c.register("std.sync.Channel.try_send", res_flag)
+    c.register("std.sync.Channel.send", res_flag)
+    c.register("std.sync.Channel.try_recv", res_flag)
+    c.register("std.tasks.Task.join", res_flag)
+    c.register("std.sys.Fs.write", fallible_flag)
+    c.register("std.sys.Fs.make_dir_all", fallible_flag)
+    c.register("std.sys.Fs.remove", fallible_flag)
+    c.register("std.sys.Stdio.write_out", fallible_flag)
+    c.register("std.sys.Net.send", fallible_flag)
+    c.register("std.sys.Net.close", fallible_flag)
+    c.register("std.sys.Poll.close", fallible_flag)
+    c.register("std.sys.Poll.modify_fd", fallible_flag)
+    c.register("std.sys.Poll.deregister_fd", fallible_flag)
+    c.register("std.sys.Poll.wait", fallible_flag)
+    c.register("gantry.db.exec", fallible_flag)
+    c.register("gantry.db.tx_exec", fallible_flag)
+    c.register("gantry.db.tx_exec_id", fallible_flag)
+    c.register("gantry.db.query_rows", fallible_flag)
+    c.register("gantry.db.tx_query_rows", fallible_flag)
+    c.register("gantry.db.tx_query_rows_id", fallible_flag)
+    c.register("gantry.mail.Mailer.send", fallible_flag)
+    c.register("html.Buffer.attr", bool_flag)
+    c.register("html.Buffer.attr_url", bool_flag)
+    c.register("html.Buffer.rollback", bool_flag)
+    c.register("http.SseHub.subscribe", bool_flag)
+    c.register("http.SseHub.push_to", bool_flag)
+    c.register("http.SseHub.claim_reactor", bool_flag)
+}
+
+pub fn FnCatalog.register(mut c: FnCatalog, full_name: str, flags: SigFlags) {
+    if full_name.is_empty() {
+        return
+    }
+    c.exact.insert(full_name.clone(), flags)
+    let parts = full_name.split(".")
+    let n = parts.len()
+    if n >= 2u64 {
+        let s2 = "${parts[n - 2u64]}.${parts[n - 1u64]}"
+        c.suffix2.insert(move s2, flags)
+    }
+    let bare = parts[n - 1u64].clone()
+    if c.bare.lookup(bare) is .Some(prev) {
+        if prev != flags {
+            let _ = c.ambiguous_bare.insert(bare)
+        }
+    } else {
+        c.bare.insert(bare, flags)
+    }
+}
+
+priv fn FnCatalog.lookup(c: FnCatalog, callee: str) -> Option<SigFlags> {
+    if callee.is_empty() {
+        return .None
+    }
+    if c.exact.lookup(callee) is .Some(f) {
+        return .Some(f)
+    }
+    let parts = callee.split(".")
+    let n = parts.len()
+    if n >= 2u64 {
+        let s2 = "${parts[n - 2u64]}.${parts[n - 1u64]}"
+        if c.suffix2.lookup(s2) is .Some(f) {
+            return .Some(f)
+        }
+    }
+    let bare = parts[n - 1u64].clone()
+    if !c.ambiguous_bare.contains(bare) {
+        if c.bare.lookup(bare) is .Some(f) {
+            return .Some(f)
+        }
+    }
+    if bare == "try_send" || bare == "try_recv" || bare == "try_lock" {
+        return .Some(SigFlags { returns_result: true })
+    }
+    .None
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn extract_idents_from_expr_text(src: str, mut out: Vec<str>) {
+    let i: u64 = 0u64
+    let n = src.len()
+    while i < n {
+        let b = src.byte(i)
+        if is_ident_start(b) {
+            let start = i
+            i += 1u64
+            while i < n && is_ident_cont(src.byte(i)) {
+                i += 1u64
+            }
+            let ident = src[start..i].clone()
+            let prev_is_dot = start > 0u64 && src.byte(start - 1u64) == '.'
+            if !prev_is_dot {
+                out.push(move ident)
+            }
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+priv fn extract_string_interps(content: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    let n = content.len()
+    while i < n {
+        let b = content.byte(i)
+        if b == '\\' {
+            i += 2u64
+            continue
+        }
+        if b == '$' {
+            if i + 1u64 < n && content.byte(i + 1u64) == '$' {
+                i += 2u64
+                continue
+            }
+            if i + 1u64 < n && content.byte(i + 1u64) == '{' {
+                let depth: u64 = 1u64
+                let j = i + 2u64
+                let start = j
+                while j < n && depth > 0u64 {
+                    let cb = content.byte(j)
+                    if cb == '{' { depth += 1u64 }
+                    else if cb == '}' { depth -= 1u64 }
+                    j += 1u64
+                }
+                let end = if depth == 0u64 && j > 0u64 { j - 1u64 } else { j }
+                if end > start {
+                    extract_idents_from_expr_text(content[start..end].clone(), mut out)
+                }
+                i = j
+                continue
+            }
+            if i + 1u64 < n && is_ident_start(content.byte(i + 1u64)) {
+                let start = i + 1u64
+                let j = start + 1u64
+                while j < n && is_ident_cont(content.byte(j)) {
+                    j += 1u64
+                }
+                out.push(content[start..j].clone())
+                i = j
+                continue
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn tokenize_blood(src: str) -> Vec<Tok> {
+    let out: Vec<Tok> = []
+    let i: u64 = 0u64
+    let n = src.len()
+    let line: u64 = 1u64
+    while i < n {
+        let b = src.byte(i)
+        if b == '\n' {
+            line += 1u64
+            i += 1u64
+            continue
+        }
+        if b == ' ' || b == '\t' || b == '\r' {
+            i += 1u64
+            continue
+        }
+        if b == '/' && i + 1u64 < n && src.byte(i + 1u64) == '/' {
+            i += 2u64
+            while i < n && src.byte(i) != '\n' {
+                i += 1u64
+            }
+            continue
+        }
+        if b == 'r' && i + 1u64 < n && (src.byte(i + 1u64) == '"' || src.byte(i + 1u64) == '#') {
+            let start_line = line
+            let j = i + 1u64
+            let hashes: u64 = 0u64
+            while j < n && src.byte(j) == '#' {
+                hashes += 1u64
+                j += 1u64
+            }
+            if j < n && src.byte(j) == '"' {
+                i = j + 1u64
+                while i < n {
+                    let cb = src.byte(i)
+                    if cb == '\n' { line += 1u64 }
+                    if cb == '"' {
+                        let matched = true
+                        for h in 0..hashes {
+                            if i + 1u64 + h >= n || src.byte(i + 1u64 + h) != '#' {
+                                matched = false
+                                break
+                            }
+                        }
+                        if matched {
+                            i = i + 1u64 + hashes
+                            break
+                        }
+                    }
+                    i += 1u64
+                }
+                out.push(Tok { kind: TokKind.Str, text: "\"\"", line: start_line, interp_idents: [] })
+                continue
+            }
+        }
+        if b == '"' && i + 2u64 < n && src.byte(i + 1u64) == '"' && src.byte(i + 2u64) == '"' {
+            let start_line = line
+            i += 3u64
+            let content_start = i
+            while i < n {
+                if src.byte(i) == '"' && i + 2u64 < n && src.byte(i + 1u64) == '"' && src.byte(i + 2u64) == '"' {
+                    break
+                }
+                if src.byte(i) == '\n' { line += 1u64 }
+                i += 1u64
+            }
+            let content_end = i
+            if i + 2u64 < n { i += 3u64 } else { i = n }
+            let interps = extract_string_interps(src[content_start..content_end].clone())
+            out.push(Tok { kind: TokKind.Str, text: "\"\"\"", line: start_line, interp_idents: move interps })
+            continue
+        }
+        if b == '"' {
+            let start_line = line
+            i += 1u64
+            let content_start = i
+            while i < n {
+                let cb = src.byte(i)
+                if cb == '\\' && i + 1u64 < n {
+                    if src.byte(i + 1u64) == '\n' { line += 1u64 }
+                    i += 2u64
+                    continue
+                }
+                if cb == '"' {
+                    break
+                }
+                if cb == '\n' { line += 1u64 }
+                i += 1u64
+            }
+            let content_end = i
+            if i < n { i += 1u64 }
+            let interps = extract_string_interps(src[content_start..content_end].clone())
+            out.push(Tok { kind: TokKind.Str, text: "\"\"", line: start_line, interp_idents: move interps })
+            continue
+        }
+        if b == '\'' {
+            let start_line = line
+            i += 1u64
+            while i < n {
+                let cb = src.byte(i)
+                if cb == '\\' && i + 1u64 < n {
+                    i += 2u64
+                    continue
+                }
+                if cb == '\'' {
+                    i += 1u64
+                    break
+                }
+                if cb == '\n' {
+                    line += 1u64
+                    i += 1u64
+                    break
+                }
+                i += 1u64
+            }
+            out.push(Tok { kind: TokKind.Num, text: "'c'", line: start_line, interp_idents: [] })
+            continue
+        }
+        if is_ident_start(b) {
+            let start = i
+            i += 1u64
+            while i < n && is_ident_cont(src.byte(i)) {
+                i += 1u64
+            }
+            let text = src[start..i].clone()
+            out.push(Tok { kind: TokKind.Ident, text, line, interp_idents: [] })
+            continue
+        }
+        if b >= '0' && b <= '9' {
+            let start = i
+            i += 1u64
+            while i < n && (is_ident_cont(src.byte(i)) || src.byte(i) == '.') {
+                if src.byte(i) == '.' && i + 1u64 < n && src.byte(i + 1u64) == '.' {
+                    break
+                }
+                if src.byte(i) == '.' && i + 1u64 < n && is_ident_start(src.byte(i + 1u64)) {
+                    break
+                }
+                i += 1u64
+            }
+            out.push(Tok { kind: TokKind.Num, text: src[start..i].clone(), line, interp_idents: [] })
+            continue
+        }
+        if i + 1u64 < n {
+            let b2 = src.byte(i + 1u64)
+            let two = ""
+            if b == '=' && b2 == '>' { two = "=>" }
+            else if b == '-' && b2 == '>' { two = "->" }
+            else if b == '?' && b2 == '?' { two = "??" }
+            else if b == '.' && b2 == '.' { two = ".." }
+            else if b == '=' && b2 == '=' { two = "==" }
+            else if b == '!' && b2 == '=' { two = "!=" }
+            else if b == '<' && b2 == '=' { two = "<=" }
+            else if b == '>' && b2 == '=' { two = ">=" }
+            else if b == '&' && b2 == '&' { two = "&&" }
+            else if b == '|' && b2 == '|' { two = "||" }
+            else if b == ':' && b2 == ':' { two = "::" }
+            if !two.is_empty() {
+                out.push(Tok { kind: TokKind.Sym, text: two, line, interp_idents: [] })
+                i += 2u64
+                continue
+            }
+        }
+        let s1 = src[i..(i + 1u64)].clone()
+        out.push(Tok { kind: TokKind.Sym, text: s1, line, interp_idents: [] })
+        i += 1u64
+    }
+    out
+}
+
+priv fn find_matching_close(toks: [Tok], open_idx: u64, open_sym: str, close_sym: str) -> Option<u64> {
+    let depth: u64 = 0u64
+    let i = open_idx
+    while i < toks.len() {
+        if toks[i].kind == TokKind.Sym {
+            if toks[i].text == open_sym {
+                depth += 1u64
+            } else if toks[i].text == close_sym {
+                if depth <= 1u64 {
+                    return .Some(i)
+                }
+                depth -= 1u64
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn parse_return_sig_flags(bare_name: str, ret_type: str, has_fails: bool) -> SigFlags {
+    let rt = ret_type.trim()
+    let returns_result = rt.starts_with("Result<") || rt.starts_with("std.Result<")
+    let returns_status_bool = rt == "bool" && !is_pure_collection_bool_method(bare_name)
+    let returns_exit_u8 = rt == "u8" && is_exit_status_fn_name(bare_name)
+    SigFlags {
+        fallible: has_fails,
+        returns_result,
+        returns_status_bool,
+        returns_exit_u8,
+    }
+}
+
+pub fn index_blood_signatures(src: str, mut cat: FnCatalog) {
+    let toks = tokenize_blood(src)
+    let ns = ""
+    let i: u64 = 0u64
+    let n = toks.len()
+    let brace_depth: u64 = 0u64
+    while i < n {
+        if toks[i].kind == TokKind.Sym && toks[i].text == "{" {
+            brace_depth += 1u64
+            i += 1u64
+            continue
+        }
+        if toks[i].kind == TokKind.Sym && toks[i].text == "}" {
+            if brace_depth > 0u64 { brace_depth -= 1u64 }
+            i += 1u64
+            continue
+        }
+        if brace_depth == 0u64 && toks[i].kind == TokKind.Ident && toks[i].text == "namespace" {
+            let j = i + 1u64
+            let b = std.bytes.Bytes.new()
+            while j < n && toks[j].line == toks[i].line {
+                if toks[j].kind == TokKind.Ident || (toks[j].kind == TokKind.Sym && toks[j].text == ".") {
+                    b.push_str(toks[j].text)
+                    j += 1u64
+                } else {
+                    break
+                }
+            }
+            ns = b.to_str() ?? ""
+            i = j
+            continue
+        }
+        if brace_depth <= 1u64 && toks[i].kind == TokKind.Ident && toks[i].text == "fn" {
+            if i + 1u64 >= n || toks[i + 1u64].kind != TokKind.Ident {
+                i += 1u64
+                continue
+            }
+            let j = i + 1u64
+            let name_b = std.bytes.Bytes.new()
+            let bare = toks[j].text.clone()
+            name_b.push_str(toks[j].text)
+            j += 1u64
+            while j + 1u64 < n && toks[j].kind == TokKind.Sym && toks[j].text == "." && toks[j + 1u64].kind == TokKind.Ident {
+                name_b.push_byte('.')
+                name_b.push_str(toks[j + 1u64].text)
+                bare = toks[j + 1u64].text.clone()
+                j += 2u64
+            }
+            if j < n && toks[j].kind == TokKind.Sym && toks[j].text == "<" {
+                let ad: u64 = 1u64
+                j += 1u64
+                while j < n && ad > 0u64 {
+                    if toks[j].kind == TokKind.Sym && toks[j].text == "<" { ad += 1u64 }
+                    else if toks[j].kind == TokKind.Sym && toks[j].text == ">" { ad -= 1u64 }
+                    j += 1u64
+                }
+            }
+            if j >= n || toks[j].kind != TokKind.Sym || toks[j].text != "(" {
+                i += 1u64
+                continue
+            }
+            let .Some(close_p) = find_matching_close(toks, j, "(", ")") else {
+                i += 1u64
+                continue
+            }
+            let k = close_p + 1u64
+            let ret_b = std.bytes.Bytes.new()
+            let reading_ret = false
+            let has_fails = false
+            let ret_angle: u64 = 0u64
+            while k < n {
+                let tk = toks[k]
+                if tk.kind == TokKind.Sym && tk.text == "{" && ret_angle == 0u64 {
+                    break
+                }
+                if tk.kind == TokKind.Sym && tk.text == "->" && ret_angle == 0u64 {
+                    reading_ret = true
+                    k += 1u64
+                    continue
+                }
+                if tk.kind == TokKind.Ident && (tk.text == "needs" || tk.text == "fails" || tk.text == "from" || tk.text == "ensures" || tk.text == "requires") && ret_angle == 0u64 {
+                    reading_ret = false
+                    if tk.text == "fails" {
+                        has_fails = true
+                    }
+                    k += 1u64
+                    if k < n && toks[k].kind == TokKind.Sym && toks[k].text == "{" {
+                        if find_matching_close(toks, k, "{", "}") is .Some(cb) {
+                            k = cb + 1u64
+                            continue
+                        }
+                    }
+                    continue
+                }
+                if reading_ret {
+                    if tk.kind == TokKind.Sym && tk.text == "<" { ret_angle += 1u64 }
+                    else if tk.kind == TokKind.Sym && tk.text == ">" && ret_angle > 0u64 { ret_angle -= 1u64 }
+                    ret_b.push_str(tk.text)
+                }
+                k += 1u64
+            }
+            let raw_name = name_b.to_str() ?? ""
+            let full_name = if !ns.is_empty() && !raw_name.starts_with("$ns.") { "$ns.$raw_name" } else { raw_name }
+            let ret_str = ret_b.to_str() ?? ""
+            let flags = parse_return_sig_flags(bare, ret_str, has_fails)
+            cat.register(full_name, flags)
+            i = k
+            continue
+        }
+        i += 1u64
+    }
+}
+
+pub fn index_blood_map_output(text: str, mut cat: FnCatalog) {
+    for line in text.lines() {
+        let t = line.trim()
+        let rest = if t.starts_with("pub fn ") {
+            t[7..t.len()].clone()
+        } else if t.starts_with("priv fn ") {
+            t[8..t.len()].clone()
+        } else if t.starts_with("fn ") {
+            t[3..t.len()].clone()
+        } else {
+            continue
+        }
+        let p_opt: Option<u64> = try { .Some(rest.find("(")?) } catch { NotFound { .. } => .None }
+        let .Some(lp) = p_opt else { continue }
+        let name_part = rest[0..lp].clone()
+        let gen_opt: Option<u64> = try { .Some(name_part.find("<")?) } catch { NotFound { .. } => .None }
+        let full_name = match gen_opt {
+            .Some(g) => name_part[0..g].trim().clone(),
+            .None => name_part.trim().clone(),
+        }
+        if full_name.is_empty() { continue }
+        let depth: u64 = 0u64
+        let rp: u64 = lp
+        while rp < rest.len() {
+            let b = rest.byte(rp)
+            if b == '(' { depth += 1u64 }
+            else if b == ')' {
+                if depth <= 1u64 { break }
+                depth -= 1u64
+            }
+            rp += 1u64
+        }
+        if rp >= rest.len() { continue }
+        let tail = rest[(rp + 1u64)..rest.len()].trim()
+        let has_fails = tail.contains("fails {") || tail.contains("fails{")
+        let ret_str = ""
+        if tail.starts_with("->") {
+            let after = tail[2..tail.len()].trim()
+            let cut = after.len()
+            for marker in [" needs ", " fails ", " from ", " ensures ", " requires "] {
+                let m_opt: Option<u64> = try { .Some(after.find(marker)?) } catch { NotFound { .. } => .None }
+                if m_opt is .Some(m) && m < cut {
+                    cut = m
+                }
+            }
+            ret_str = after[0..cut].trim().clone()
+        }
+        let parts = full_name.split(".")
+        let bare = parts[parts.len() - 1u64].clone()
+        let flags = parse_return_sig_flags(bare, ret_str, has_fails)
+        cat.register(full_name, flags)
+    }
+}
+
+priv fn is_lowercase_ident(s: str) -> bool {
+    if s.is_empty() { return false }
+    let b = s.byte(0)
+    (b >= 'a' && b <= 'z') || b == '_'
+}
+
+priv fn is_pat_keyword(s: str) -> bool {
+    s == "if" || s == "is" || s == "mut" || s == "move" || s == "true" || s == "false" || s == "in"
+}
+
+priv fn collect_catch_pat_info(toks: [Tok], start: u64, end: u64) -> (bool, Vec<str>) {
+    let has_wildcard = false
+    let bindings: Vec<str> = []
+    let pat_end = end
+    let d: u64 = 0u64
+    let scan = start
+    while scan < end {
+        if toks[scan].kind == TokKind.Sym {
+            let s = toks[scan].text
+            if s == "(" || s == "{" || s == "[" { d += 1u64 }
+            else if (s == ")" || s == "}" || s == "]") && d > 0u64 { d -= 1u64 }
+        } else if d == 0u64 && toks[scan].kind == TokKind.Ident && toks[scan].text == "if" {
+            pat_end = scan
+            break
+        }
+        scan += 1u64
+    }
+
+    let branch_start = start
+    let depth: u64 = 0u64
+    let idx = start
+    while idx <= pat_end {
+        let is_split = idx == pat_end
+            || (depth == 0u64 && toks[idx].kind == TokKind.Sym && toks[idx].text == "|")
+        if is_split {
+            let b_len = idx - branch_start
+            if b_len == 1u64 && toks[branch_start].kind == TokKind.Ident {
+                let nm = toks[branch_start].text
+                if nm == "_" {
+                    has_wildcard = true
+                } else if is_lowercase_ident(nm) && !is_pat_keyword(nm) {
+                    bindings.push(nm.clone())
+                }
+            } else if b_len > 1u64 {
+                let p = branch_start
+                let pdepth: u64 = 0u64
+                while p < idx {
+                    let tk = toks[p]
+                    if tk.kind == TokKind.Sym {
+                        if tk.text == "(" || tk.text == "{" {
+                            pdepth += 1u64
+                        } else if (tk.text == ")" || tk.text == "}") && pdepth > 0u64 {
+                            pdepth -= 1u64
+                        }
+                        p += 1u64
+                        continue
+                    }
+                    if pdepth > 0u64 && tk.kind == TokKind.Ident && is_lowercase_ident(tk.text) && tk.text != "_" && !is_pat_keyword(tk.text) {
+                        let prev_dot = p > branch_start && toks[p - 1u64].kind == TokKind.Sym && toks[p - 1u64].text == "."
+                        let next_colon = p + 1u64 < idx && toks[p + 1u64].kind == TokKind.Sym && toks[p + 1u64].text == ":"
+                        let next_dot = p + 1u64 < idx && toks[p + 1u64].kind == TokKind.Sym && toks[p + 1u64].text == "."
+                        if !prev_dot && !next_colon && !next_dot {
+                            bindings.push(tk.text.clone())
+                        }
+                    }
+                    p += 1u64
+                }
+            }
+            branch_start = idx + 1u64
+        } else if toks[idx].kind == TokKind.Sym {
+            let s = toks[idx].text
+            if s == "(" || s == "{" || s == "[" { depth += 1u64 }
+            else if (s == ")" || s == "}" || s == "]") && depth > 0u64 { depth -= 1u64 }
+        }
+        idx += 1u64
+    }
+    (has_wildcard, move bindings)
+}
+
+priv fn ident_used_in_range(toks: [Tok], start: u64, end: u64, name: str) -> bool {
+    let i = start
+    while i < end {
+        let tk = toks[i]
+        if tk.kind == TokKind.Ident && tk.text == name {
+            let prev_is_dot = i > start && toks[i - 1u64].kind == TokKind.Sym && toks[i - 1u64].text == "."
+            let is_fake_discard = i >= start + 3u64
+                && toks[i - 3u64].kind == TokKind.Ident && toks[i - 3u64].text == "let"
+                && toks[i - 2u64].kind == TokKind.Ident && toks[i - 2u64].text == "_"
+                && toks[i - 1u64].kind == TokKind.Sym && toks[i - 1u64].text == "="
+                && (i + 1u64 >= end || toks[i + 1u64].line > tk.line || toks[i + 1u64].text == ";" || toks[i + 1u64].text == "}")
+            if !prev_is_dot && !is_fake_discard {
+                return true
+            }
+        }
+        if tk.kind == TokKind.Str {
+            for interp in tk.interp_idents {
+                if interp == name {
+                    return true
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn is_empty_unit_body(toks: [Tok], start: u64, end: u64) -> bool {
+    let s = start
+    let e = end
+    while e > s && toks[e - 1u64].kind == TokKind.Sym && (toks[e - 1u64].text == "," || toks[e - 1u64].text == ";") {
+        e -= 1u64
+    }
+    if e <= s { return true }
+    if e - s == 2u64 {
+        let a = toks[s]
+        let b = toks[s + 1u64]
+        if a.kind == TokKind.Sym && b.kind == TokKind.Sym {
+            if (a.text == "{" && b.text == "}") || (a.text == "(" && b.text == ")") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn find_arm_pattern_start(toks: [Tok], min_idx: u64, arrow_idx: u64) -> u64 {
+    let arrow_line = toks[arrow_idx].line
+    let i = arrow_idx
+    let depth: u64 = 0u64
+    while i > min_idx {
+        i -= 1u64
+        let tk = toks[i]
+        if tk.kind == TokKind.Sym {
+            if tk.text == "}" || tk.text == ")" || tk.text == "]" {
+                if depth == 0u64 && tk.text == "}" && tk.line < arrow_line {
+                    return i + 1u64
+                }
+                depth += 1u64
+                continue
+            }
+            if tk.text == "{" || tk.text == "(" || tk.text == "[" {
+                if depth == 0u64 {
+                    return i + 1u64
+                }
+                depth -= 1u64
+                continue
+            }
+            if depth == 0u64 && (tk.text == "," || tk.text == ";") {
+                return i + 1u64
+            }
+            if depth == 0u64 && tk.text == "=>" {
+                return i + 1u64
+            }
+        }
+        if depth == 0u64 && tk.line < arrow_line {
+            let next = toks[i + 1u64]
+            let continued = (tk.kind == TokKind.Sym && tk.text == "|")
+                || (next.kind == TokKind.Sym && next.text == "|")
+                || (next.kind == TokKind.Ident && next.text == "if")
+            if !continued {
+                return i + 1u64
+            }
+        }
+    }
+    min_idx
+}
+
+priv fn inspect_catch_block(
+    file: str,
+    toks: [Tok],
+    open_brace: u64,
+    close_brace: u64,
+    exceptions: [ExceptionEntry],
+    mut findings: Vec<Finding>,
+) {
+    let arrows: Vec<u64> = []
+    let depth: u64 = 0u64
+    let i = open_brace + 1u64
+    while i < close_brace {
+        let tk = toks[i]
+        if tk.kind == TokKind.Sym {
+            if tk.text == "{" || tk.text == "(" || tk.text == "[" {
+                depth += 1u64
+            } else if (tk.text == "}" || tk.text == ")" || tk.text == "]") && depth > 0u64 {
+                depth -= 1u64
+            } else if depth == 0u64 && tk.text == "=>" {
+                arrows.push(i)
+            }
+        }
+        i += 1u64
+    }
+    let num_arms = arrows.len()
+    let prev_body_end = open_brace + 1u64
+    for a_idx in 0..num_arms {
+        let arrow = arrows[a_idx]
+        let pat_start = if a_idx == 0u64 { open_brace + 1u64 } else { find_arm_pattern_start(toks, prev_body_end, arrow) }
+        let body_start = arrow + 1u64
+        let body_end = if a_idx + 1u64 < num_arms {
+            find_arm_pattern_start(toks, body_start, arrows[a_idx + 1u64])
+        } else {
+            close_brace
+        }
+        prev_body_end = body_end
+        let arm_line = if pat_start < arrow { toks[pat_start].line } else { toks[arrow].line }
+        let (has_wildcard, bindings) = collect_catch_pat_info(toks, pat_start, arrow)
+        if has_wildcard {
+            push_finding(
+                mut findings,
+                exceptions,
+                "ignored-error",
+                "violation",
+                file,
+                arm_line,
+                "wildcard catch arm `catch { _ => ... }` hides which error occurred",
+                "name the error explicitly and propagate, return an error response, recover intentionally, or log it",
+            )
+            continue
+        }
+        let flagged_binding = false
+        for v in bindings {
+            if v.starts_with("_") {
+                push_finding(
+                    mut findings,
+                    exceptions,
+                    "ignored-error",
+                    "violation",
+                    file,
+                    arm_line,
+                    "caught error `$v` is ignored with an underscore-prefixed binding",
+                    "use, log, match on, or propagate the caught error instead of ignoring it",
+                )
+                flagged_binding = true
+            } else {
+                let guard_start = pat_start
+                while guard_start < arrow && !(toks[guard_start].kind == TokKind.Ident && toks[guard_start].text == "if") {
+                    guard_start += 1u64
+                }
+                let in_guard = guard_start < arrow && ident_used_in_range(toks, guard_start + 1u64, arrow, v)
+                let in_body = ident_used_in_range(toks, body_start, body_end, v)
+                if !in_guard && !in_body {
+                    push_finding(
+                        mut findings,
+                        exceptions,
+                        "ignored-error",
+                        "violation",
+                        file,
+                        arm_line,
+                        "caught error `$v` is never used, logged, or matched on",
+                        "log `$v`, match on its variants, return an error response, or propagate it",
+                    )
+                    flagged_binding = true
+                }
+            }
+        }
+        if !flagged_binding && is_empty_unit_body(toks, body_start, body_end) {
+            push_finding(
+                mut findings,
+                exceptions,
+                "ignored-error",
+                "violation",
+                file,
+                arm_line,
+                "catch arm silently swallows the error with an empty body",
+                "propagate with `?`, recover intentionally, log the error, or record it in a test assertion",
+            )
+        }
+    }
+}
+
+priv fn is_expr_continuation_prev(tk: Tok) -> bool {
+    if tk.kind == TokKind.Ident {
+        return tk.text == "try" || tk.text == "return" || tk.text == "mut" || tk.text == "move" || tk.text == "if" || tk.text == "else" || tk.text == "match"
+    }
+    if tk.kind == TokKind.Sym {
+        let s = tk.text
+        return s == "=" || s == "+" || s == "-" || s == "*" || s == "/" || s == "%"
+            || s == "&&" || s == "||" || s == "|" || s == "&" || s == "," || s == "."
+            || s == "=>" || s == "->" || s == ":" || s == "??" || s == "==" || s == "!="
+            || s == "<" || s == ">" || s == "<=" || s == ">=" || s == "!"
+    }
+    false
+}
+
+priv fn is_expr_continuation_next(tk: Tok) -> bool {
+    if tk.kind == TokKind.Ident {
+        return tk.text == "catch" || tk.text == "else" || tk.text == "is"
+    }
+    if tk.kind == TokKind.Sym {
+        let s = tk.text
+        return s == "??" || s == "." || s == "?" || s == "+" || s == "-" || s == "*"
+            || s == "/" || s == "%" || s == "&&" || s == "||" || s == "|" || s == "&"
+            || s == "==" || s == "!=" || s == "<" || s == ">" || s == "<=" || s == ">="
+    }
+    false
+}
+
+priv fn find_stmt_expr_end(toks: [Tok], start: u64) -> u64 {
+    let n = toks.len()
+    if start >= n { return start }
+    let i = start
+    let paren: u64 = 0u64
+    let brace: u64 = 0u64
+    let bracket: u64 = 0u64
+    while i < n {
+        let tk = toks[i]
+        if tk.kind == TokKind.Sym {
+            if tk.text == "(" { paren += 1u64 }
+            else if tk.text == ")" {
+                if paren == 0u64 { return i }
+                paren -= 1u64
+            } else if tk.text == "{" { brace += 1u64 }
+            else if tk.text == "}" {
+                if brace == 0u64 { return i }
+                brace -= 1u64
+            } else if tk.text == "[" { bracket += 1u64 }
+            else if tk.text == "]" {
+                if bracket == 0u64 { return i }
+                bracket -= 1u64
+            } else if paren == 0u64 && brace == 0u64 && bracket == 0u64 && tk.text == ";" {
+                return i
+            }
+        }
+        if paren == 0u64 && brace == 0u64 && bracket == 0u64 && i + 1u64 < n {
+            let next = toks[i + 1u64]
+            if next.kind == TokKind.Sym && (next.text == ";" || next.text == "}" || next.text == ")" || next.text == "]") {
+                return i + 1u64
+            }
+            if next.line > tk.line {
+                if !is_expr_continuation_prev(tk) && !is_expr_continuation_next(next) {
+                    return i + 1u64
+                }
+            }
+        }
+        i += 1u64
+    }
+    n
+}
+
+priv fn has_top_level_catch_or_coalesce(toks: [Tok], start: u64, end: u64) -> bool {
+    let d: u64 = 0u64
+    let i = start
+    while i < end {
+        let tk = toks[i]
+        if tk.kind == TokKind.Sym {
+            if tk.text == "(" || tk.text == "{" || tk.text == "[" { d += 1u64 }
+            else if (tk.text == ")" || tk.text == "}" || tk.text == "]") && d > 0u64 { d -= 1u64 }
+            else if d == 0u64 && tk.text == "??" { return true }
+        } else if d == 0u64 && tk.kind == TokKind.Ident && tk.text == "catch" {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn extract_outermost_call(toks: [Tok], start: u64, end: u64) -> (str, bool) {
+    let e = end
+    while e > start && toks[e - 1u64].kind == TokKind.Sym && toks[e - 1u64].text == ";" {
+        e -= 1u64
+    }
+    if e <= start { return ("", false) }
+    let has_q = false
+    if toks[e - 1u64].kind == TokKind.Sym && toks[e - 1u64].text == "?" {
+        has_q = true
+        e -= 1u64
+    }
+    if e <= start { return ("", has_q) }
+    if toks[e - 1u64].kind != TokKind.Sym || toks[e - 1u64].text != ")" {
+        return ("", has_q)
+    }
+    let depth: u64 = 0u64
+    let lp = e - 1u64
+    while lp > start {
+        if toks[lp].kind == TokKind.Sym && toks[lp].text == ")" { depth += 1u64 }
+        else if toks[lp].kind == TokKind.Sym && toks[lp].text == "(" {
+            if depth <= 1u64 { break }
+            depth -= 1u64
+        }
+        lp -= 1u64
+    }
+    if toks[lp].kind != TokKind.Sym || toks[lp].text != "(" {
+        return ("", has_q)
+    }
+    let name_end = lp
+    if name_end > start && toks[name_end - 1u64].kind == TokKind.Sym && toks[name_end - 1u64].text == ">" {
+        let ad: u64 = 1u64
+        let g = name_end - 1u64
+        while g > start && ad > 0u64 {
+            g -= 1u64
+            if toks[g].kind == TokKind.Sym && toks[g].text == ">" { ad += 1u64 }
+            else if toks[g].kind == TokKind.Sym && toks[g].text == "<" { ad -= 1u64 }
+        }
+        name_end = g
+    }
+    if name_end <= start || toks[name_end - 1u64].kind != TokKind.Ident {
+        return ("", has_q)
+    }
+    let cur = name_end - 1u64
+    while cur >= start + 2u64
+        && toks[cur - 1u64].kind == TokKind.Sym && toks[cur - 1u64].text == "."
+        && toks[cur - 2u64].kind == TokKind.Ident {
+        cur -= 2u64
+    }
+    let b = std.bytes.Bytes.new()
+    let k = cur
+    while k < name_end {
+        b.push_str(toks[k].text)
+        k += 1u64
+    }
+    (b.to_str() ?? "", has_q)
+}
+
+priv fn is_try_bool_catch_bool(toks: [Tok], try_idx: u64) -> Option<u64> {
+    if try_idx + 1u64 >= toks.len() || toks[try_idx + 1u64].kind != TokKind.Sym || toks[try_idx + 1u64].text != "{" {
+        return .None
+    }
+    let .Some(try_close) = find_matching_close(toks, try_idx + 1u64, "{", "}") else {
+        return .None
+    }
+    if try_close <= try_idx + 1u64 {
+        return .None
+    }
+    let last_in_try = try_close - 1u64
+    if toks[last_in_try].kind != TokKind.Ident || (toks[last_in_try].text != "true" && toks[last_in_try].text != "false") {
+        return .None
+    }
+    let catch_idx = try_close + 1u64
+    if catch_idx >= toks.len() || toks[catch_idx].kind != TokKind.Ident || toks[catch_idx].text != "catch" {
+        return .None
+    }
+    if catch_idx + 1u64 >= toks.len() || toks[catch_idx + 1u64].kind != TokKind.Sym || toks[catch_idx + 1u64].text != "{" {
+        return .None
+    }
+    let .Some(catch_close) = find_matching_close(toks, catch_idx + 1u64, "{", "}") else {
+        return .None
+    }
+    let has_bool_arm = false
+    let all_bool_arms = true
+    let depth: u64 = 0u64
+    let i = catch_idx + 2u64
+    while i < catch_close {
+        let tk = toks[i]
+        if tk.kind == TokKind.Sym {
+            if tk.text == "{" || tk.text == "(" || tk.text == "[" { depth += 1u64 }
+            else if (tk.text == "}" || tk.text == ")" || tk.text == "]") && depth > 0u64 { depth -= 1u64 }
+            else if depth == 0u64 && tk.text == "=>" {
+                if i + 1u64 < catch_close && toks[i + 1u64].kind == TokKind.Ident && (toks[i + 1u64].text == "true" || toks[i + 1u64].text == "false") {
+                    has_bool_arm = true
+                } else if i + 1u64 < catch_close && toks[i + 1u64].kind == TokKind.Sym && toks[i + 1u64].text == "{" {
+                    if find_matching_close(toks, i + 1u64, "{", "}") is .Some(arm_end) {
+                        if arm_end > i + 1u64 && toks[arm_end - 1u64].kind == TokKind.Ident && (toks[arm_end - 1u64].text == "true" || toks[arm_end - 1u64].text == "false") {
+                            has_bool_arm = true
+                        } else {
+                            all_bool_arms = false
+                        }
+                    } else {
+                        all_bool_arms = false
+                    }
+                } else {
+                    all_bool_arms = false
+                }
+            }
+        }
+        i += 1u64
+    }
+    if has_bool_arm && all_bool_arms {
+        .Some(catch_close)
+    } else {
+        .None
+    }
+}
+
+priv fn enclosing_block_close(toks: [Tok], from_idx: u64) -> u64 {
+    let depth: u64 = 0u64
+    let i = from_idx
+    while i < toks.len() {
+        if toks[i].kind == TokKind.Sym {
+            if toks[i].text == "{" { depth += 1u64 }
+            else if toks[i].text == "}" {
+                if depth == 0u64 { return i }
+                depth -= 1u64
+            }
+        }
+        i += 1u64
+    }
+    toks.len()
+}
+
+priv fn prev_consumes_value(toks: [Tok], idx: u64) -> bool {
+    if idx == 0u64 { return false }
+    let p = toks[idx - 1u64]
+    if p.kind == TokKind.Sym {
+        let s = p.text
+        return s == "=" || s == "(" || s == "[" || s == "," || s == ":" || s == "!"
+            || s == "&&" || s == "||" || s == "==" || s == "!=" || s == "=>"
+    }
+    if p.kind == TokKind.Ident {
+        return p.text == "return" || p.text == "if" || p.text == "while" || p.text == "assert" || p.text == "else" || p.text == "match"
+    }
+    false
+}
+
+pub fn check_blood_errors(
+    file: str,
+    text: str,
+    catalog: FnCatalog,
+    exceptions: [ExceptionEntry],
+    mut findings: Vec<Finding>,
+) {
+    let toks = tokenize_blood(text)
+    let n = toks.len()
+    let i: u64 = 0u64
+    while i < n {
+        let tk = toks[i]
+
+        if tk.kind == TokKind.Ident && tk.text == "catch" {
+            if i + 1u64 < n && toks[i + 1u64].kind == TokKind.Sym && toks[i + 1u64].text == "{" {
+                if find_matching_close(toks, i + 1u64, "{", "}") is .Some(cb) {
+                    inspect_catch_block(file, toks, i + 1u64, cb, exceptions, mut findings)
+                }
+            }
+        }
+
+        if tk.kind == TokKind.Ident && tk.text == "let"
+            && i + 2u64 < n
+            && toks[i + 1u64].kind == TokKind.Ident && toks[i + 1u64].text == "_"
+            && toks[i + 2u64].kind == TokKind.Sym && toks[i + 2u64].text == "=" {
+            let rhs_start = i + 3u64
+            let rhs_end = find_stmt_expr_end(toks, rhs_start)
+            if rhs_end > rhs_start {
+                let starts_try = toks[rhs_start].kind == TokKind.Ident && toks[rhs_start].text == "try"
+                if starts_try && is_try_bool_catch_bool(toks, rhs_start) is .Some(_) {
+                    push_finding(
+                        mut findings,
+                        exceptions,
+                        "ignored-error",
+                        "violation",
+                        file,
+                        tk.line,
+                        "`let _ = try { ...; true } catch { ... => false }` discards the error result",
+                        "propagate with `?`, inspect the result, or log the error explicitly",
+                    )
+                } else if has_top_level_catch_or_coalesce(toks, rhs_start, rhs_end) {
+                    push_finding(
+                        mut findings,
+                        exceptions,
+                        "ignored-error",
+                        "violation",
+                        file,
+                        tk.line,
+                        "`let _ =` discards the result of a fallible `catch`/`??` expression",
+                        "handle the failure directly without discarding the result with `let _ =`",
+                    )
+                } else if starts_try {
+                    push_finding(
+                        mut findings,
+                        exceptions,
+                        "ignored-error",
+                        "violation",
+                        file,
+                        tk.line,
+                        "`let _ = try ...` discards a fallible `Result`",
+                        "match on the Result or propagate with `?`",
+                    )
+                } else {
+                    let (callee, has_q) = extract_outermost_call(toks, rhs_start, rhs_end)
+                    if !callee.is_empty() {
+                        if catalog.lookup(callee) is .Some(flags) {
+                            if flags.returns_result && !has_q {
+                                push_finding(
+                                    mut findings,
+                                    exceptions,
+                                    "ignored-error",
+                                    "violation",
+                                    file,
+                                    tk.line,
+                                    "`let _ =` discards `Result` from `$callee`",
+                                    "handle both `.Ok` and `.Err` from `$callee` instead of discarding it",
+                                )
+                            } else if flags.returns_status_bool {
+                                push_finding(
+                                    mut findings,
+                                    exceptions,
+                                    "ignored-error",
+                                    "violation",
+                                    file,
+                                    tk.line,
+                                    "`let _ =` discards status `bool` returned by `$callee`",
+                                    "check whether `$callee` succeeded or change it to return `fails { ... }`",
+                                )
+                            } else if flags.returns_exit_u8 {
+                                push_finding(
+                                    mut findings,
+                                    exceptions,
+                                    "ignored-error",
+                                    "violation",
+                                    file,
+                                    tk.line,
+                                    "`let _ =` discards exit status from `$callee`",
+                                    "check the exit code from `$callee` and handle nonzero failure",
+                                )
+                            } else if flags.fallible && !has_q {
+                                push_finding(
+                                    mut findings,
+                                    exceptions,
+                                    "ignored-error",
+                                    "violation",
+                                    file,
+                                    tk.line,
+                                    "`let _ =` discards fallible call `$callee`",
+                                    "propagate with `?` or handle the error explicitly",
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if tk.kind == TokKind.Ident && tk.text == "try" {
+            if is_try_bool_catch_bool(toks, i) is .Some(catch_close) {
+                let is_let_discard = i >= 3u64
+                    && toks[i - 3u64].kind == TokKind.Ident && toks[i - 3u64].text == "let"
+                    && toks[i - 2u64].kind == TokKind.Ident && toks[i - 2u64].text == "_"
+                    && toks[i - 1u64].kind == TokKind.Sym && toks[i - 1u64].text == "="
+                if !is_let_discard {
+                    let bound_name = ""
+                    if i >= 3u64
+                        && toks[i - 3u64].kind == TokKind.Ident && toks[i - 3u64].text == "let"
+                        && toks[i - 2u64].kind == TokKind.Ident && toks[i - 2u64].text != "_"
+                        && toks[i - 1u64].kind == TokKind.Sym && toks[i - 1u64].text == "=" {
+                        bound_name = toks[i - 2u64].text.clone()
+                    } else if i >= 5u64
+                        && toks[i - 5u64].kind == TokKind.Ident && toks[i - 5u64].text == "let"
+                        && toks[i - 4u64].kind == TokKind.Ident && toks[i - 4u64].text != "_"
+                        && toks[i - 3u64].kind == TokKind.Sym && toks[i - 3u64].text == ":"
+                        && toks[i - 1u64].kind == TokKind.Sym && toks[i - 1u64].text == "=" {
+                        bound_name = toks[i - 4u64].text.clone()
+                    }
+                    if !bound_name.is_empty() {
+                        let block_end = enclosing_block_close(toks, catch_close + 1u64)
+                        if !ident_used_in_range(toks, catch_close + 1u64, block_end, bound_name) {
+                            push_finding(
+                                mut findings,
+                                exceptions,
+                                "ignored-error",
+                                "violation",
+                                file,
+                                tk.line,
+                                "result of `try { ...; true } catch { ... => false }` bound to `$bound_name` is never checked",
+                                "check `$bound_name` or handle the error directly instead of discarding the boolean result",
+                            )
+                        }
+                    } else if !prev_consumes_value(toks, i) {
+                        let block_end = enclosing_block_close(toks, catch_close + 1u64)
+                        let has_more_after = catch_close + 1u64 < block_end
+                            && !(catch_close + 2u64 == block_end && toks[catch_close + 1u64].kind == TokKind.Sym && toks[catch_close + 1u64].text == ";")
+                        if has_more_after {
+                            push_finding(
+                                mut findings,
+                                exceptions,
+                                "ignored-error",
+                                "violation",
+                                file,
+                                tk.line,
+                                "result of `try { ...; true } catch { ... => false }` is never checked",
+                                "inspect the boolean result, propagate with `?`, or handle the error explicitly",
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        i += 1u64
+    }
+}
+
+priv fn run_capture_stdout(program: str, args: [str], cwd: str) -> str needs { std.sys.Process, std.sys.Stdio } {
+    let owned: Vec<str> = []
+    for a in args { owned.push(a.clone()) }
+    try {
+        let out = std.sys.Process.run(std.sys.Command {
+            program: program.clone(),
+            args: move owned,
+            cwd: cwd.clone(),
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: 60_000_000_000u64,
+        })?
+        out.stdout
+    } catch {
+        std.sys.Nonzero { output } => output.stdout
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("devcheck: failed to run $program ($kind: $path)")
+            ""
+        }
+    }
+}
+
+priv fn has_blood_manifest(root: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let candidates = [
+        std.path.join(root, "workspace.blood"),
+        std.path.join(root, "package.blood"),
+        std.path.join(root, "../workspace.blood"),
+        std.path.join(root, "../../workspace.blood"),
+    ]
+    for p in candidates {
+        let ok = try {
+            std.sys.Fs.exists(p)?
+        } catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("devcheck: could not check manifest $path ($kind)")
+                false
+            }
+        }
+        if ok { return true }
+    }
+    false
+}
+
+pub fn load_compiler_catalog(root: str) -> FnCatalog needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let cat = FnCatalog.new()
+    if !has_blood_manifest(root) {
+        return cat
+    }
+    let all_sigs = run_capture_stdout("blood", ["map", "--sig", "--all"], root)
+    if !all_sigs.is_empty() {
+        index_blood_map_output(all_sigs, mut cat)
+    }
+    let std_sigs = run_capture_stdout("blood", ["map", "--sig", "std.*"], root)
+    if !std_sigs.is_empty() {
+        index_blood_map_output(std_sigs, mut cat)
+    }
+    cat
+}
+
+priv fn map_lint_file_to_rel(span_file: str, scanned_set: Set<str>) -> Option<str> {
+    if scanned_set.contains(span_file) {
+        return .Some(span_file.clone())
+    }
+    for rel in scanned_set.items_view() {
+        if span_file.ends_with("/$rel") {
+            return .Some(rel.clone())
+        }
+    }
+    .None
+}
+
+priv fn parse_blood_lint_json(
+    raw: str,
+    scanned_set: Set<str>,
+    exceptions: [ExceptionEntry],
+    mut findings: Vec<Finding>,
+) fails { std.json.Bad } {
+    let existing = Set.new<str>()
+    for f in findings {
+        if f.rule == "ignored-error" {
+            let _ = existing.insert("${f.file}:${f.line}")
+        }
+    }
+    let c = std.json.Cursor.new(std.bytes.of_str(raw))
+    let .Some(f_arr) = c.opt_field("findings")? else { return }
+    let it = f_arr
+    while (it.next_elem()?) is .Some(item) {
+        let rule = item.str_or("rule", "")?
+        if rule != "silent_catch" && rule != "empty_catch_swallow" {
+            continue
+        }
+        let msg = item.str_or("message", "compiler detected ignored error in catch arm")?
+        let .Some(span) = item.opt_field("span")? else { continue }
+        let sfile = span.str_or("file", "")?
+        let sline = span.u64_or("line", 0u64)?
+        let .Some(rel) = map_lint_file_to_rel(sfile, scanned_set) else { continue }
+        let key = "$rel:$sline"
+        if existing.contains(key) {
+            continue
+        }
+        let _ = existing.insert(move key)
+        push_finding(
+            mut findings,
+            exceptions,
+            "ignored-error",
+            "violation",
+            rel,
+            sline,
+            "blood lint ($rule): $msg",
+            "name the error explicitly and propagate, return an error response, recover intentionally, or log it",
+        )
+    }
+}
+
+pub fn merge_blood_lint_findings(
+    root: str,
+    blood_files: [str],
+    exceptions: [ExceptionEntry],
+    mut findings: Vec<Finding>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if blood_files.is_empty() || !has_blood_manifest(root) {
+        return
+    }
+    let scanned_set = Set.new<str>()
+    let args: Vec<str> = ["lint", "--json"]
+    for rel in blood_files {
+        let _ = scanned_set.insert(rel.clone())
+        args.push(rel.clone())
+    }
+    let raw = run_capture_stdout("blood", args, root)
+    if raw.trim().is_empty() {
+        return
+    }
+    try {
+        parse_blood_lint_json(raw, scanned_set, exceptions, mut findings)?
+    } catch {
+        std.json.Bad { at, expected, .. } => {
+            std.sys.Stdio.eprintln("devcheck: could not parse blood lint JSON at byte $at (expected $expected)")
+        }
+    }
+}
