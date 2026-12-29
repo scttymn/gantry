@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <malloc.h>
 #include <pthread.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -998,6 +999,14 @@ static int format_sockaddr_ip(const struct sockaddr *sa, char *buf, size_t cap) 
         }
     }
     return 0;
+}
+
+int32_t gantry_native_give_back_memory(void) {
+#ifdef __GLIBC__
+    return malloc_trim(0);
+#else
+    return 0;
+#endif
 }
 
 int32_t gantry_native_peer_ip(int32_t fd, uint8_t *out, size_t out_len) {

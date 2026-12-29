@@ -53,9 +53,10 @@ pub fn extract_bare_email(addr: str) -> str {
 }
 
 pub fn is_valid_address(addr: str) -> bool {
+    if addr.contains("\r") || addr.contains("\n") { return false }
     let bare = extract_bare_email(addr)
     if bare.len() < 3u64 || bare.len() > 254u64 { return false }
-    if bare.contains(" ") || bare.contains("\t") || bare.contains("\r") || bare.contains("\n") { return false }
+    if bare.contains(" ") || bare.contains("\t") { return false }
     let at_opt: Option<u64> = try { .Some(bare.find("@")?) } catch { NotFound { .. } => .None }
     let .Some(at) = at_opt else { return false }
     if at == 0u64 || at + 1u64 >= bare.len() { return false }

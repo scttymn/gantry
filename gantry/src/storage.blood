@@ -506,7 +506,9 @@ pub fn Store.serve(s: Store, req: http.Request, request_path: str) -> Option<htt
         return .Some(ready)
     }
     if gantry.images.parse_copy_path(request_path, clean_pre) is .Some(wanted) {
-        return s.build_copy(wanted)
+        let answer = s.build_copy(wanted)
+        gantry.native.Native.give_back_memory()
+        return answer
     }
 
     let key = request_path[clean_pre.len()..request_path.len()].clone()
@@ -575,7 +577,7 @@ priv fn sanitize_filename(name: str) -> str {
     let b = std.bytes.Bytes.with_capacity(name.len())
     for i in 0..name.len() {
         let c = name.byte(i)
-        if c == '"' || c == '\\' || c == '/' || c == '\r' || c == '\n' {
+        if c < ' ' || c == 0x7fu8 || c == '"' || c == '\\' || c == '/' {
             b.push_byte('_')
         } else {
             b.push_byte(c)

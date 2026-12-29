@@ -123,6 +123,22 @@ test "a stopping process hands its running jobs back" {
     }
 }
 
+test "a job claimed by a process that is not on the list is put back" {
+    provide { std.sys.Clock.Test, std.sys.SystemStdio, sql.sqlite.Memory } {
+        migrate()?
+        let lost = enqueue("sync", "{}")?
+        heartbeat("old")?
+        leave("old")?
+        assert claim_next("old")? is .Some(_)
+        let held = enqueue("sync", "{}")?
+        heartbeat("new")?
+        assert claim_next("new")? is .Some(_)
+        assert recover_dead_processes()? == 1u64
+        assert find_job(lost)? is .Some(r) && r.state == "ready"
+        assert find_job(held)? is .Some(r) && r.state == "claimed"
+    }
+}
+
 test "a recurring job does not pile up behind one that still waits" {
     provide { std.sys.Clock.Test, std.sys.SystemStdio, sql.sqlite.Memory } {
         migrate()?
@@ -186,7 +202,7 @@ test "a lane picks up new work from another connection at once and stops when to
         scope {
             let lane = fork {
                 try {
-                    provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}), PickyHandler } { work("p", "default", stop) }
+                    provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}), gantry.native.Live, PickyHandler } { work("p", "default", stop) }
                 } catch {
                     err => std.sys.Stdio.eprintln("lane: $err"),
                 }

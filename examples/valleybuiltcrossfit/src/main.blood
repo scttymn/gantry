@@ -1145,6 +1145,8 @@ priv fn validate_admin_user(id: i64, email: str, password: str, confirmation: st
     let errs: Vec<str> = []
     if email.is_empty() {
         errs.push("Email address can't be blank")
+    } else if !gantry.auth.is_valid_email(email) {
+        errs.push("Email address is not valid")
     } else {
         if gantry.auth.find_user_by_email(email)? is .Some(existing) {
             if existing.id != id {

@@ -195,6 +195,11 @@ pub fn serve_site(
     let stop = std.sync.WaitFlag.new()
     let lanes = job_lanes()
     let ok = false
+    try {
+        gantry.jobs.heartbeat(proc_id)?
+    } catch {
+        err => std.sys.Stdio.eprintln("vbc: signing in for background jobs: $err"),
+    }
     scope {
         let serving = fork {
             let served = serve_reactors(reactors, app, cfg, mail_cfg, reactors, stop)

@@ -370,7 +370,7 @@ pub fn recover_dead_processes(dead_after_secs: i64 = DEFAULT_DEAD_SECS) -> u64 n
         gantry.db.tx_write { tx_id =>
             let dead = gantry.db.tx_query_rows_id(
                 tx_id,
-                "SELECT id FROM gantry_job_processes WHERE heartbeat_at <= $1",
+                "SELECT id FROM gantry_job_processes WHERE heartbeat_at <= $1 UNION SELECT claimed_by FROM gantry_jobs WHERE state = 'claimed' AND claimed_by NOT IN (SELECT id FROM gantry_job_processes)",
                 [sql.Val.Int(cutoff)],
             )?
             let recovered: u64 = 0u64
@@ -527,12 +527,15 @@ pub fn work(
     queue: str,
     stop: std.sync.WaitFlag,
     max_attempts: i64 = 1,
-) needs { sql.Db, std.sys.Clock, std.sys.Stdio, Handler } {
+) needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native, Handler } {
     while !stop.wait_timeout(POLL_NS) {
         try {
+            let worked = false
             while !stop.is_set() && any_due(queue)? {
                 if run_next(proc_id, queue, max_attempts)?.is_none() { break }
+                worked = true
             }
+            if worked { gantry.native.Native.give_back_memory() }
         } catch {
             err => {
                 std.sys.Stdio.eprintln("gantry.jobs: $queue lane: $err")

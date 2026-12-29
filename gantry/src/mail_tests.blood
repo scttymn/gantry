@@ -192,3 +192,9 @@ test "mailer smtp delivers real RFC-5322 email over TCP via libcurl" {
         assert wire.contains("849201")
     }
 }
+
+test "an address can't smuggle another header into a mail" {
+    assert is_valid_address("Valley Built <info@example.com>")
+    assert !is_valid_address("Name <a@example.com>\r\nBcc: b@example.com")
+    assert !is_valid_address("Name\nBcc: b@example.com <a@example.com>")
+}

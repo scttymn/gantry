@@ -143,3 +143,16 @@ test "a new photo quality gives new addresses, new copies and no leftovers" {
         assert st.images.placeholder(blob.key) != ""
     }
 }
+
+test "a file that is not a photo is always a download, whatever its name holds" {
+    provide { std.sys.Clock.Test, std.sys.SystemStdio, std.sys.MemFs, sql.sqlite.Memory, gantry.native.Live } {
+        let _ = gantry.db.migrate(migrations(), "gantry_storage_migrations")?
+        let st = Store.new("/data/storage", "/photos/")
+        for name in ["x\u{1}.html", "x\u{7f}.svg", "x\t.html", "x\r\ny.html"] {
+            let blob = st.store(UploadFile { filename: name.clone(), data: [60u8, 98u8, 62u8] })?
+            let path = "/photos/${blob.key}"
+            let .Some(answer) = st.serve(gantry.web.test_request("GET", path)?, path) else { assert false; return }
+            assert (answer.header("Content-Disposition") ?? "").starts_with("attachment; filename=")
+        }
+    }
+}
