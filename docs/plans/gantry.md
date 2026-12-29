@@ -132,6 +132,7 @@ gantry/
   - WAL, `busy_timeout`, `synchronous=NORMAL` and foreign keys on.
   - `temp_store=MEMORY`: SQLite never needs a temporary directory, which a `scratch` image may not have.
   - Two pools: one connection that writes (`_txlock=immediate`), and a read pool of `GOMAXPROCS` connections.
+  - A read connection caches 256 KB of pages, not SQLite's 2 MB: each has its own, so on 16 cores they held 32 MB of the same pages. The rest comes from the kernel's cache, which they share.
   - `db.Write` and `db.Read` name which pool a query goes to. On Postgres both are the same pool.
 - **Postgres:** a `database/sql` pool through pgx, with limits sized for small hosts.
 - **The framework's own SQL** (auth) is written for each dialect wherever the two differ, and its tests run against both. The test stage has a Postgres service.

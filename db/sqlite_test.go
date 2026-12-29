@@ -247,6 +247,20 @@ func TestSQLiteLogLimitFollowsThePageSize(t *testing.T) {
 	}
 }
 
+func TestSQLiteReadersCacheLittle(t *testing.T) {
+	d := openTemp(t)
+	size := func(pool *sql.DB) (kb int) {
+		t.Helper()
+		if err := pool.QueryRow(`PRAGMA cache_size`).Scan(&kb); err != nil {
+			t.Fatal(err)
+		}
+		return -kb
+	}
+	if read, write := size(d.Read), size(d.Write); read != 256 || write != 2000 {
+		t.Errorf("a read connection caches %d KB and the write connection %d; want 256 and 2000", read, write)
+	}
+}
+
 func TestMigrateLeavesNoLog(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "test.sqlite3")
 	d, err := Open(context.Background(), "sqlite://"+path)

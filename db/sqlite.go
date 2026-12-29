@@ -9,6 +9,8 @@ import (
 
 var sqlitePragmas = []string{"busy_timeout(5000)", "journal_mode(WAL)", "foreign_keys(1)", "synchronous(NORMAL)", "temp_store(MEMORY)"}
 
+const readerCache = "cache_size(-256)"
+
 func sqlitePool(path string, readOnly bool) (*sql.DB, error) {
 	c, err := sqliteConnector(path, readOnly)
 	if err != nil {

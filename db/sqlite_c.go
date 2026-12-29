@@ -195,7 +195,7 @@ func sqliteConnector(path string, readOnly bool) (driver.Connector, error) {
 	pragmas := sqlitePragmas
 	begin := "BEGIN IMMEDIATE"
 	if readOnly {
-		pragmas = append(pragmas[:len(pragmas):len(pragmas)], "query_only(1)")
+		pragmas = append(pragmas[:len(pragmas):len(pragmas)], "query_only(1)", readerCache)
 		begin = "BEGIN"
 	}
 	return cConnector{path: path, pragmas: pragmas, begin: begin}, nil

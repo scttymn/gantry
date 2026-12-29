@@ -19,7 +19,10 @@
 // a busy timeout (a connection waits for a lock instead of failing, until
 // the call's context ends), foreign keys enforced, synchronous NORMAL and
 // temp_store MEMORY (a production image has no /tmp for SQLite's temporary
-// files), and the read pool's are query_only: a write there is an error.
+// files), and the read pool's are query_only: a write there is an error. A
+// read connection's page cache is 256 KB, not SQLite's 2 MB: there is one for
+// every core and they stay open, so they would fill with copies of the same
+// pages. The kernel's cache, which they share, has the rest.
 // Each connection's transactions are BEGIN IMMEDIATE: one takes the write
 // lock when it starts, not part-way through when it first writes.
 // Times are written in UTC, as "2006-01-02 15:04:05.999999999+00:00": text
