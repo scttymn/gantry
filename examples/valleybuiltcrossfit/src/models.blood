@@ -423,6 +423,8 @@ pub fn is_valid_service_key(k: str) -> bool {
     true
 }
 
+pub const MINIMUM_PASSWORD_LENGTH: u64 = 7u64
+
 pub fn password_errors(password: str, confirmation: str) -> Vec<str> {
     if password.is_empty() {
         return ["Password can't be blank"]
@@ -454,8 +456,8 @@ pub fn password_errors(password: str, confirmation: str) -> Vec<str> {
             has_special = true
         }
     }
-    if char_count < 12u64 {
-        errs.push("Password is too short (minimum is 12 characters)")
+    if char_count < MINIMUM_PASSWORD_LENGTH {
+        errs.push("Password is too short (minimum is $MINIMUM_PASSWORD_LENGTH characters)")
     }
     let missing: Vec<str> = []
     if !has_upper { missing.push("a capital letter") }

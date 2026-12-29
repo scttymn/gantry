@@ -2,13 +2,12 @@ FROM debian:trixie-slim AS toolchain
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git clang sqlite3 libwebp-dev libavif-dev libheif-dev libheif-plugin-libde265 libsodium-dev libcrypt-dev libcurl4-openssl-dev libssl-dev && rm -rf /var/lib/apt/lists/*
 RUN set -eu; \
     ver="0.0.26"; \
-    case "$(uname -m)" in x86_64|amd64) host=linux-x86_64 ;; aarch64|arm64) host=linux-arm64 ;; *) exit 1 ;; esac; \
+    case "$(uname -m)" in x86_64|amd64) host=linux-x86_64; want=48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6 ;; aarch64|arm64) host=linux-arm64; want=5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870 ;; *) exit 1 ;; esac; \
     archive="blood-$ver-$host.tar.gz"; \
     base="https://github.com/anomalyco/blood/releases/download/v$ver"; \
     tmp="$(mktemp -d)"; \
     curl -fsSL --proto =https "$base/$archive" -o "$tmp/$archive"; \
-    curl -fsSL --proto =https "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"; \
-    (cd "$tmp" && grep "  $archive$" SHA256SUMS.txt > archive.sha256 && sha256sum -c archive.sha256); \
+    echo "$want  $tmp/$archive" | sha256sum -c -; \
     mkdir -p /root/.blood/bin; \
     tar -xzf "$tmp/$archive" -C /root/.blood; \
     ln -sf /root/.blood/blood /root/.blood/bin/blood; \

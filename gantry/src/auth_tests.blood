@@ -511,6 +511,30 @@ test "unproven password accounts cannot be pre-hijacked via social login or emai
     }
 }
 
+test "a new sign-in clears away the ones nobody finished" {
+    provide { std.sys.Clock.Test, std.sys.SystemStdio, gantry.native.Live, sql.sqlite.Memory } {
+        let _ = gantry.db.migrate(migrations(), "gantry_auth_migrations")?
+        for _ in 0..3 { let _ = start_oauth_flow("google", "/")? }
+        std.sys.Clock.Test.advance(std.time.seconds(CODE_VALIDITY_SECS - 5))
+        let (state, browser) = start_oauth_flow("google", "/home")?
+        let before = gantry.db.query_rows("SELECT COUNT(*) FROM auth_oauth_states", [])?
+        assert before.items[0].vals[0].as_i64() == .Some(4)
+        std.sys.Clock.Test.advance(std.time.seconds(10))
+        let _ = start_oauth_flow("google", "/")?
+        let after = gantry.db.query_rows("SELECT COUNT(*) FROM auth_oauth_states", [])?
+        assert after.items[0].vals[0].as_i64() == .Some(2)
+        assert finish_oauth_flow("google", state, browser)? == "/home"
+    }
+}
+
+test "passwords need eight characters unless the site says otherwise" {
+    assert !validate_password("7-chars", "7-chars").is_empty()
+    assert validate_password("8-chars!", "8-chars!").is_empty()
+    assert !validate_password("8-chars!", "8-chars?").is_empty()
+    assert validate_password("7-chars", "7-chars", 7).is_empty()
+    assert !validate_password("6-char", "6-char", 7).is_empty()
+}
+
 test "migrate_legacy_identities upgrades populated auth_identities lacking email_proved_at" {
     provide { std.sys.Clock.Test, std.sys.SystemStdio, gantry.native.Live, sql.sqlite.Memory } {
         let _ = gantry.db.exec("CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, created_at BIGINT NOT NULL, updated_at BIGINT NOT NULL)", [])?

@@ -481,10 +481,12 @@ pub fn is_valid_email(email: str) -> bool {
     dom.contains(".") && !dom.starts_with(".") && !dom.ends_with(".") && !dom.contains("@") && !dom.contains("..")
 }
 
-pub fn validate_password(password: str, confirmation: str) -> Vec<str> {
+pub const MIN_PASSWORD_LENGTH: u64 = 8u64
+
+pub fn validate_password(password: str, confirmation: str, min_length: u64 = MIN_PASSWORD_LENGTH) -> Vec<str> {
     let reasons: Vec<str> = []
-    if password.len() < 12 {
-        reasons.push("Password must be at least 12 characters")
+    if password.len() < min_length {
+        reasons.push("Password must be at least $min_length characters")
     }
     if password != confirmation {
         reasons.push("Password confirmation does not match")
@@ -1146,9 +1148,10 @@ pub fn reset_password(
     password: str,
     confirmation: str,
     cfg: HashConfig = HashConfig {},
+    min_length: u64 = MIN_PASSWORD_LENGTH,
 ) -> User needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native } fails { Error } {
     let user = verify_reset_token(signer, tok)?
-    let reasons = validate_password(password, confirmation)
+    let reasons = validate_password(password, confirmation, min_length)
     if !reasons.is_empty() {
         fail Error.WeakPassword { reasons }
     }
@@ -2171,6 +2174,7 @@ pub fn start_oauth_flow(
             | gantry.native.Error.EncodeFailed
             | gantry.native.Error.InvalidInput => fail Error.RandomFailed,
     }
+    prune_oauth_states()?
     let exp = std.sys.Clock.wall().ns / 1_000_000_000 + CODE_VALIDITY_SECS
     try {
         let _ = gantry.db.exec(
@@ -2235,7 +2239,7 @@ pub fn finish_oauth_flow(
     if is_safe_return_to(res.1) { res.1 } else { "/" }
 }
 
-pub fn prune_oauth_states() needs { sql.Db, std.sys.Clock } fails { Error } {
+priv fn prune_oauth_states() needs { sql.Db, std.sys.Clock } fails { Error } {
     let now_s = std.sys.Clock.wall().ns / 1_000_000_000
     try {
         let _ = gantry.db.exec("DELETE FROM auth_oauth_states WHERE expires_at <= $1", [sql.Val.Int(now_s)])?

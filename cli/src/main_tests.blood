@@ -47,7 +47,9 @@ test "cli scaffold_app writes complete houston + blood gantry app layout in memf
 
         let df = std.sys.Fs.read_text("/apps/shop/Dockerfile")?
         assert df.contains("bin/gantry") && df.contains("watch")
-        assert df.contains("SHA256SUMS.txt")
+        assert !df.contains("SHA256SUMS")
+        assert df.contains("want=$BLOOD_SHA256_X86_64 ;;") && df.contains("want=$BLOOD_SHA256_ARM64 ;;")
+        assert df.contains("echo \"$$want  $$tmp/$$archive\" | sha256sum -c -")
         assert !df.contains("install.sh | sh")
 
         let meta = parse_package_meta("/apps/shop")

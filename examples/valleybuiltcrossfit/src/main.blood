@@ -586,7 +586,7 @@ priv fn dispatch_route(
                 return ctx.flash_redirect(app.signer, "/passwords/$tok/edit", "alert", "${join_sentence(errs)}.")
             }
             let reset_err: Option<str> = try {
-                let _ = gantry.auth.reset_password(app.signer, tok, pwd, conf, app.hash_cfg)?
+                let _ = gantry.auth.reset_password(app.signer, tok, pwd, conf, app.hash_cfg, MINIMUM_PASSWORD_LENGTH)?
                 .None
             } catch {
                 gantry.auth.Error.WeakPassword { reasons } => .Some("weak:${join_sentence(reasons)}."),
