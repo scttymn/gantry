@@ -1001,6 +1001,16 @@ static int format_sockaddr_ip(const struct sockaddr *sa, char *buf, size_t cap) 
     return 0;
 }
 
+enum { KEPT_FREE_BYTES = 2 * 1024 * 1024 };
+
+int32_t gantry_native_keep_little_free_memory(void) {
+#ifdef __GLIBC__
+    return mallopt(M_TRIM_THRESHOLD, KEPT_FREE_BYTES);
+#else
+    return 0;
+#endif
+}
+
 int32_t gantry_native_give_back_memory(void) {
 #ifdef __GLIBC__
     return malloc_trim(0);

@@ -481,6 +481,7 @@ pub fn work(
     stop: std.sync.WaitFlag,
     max_attempts: i64 = 1,
 ) needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native, Handler } {
+    gantry.native.Native.keep_little_free_memory()
     while !stop.wait_timeout(POLL_NS) {
         try {
             let worked = false

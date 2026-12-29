@@ -55,6 +55,7 @@ pub shareable extern service Sys {
         tls_mode: i32,
         timeout_ms: u64,
     ) -> i32 = "gantry_native_smtp_send"
+    fn keep_little_free_memory() -> i32 = "gantry_native_keep_little_free_memory"
     fn give_back_memory() -> i32 = "gantry_native_give_back_memory"
     fn peer_ip(fd: i32, mut out: [u8]) -> i32 = "gantry_native_peer_ip"
     fn resolve_host(host: [u8], mut out: [u8]) -> i32 = "gantry_native_resolve_host"
@@ -83,6 +84,7 @@ pub shareable service Native {
         tls_mode: i32,
         timeout_ms: u64,
     ) -> i32
+    fn keep_little_free_memory()
     fn give_back_memory()
     fn peer_ip(fd: i32) -> str
     fn resolve_host(host: str) -> Vec<str>
@@ -233,6 +235,10 @@ pub layer Native.Live: Native needs { Sys } {
             tls_mode,
             timeout_ms,
         )
+    }
+
+    fn keep_little_free_memory() {
+        let _ = Sys.keep_little_free_memory()
     }
 
     fn give_back_memory() {
