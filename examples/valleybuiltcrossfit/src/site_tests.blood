@@ -169,3 +169,27 @@ test "the full-screen icon is drawn on the page" {
     let icon = html.build { mut b => push_full_screen_icon(mut b) }
     assert icon.into_str().contains("<svg viewBox=\"0 0 16 16\"")
 }
+
+test "the terms of use keep every clause" {
+    provide {
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        std.sys.SystemStdio,
+        gantry.native.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        PushPressNotebook,
+        std.sys.MemFs,
+        sql.sqlite.Memory,
+        http.Client.Stub(http.ClientStubConfig {}),
+        gantry.mail.Mailer.DbInbox,
+    } {
+        let app = make_test_app()?
+        let cache = gantry.web.PageCache.new()
+        let page = page_of(app, "/terms-of-use", "", mut cache)?
+        for clause in ["1. Terms", "2. Use license", "3. Disclaimer", "4. Limitations", "5. Revisions and errata", "6. Links", "7. Site terms of use modifications", "8. Governing law", "9. Messaging"] {
+            assert page.contains("<h2>$clause</h2>")
+        }
+        assert page.contains("In no event shall Valley Built CrossFit or its suppliers be liable")
+        assert page.contains("Carriers are not liable for delayed or undelivered messages.")
+    }
+}
