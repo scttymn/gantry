@@ -224,3 +224,39 @@ test "a lane picks up new work from another connection at once and stops when to
         assert took_ms < 400u64
     }
 }
+
+test "a limited job takes one place, and gives it back however it ends" {
+    provide { std.sys.Clock.Test, std.sys.SystemStdio, sql.sqlite.Memory } {
+        migrate()?
+        let one = EnqueueOpts { limit_key: "photos" }
+        let ways: [str] = ["done", "failed", "stopped", "died", "slow"]
+        for way in ways {
+            let first = enqueue("sync", "{}", one)?
+            let second = enqueue("sync", "{}", one)?
+            heartbeat("p")?
+            assert claim_next("p", "default", 1)? is .Some(j) && j.id == first
+            assert claim_next("p", "default", 1)?.is_none()
+            let free = enqueue("sync", "{}")?
+            assert claim_next("p", "default", 1)? is .Some(j) && j.id == free
+            complete(free, "p")?
+            match way {
+                "done" => complete(first, "p")?,
+                "failed" => assert !fail_job(first, "p", "boom")?,
+                "stopped" => {
+                    leave("p")?
+                    heartbeat("p")?
+                }
+                "died" => {
+                    std.sys.Clock.Test.advance(std.time.seconds(DEFAULT_DEAD_SECS + 5))
+                    assert recover_dead_processes()? == 1u64
+                }
+                _ => std.sys.Clock.Test.advance(std.time.seconds(DEFAULT_LIMIT_SECS + 1)),
+            }
+            let .Some(next) = claim_next("q", "default", 1)? else { assert way == "gives its place back"; return }
+            assert next.id == second || way == "stopped" || way == "died"
+            assert claim_next("q", "default", 1)?.is_none()
+            complete(next.id, "q")?
+            let _ = gantry.db.exec("DELETE FROM gantry_jobs", [])?
+        }
+    }
+}

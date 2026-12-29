@@ -228,43 +228,11 @@ pub fn claim_next(
         gantry.db.tx_write { tx_id =>
             let rows = gantry.db.tx_query_rows_id(
                 tx_id,
-                "SELECT id, queue, name, args, priority, run_at, attempts, crashes, state, limit_key, claimed_by, error FROM gantry_jobs WHERE queue = $1 AND state = 'ready' AND run_at <= $2 ORDER BY priority ASC, run_at ASC, id ASC LIMIT 8",
-                [sql.Val.Text(queue.clone()), sql.Val.Int(now_s)],
+                "SELECT id, queue, name, args, priority, run_at, attempts, crashes, state, limit_key, claimed_by, error FROM gantry_jobs AS j WHERE queue = $1 AND state = 'ready' AND run_at <= $2 AND ($3 <= 0 OR limit_key = '' OR (SELECT COUNT(*) FROM gantry_jobs AS held WHERE held.state = 'claimed' AND held.limit_key = j.limit_key AND held.claimed_at > $4) < $3) ORDER BY priority ASC, run_at ASC, id ASC LIMIT 8",
+                [sql.Val.Text(queue.clone()), sql.Val.Int(now_s), sql.Val.Int(concurrency_limit), sql.Val.Int(now_s - limit_ttl_secs)],
             )?
             for rec in rows.items {
                 let job = record_from_row(rec)
-                if !job.limit_key.is_empty() && concurrency_limit > 0 {
-                    let srows = gantry.db.tx_query_rows_id(
-                        tx_id,
-                        "SELECT value, expires_at FROM gantry_job_semaphores WHERE key = $1",
-                        [sql.Val.Text(job.limit_key.clone())],
-                    )?
-                    let allowed = if srows.items.is_empty() {
-                        let _ = gantry.db.tx_exec_id(
-                            tx_id,
-                            "INSERT INTO gantry_job_semaphores (key, value, expires_at) VALUES ($1, $2, $3)",
-                            [sql.Val.Text(job.limit_key.clone()), sql.Val.Int(concurrency_limit - 1), sql.Val.Int(now_s + limit_ttl_secs)],
-                        )?
-                        true
-                    } else {
-                        let cur_val = srows.items[0].vals[0].as_i64() ?? 0
-                        let exp = srows.items[0].vals[1].as_i64() ?? 0
-                        let eff = if now_s >= exp { concurrency_limit } else { cur_val }
-                        if eff > 0 {
-                            let _ = gantry.db.tx_exec_id(
-                                tx_id,
-                                "UPDATE gantry_job_semaphores SET value = $1, expires_at = $2 WHERE key = $3",
-                                [sql.Val.Int(eff - 1), sql.Val.Int(now_s + limit_ttl_secs), sql.Val.Text(job.limit_key.clone())],
-                            )?
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    if !allowed {
-                        continue
-                    }
-                }
                 let changed = gantry.db.tx_exec_id(
                     tx_id,
                     "UPDATE gantry_jobs SET state = 'claimed', claimed_by = $1, claimed_at = $2 WHERE id = $3 AND state = 'ready'",
@@ -285,7 +253,7 @@ pub fn claim_next(
     }
 }
 
-pub fn complete(job_id: i64, proc_id: str, limit_key: str = "") needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { Error } {
+pub fn complete(job_id: i64, proc_id: str) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { Error } {
     let now_s = std.sys.Clock.wall().ns / 1_000_000_000
     let changed = try {
         gantry.db.tx_write { tx_id =>
@@ -294,13 +262,6 @@ pub fn complete(job_id: i64, proc_id: str, limit_key: str = "") needs { sql.Db, 
                 "UPDATE gantry_jobs SET state = 'done', finished_at = $1, claimed_by = '' WHERE id = $2 AND state = 'claimed' AND claimed_by = $3",
                 [sql.Val.Int(now_s), sql.Val.Int(job_id), sql.Val.Text(proc_id.clone())],
             )?
-            if n == 1 && !limit_key.is_empty() {
-                let _ = gantry.db.tx_exec_id(
-                    tx_id,
-                    "UPDATE gantry_job_semaphores SET value = value + 1 WHERE key = $1",
-                    [sql.Val.Text(limit_key.clone())],
-                )?
-            }
             n
         }?
     } catch {
@@ -316,7 +277,6 @@ pub fn fail_job(
     proc_id: str,
     err_msg: str,
     max_attempts: i64 = 1,
-    limit_key: str = "",
 ) -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { Error } {
     let now_s = std.sys.Clock.wall().ns / 1_000_000_000
     let outcome: i64 = try {
@@ -330,13 +290,6 @@ pub fn fail_job(
                 return -1
             }
             let next_attempts = (rows.items[0].vals[0].as_i64() ?? 0) + 1
-            if !limit_key.is_empty() {
-                let _ = gantry.db.tx_exec_id(
-                    tx_id,
-                    "UPDATE gantry_job_semaphores SET value = value + 1 WHERE key = $1",
-                    [sql.Val.Text(limit_key.clone())],
-                )?
-            }
             if next_attempts < max_attempts {
                 let wait = polynomial_wait_secs(next_attempts.to_u64()).to_i64()
                 let _ = gantry.db.tx_exec_id(

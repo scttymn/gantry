@@ -68,6 +68,7 @@ pub layer VbcWorker(
                 sql.sqlite.Open(cfg.database_path.clone(), sql.sqlite.OpenOptions { trusted: true }),
                 gantry.mail.Mailer.Configured(mail_cfg.clone()),
             } {
+                gantry.db.tune_sqlite_cache_kib(256)
                 let no_cache = gantry.web.PageCache.new()
                 http.Outcome.Reply(handle_request(app, move owned, peer_ip, mut no_cache))
             }
@@ -172,15 +173,20 @@ priv fn run_clock(
     }
 }
 
-priv fn finish_jobs(proc_id: str) needs { sql.Db, std.sys.Stdio, std.tasks.Tasks } {
+priv fn finish_jobs(proc_id: str) -> bool needs { sql.Db, std.sys.Stdio, std.tasks.Tasks } {
     try {
         for _ in 0u64..(FINISH_MS / 100u64) {
             if gantry.jobs.running(proc_id)? == 0 { break }
             if !pause(100) { break }
         }
+        let finished = gantry.jobs.running(proc_id)? == 0
         gantry.jobs.leave(proc_id)?
+        finished
     } catch {
-        err => std.sys.Stdio.eprintln("vbc: handing unfinished jobs back: $err"),
+        err => {
+            std.sys.Stdio.eprintln("vbc: handing unfinished jobs back: $err")
+            false
+        }
     }
 }
 
@@ -214,8 +220,7 @@ pub fn serve_site(
         }
         gantry.web.stop_on_signals(watcher, stop)
         ok = std.tasks.Task.join_ok(move serving)
-        finish_jobs(proc_id)
-        std.os.exit(if ok { 0u8 } else { 1u8 })
+        if !finish_jobs(proc_id) { std.os.exit(if ok { 0u8 } else { 1u8 }) }
         std.tasks.Task.join_ok(move clock)
         std.tasks.Task.join_ok(move working)
     }

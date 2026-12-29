@@ -18,7 +18,7 @@ priv layer PlainWorker: http.WorkerHandler {
     }
 }
 
-priv fn answers_on_one_connection(port: u16, paths: [str]) -> Vec<str> needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.tasks.Cancelled } {
+priv fn answers_on_one_connection(port: u16, requests: [str]) -> Vec<str> needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.tasks.Cancelled } {
     let at = std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port)
     let tries = 0u64
     let conn = loop {
@@ -34,8 +34,8 @@ priv fn answers_on_one_connection(port: u16, paths: [str]) -> Vec<str> needs { s
     }
     defer std.sys.Net.close_quiet(move conn)
     let out: Vec<str> = []
-    for path in paths {
-        std.sys.Net.send(conn, std.bytes.of_str("GET $path HTTP/1.1\r\nHost: a.test\r\n\r\n"))?
+    for request in requests {
+        std.sys.Net.send(conn, std.bytes.of_str("$request HTTP/1.1\r\nHost: a.test\r\nContent-Length: 0\r\n\r\n"))?
         let acc = std.bytes.Bytes.new()
         while !(acc.to_str() ?? "").contains(";") {
             if std.sys.Net.recv_upto(conn, mut acc, 4096u64)? == 0u64 { return out }
@@ -57,6 +57,8 @@ test "a browser can ask for many pages over one connection" {
         let paths = ["/quick", "/quick", "/slow", "/quick", "/slow"]
         let stop = std.sync.WaitFlag.new()
         let answers: Vec<str> = []
+        let requests: Vec<str> = []
+        for path in paths { requests.push("GET $path") }
         scope {
             let serving = fork {
                 try {
@@ -71,7 +73,7 @@ test "a browser can ask for many pages over one connection" {
                 }
             }
             answers = try {
-                answers_on_one_connection(port, paths)?
+                answers_on_one_connection(port, requests)?
             } catch {
                 std.sys.IoError { kind, .. } => ["broken: $kind"],
                 std.tasks.Cancelled { .. } => ["cancelled"],
@@ -82,5 +84,55 @@ test "a browser can ask for many pages over one connection" {
         std.sync.WaitFlag.close(move stop)
         assert answers.len() == paths.len()
         for i in 0u64..paths.len() { assert answers[i].contains("answer from ${paths[i]};") }
+    }
+}
+
+priv layer SplitPages(rt: Router): http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        rt.register_worker_routes(mut b, ["/slow"], [(http.Method.Post, "/games/{id}/moves")])?
+    }
+    fn handle(_meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        http.Outcome.Reply(http.Response.text(200u16, "by the main thread;"))
+    }
+}
+
+priv layer HelperWorker: http.WorkerHandler {
+    fn handle(_meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        http.Outcome.Reply(http.Response.text(200u16, "by a helper;"))
+    }
+}
+
+test "writes go to a helper, except the quick ones an app names" {
+    provide { std.sys.Host, gantry.native.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let port = spare_port()?
+        let requests = ["POST /games/7/moves", "POST /games", "DELETE /games/7/moves", "GET /slow", "GET /games", "POST /slow", "GET /games/7/moves"]
+        let stop = std.sync.WaitFlag.new()
+        let answers: Vec<str> = []
+        scope {
+            let serving = fork {
+                try {
+                    provide { http.SseHub.Memory(http.SseHubConfig {}), PeerBook, SplitPages(Router.new()), HelperWorker } {
+                        serve_until(stop, "127.0.0.1:$port", ServeOptions { workers: 1u64, drain_ms: 100u64 })?
+                    }
+                } catch {
+                    std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("serving: $kind"),
+                    ServeError.Io(e) => std.sys.Stdio.eprintln("serving: $e"),
+                    ServeError.Routes(e) => std.sys.Stdio.eprintln("serving: $e"),
+                    ServeError.TooManyWorkers => std.sys.Stdio.eprintln("serving: too many workers"),
+                }
+            }
+            answers = try {
+                answers_on_one_connection(port, requests)?
+            } catch {
+                std.sys.IoError { kind, .. } => ["broken: $kind"],
+                std.tasks.Cancelled { .. } => ["cancelled"],
+            }
+            stop.notify_all()
+            std.tasks.Task.join_ok(move serving)
+        }
+        std.sync.WaitFlag.close(move stop)
+        let by = ["the main thread", "a helper", "a helper", "a helper", "the main thread", "a helper", "the main thread"]
+        assert answers.len() == by.len()
+        for i in 0u64..by.len() { assert answers[i].contains("by ${by[i]};") }
     }
 }

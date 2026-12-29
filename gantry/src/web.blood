@@ -2052,22 +2052,38 @@ pub fn Router.register_http_routes(_rt: Router, mut b: http.RouterBuilder) fails
 
 priv const ROUTE_WORKER: u32 = 10_000u32
 
-pub fn Router.register_worker_routes(rt: Router, mut b: http.RouterBuilder, slow_gets: [str] = []) fails { http.RouteConflict } {
-    let plan = http.BodyPlan.Worker { max_bytes: .Some(rt.limits.data) }
+pub fn Router.register_worker_routes(rt: Router, mut b: http.RouterBuilder, slow_gets: [str] = [], quick_writes: [(http.Method, str)] = []) fails { http.RouteConflict } {
     let id = ROUTE_WORKER
-    for method in [http.Method.Post, http.Method.Put, http.Method.Patch, http.Method.Delete] {
-        b.add_with_plan(method, "/*rest", id, plan)?
-        id += 1u32
+    let paths: Vec<str> = ["/*rest"]
+    for path in slow_gets { paths.push(path.clone()) }
+    for quick in quick_writes {
+        if !paths.contains(quick.1) { paths.push(quick.1.clone()) }
     }
-    for path in slow_gets {
-        b.add_with_plan(http.Method.Get, path, id, http.BodyPlan.Worker { max_bytes: .Some(0u64) })?
-        id += 1u32
+    for path in paths {
+        for method in [http.Method.Post, http.Method.Put, http.Method.Patch, http.Method.Delete] {
+            let is_quick = false
+            for quick in quick_writes {
+                if quick.0 == method && quick.1 == path { is_quick = true }
+            }
+            let plan = if is_quick {
+                http.BodyPlan.Buffer { max_bytes: .Some(rt.limits.form) }
+            } else {
+                http.BodyPlan.Worker { max_bytes: .Some(rt.limits.data) }
+            }
+            b.add_with_plan(method, path, id, plan)?
+            id += 1u32
+        }
+        let is_slow = false
+        for slow in slow_gets {
+            if slow == path { is_slow = true }
+        }
+        b.add_with_plan(http.Method.Get, path, id, if is_slow { http.BodyPlan.Worker { max_bytes: .Some(0u64) } } else { http.BodyPlan.Discard })?
+        b.add_with_plan(http.Method.Options, path, id + 1u32, http.BodyPlan.Discard)?
+        id += 2u32
     }
     if rt.dev_reload.is_some() {
         b.add_stream(http.Method.Get, RELOAD_EVENTS_PATH, ROUTE_DEV_RELOAD)?
     }
-    b.add_with_plan(http.Method.Get, "/*rest", 1u32, http.BodyPlan.Discard)?
-    b.add_with_plan(http.Method.Options, "/*rest", 6u32, http.BodyPlan.Discard)?
 }
 
 pub fn Router.check_body(rt: Router, req: http.Request, may_upload: () -> bool from { may_upload }) -> http.ExchangeHeadVerdict {
