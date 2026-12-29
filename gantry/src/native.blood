@@ -8,6 +8,15 @@ pub enum Error {
     InvalidInput
 }
 
+@derive(Copy, Eq, Show)
+pub struct DecodeFailed {}
+
+pub struct Pixels {
+    pub w: u32
+    pub h: u32
+    pub rgba: Vec<u8>
+}
+
 pub shareable extern service Sys {
     fn sha256(data: [u8], mut out: [u8]) -> i32 = "gantry_native_sha256"
     fn hmac_sha256(key: [u8], data: [u8], mut out: [u8]) -> i32 = "gantry_native_hmac_sha256"
@@ -19,6 +28,8 @@ pub shareable extern service Sys {
     fn aes256gcm_open(key: [u8], nonce: [u8], aad: [u8], sealed: [u8], mut out: [u8], mut out_len: u64) -> i32 = "gantry_native_aes256gcm_open"
     fn webp_encode_rgba(rgba: [u8], w: u32, h: u32, quality: u32, mut out_len: u64) -> u64 = "gantry_native_webp_encode_rgba"
     fn avif_encode_rgba(rgba: [u8], w: u32, h: u32, quality: u32, speed: u32, mut out_len: u64) -> u64 = "gantry_native_avif_encode_rgba"
+    fn heif_size(data: [u8], mut out_w: u32, mut out_h: u32) -> i32 = "gantry_native_heif_size"
+    fn heif_decode_rgba(data: [u8], max_pixels: u64, mut out_w: u32, mut out_h: u32, mut out_len: u64) -> u64 = "gantry_native_heif_decode_rgba"
     fn buf_copy_and_free(handle: u64, mut dst: [u8]) -> i32 = "gantry_native_buf_copy_and_free"
     fn curl_request(
         method: [u8],
@@ -59,6 +70,8 @@ pub shareable service Native {
     fn aes256gcm_open(key: [u8], nonce: [u8], aad: [u8], sealed: [u8]) -> Vec<u8> fails { Error }
     fn webp_encode_rgba(rgba: [u8], w: u32, h: u32, quality: u32) -> Vec<u8> fails { Error }
     fn avif_encode_rgba(rgba: [u8], w: u32, h: u32, quality: u32, speed: u32) -> Vec<u8> fails { Error }
+    fn heif_size(data: [u8]) -> Option<(u32, u32)>
+    fn heif_decode_rgba(data: [u8], max_pixels: u64) -> Pixels fails { DecodeFailed }
     fn smtp_send(
         url: str,
         username: str,
@@ -171,6 +184,31 @@ pub layer Native.Live: Native needs { Sys } {
             fail Error.EncodeFailed
         }
         out
+    }
+
+    fn heif_size(data: [u8]) -> Option<(u32, u32)> {
+        let w: u32 = 0u32
+        let h: u32 = 0u32
+        if Sys.heif_size(data, mut w, mut h) != 0 {
+            return .None
+        }
+        .Some((w, h))
+    }
+
+    fn heif_decode_rgba(data: [u8], max_pixels: u64) -> Pixels fails { DecodeFailed } {
+        let w: u32 = 0u32
+        let h: u32 = 0u32
+        let len: u64 = 0u64
+        let hnd = Sys.heif_decode_rgba(data, max_pixels, mut w, mut h, mut len)
+        if hnd == 0u64 || len == 0u64 {
+            fail DecodeFailed {}
+        }
+        let out = Vec.filled<u8>(len, 0u8)
+        let rc = Sys.buf_copy_and_free(hnd, mut out.items.slice_mut(0u64, len))
+        if rc != 0 {
+            fail DecodeFailed {}
+        }
+        Pixels { w, h, rgba: move out }
     }
 
     fn smtp_send(

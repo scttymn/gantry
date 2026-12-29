@@ -101,6 +101,9 @@ pub const R_SET_IG_EDIT: u32 = 138u32
 pub const R_SET_IG_SAVE: u32 = 139u32
 pub const R_SET_IG_DELETE: u32 = 140u32
 
+priv const FORM_TRIES: i64 = 10
+priv const FORM_TRIES_SECS: i64 = 180
+
 pub struct App {
     pub router: gantry.web.Router
     pub signer: gantry.sign.Signer
@@ -306,7 +309,7 @@ priv fn map_dispatch_error(
     app: App,
     route_id: u32,
     mut ctx: gantry.web.Context,
-) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, gantry.native.Native, http.Client, gantry.mail.Mailer } fails { gantry.web.Error } {
+) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, gantry.native.Native, http.Client, gantry.mail.Mailer, std.tasks.Tasks, PushPressMemory } fails { gantry.web.Error } {
     try {
         dispatch_route(app, route_id, mut ctx)?
     } catch {
@@ -397,7 +400,7 @@ pub fn handle_request(
     move req: http.Request,
     peer_ip: str,
     mut page_cache: gantry.web.PageCache,
-) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, gantry.native.Native, http.Client, gantry.mail.Mailer } {
+) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, gantry.native.Native, http.Client, gantry.mail.Mailer, std.tasks.Tasks, PushPressMemory } {
     let ver: Option<i64> = try {
         .Some(gantry.db.data_version()?)
     } catch {
@@ -417,7 +420,7 @@ priv fn dispatch_route(
     app: App,
     route_id: u32,
     mut ctx: gantry.web.Context,
-) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, gantry.native.Native, http.Client, gantry.mail.Mailer } fails { gantry.web.Error, gantry.db.Error, gantry.storage.Error, gantry.auth.Error } {
+) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, gantry.native.Native, http.Client, gantry.mail.Mailer, std.tasks.Tasks, PushPressMemory } fails { gantry.web.Error, gantry.db.Error, gantry.storage.Error, gantry.auth.Error } {
     let now_s = chicago_now_secs()
     if route_id == gantry.web.ROUTE_ERROR {
         let code_str = ctx.get_value("_error_status") ?? "500"
@@ -441,15 +444,14 @@ priv fn dispatch_route(
         }
         R_SCHEDULE_HTMX => {
             let s = get_or_create_site()?
-            let offset = parse_week_offset(ctx.query_value("week"))?
-            let week = load_schedule_week(app.pp, now_s, offset, schedule_settings_of(s), true)?
-            ctx.add_header("Vary", "HX-Request")
+            let offset = parse_week_offset(ctx.query_value("week"))
+            let week = load_schedule_week(app.pp, now_s, offset, schedule_settings_of(s))?
+            prefetch_schedule(app.pp, now_s, offset, schedule_settings_of(s))?
             ctx.add_header("X-Robots-Tag", "noindex")
             ctx.html(200u16, render_schedule_fragment(s, week, offset, now_s, false))
         }
         R_SCHEDULE => {
             let (doc, has_week) = render_schedule_page(app.assets, app.pp, app.origin, now_s, ctx.query_value("week"))?
-            ctx.add_header("Vary", "HX-Request")
             if has_week { ctx.add_header("X-Robots-Tag", "noindex") }
             ctx.html(200u16, move doc)
         }
@@ -495,6 +497,9 @@ priv fn dispatch_route(
             ctx.html(200u16, render_login_page(app.assets, p))
         }
         R_LOGIN_SUBMIT => {
+            if !gantry.auth.throttle("login:${ctx.client_ip}", FORM_TRIES, FORM_TRIES_SECS)? {
+                return ctx.flash_redirect(app.signer, "/login", "alert", "Try again later.")
+            }
             let email = ctx.form_value("email_address")
             let pwd = ctx.form_value("password")
             let res: Result<gantry.auth.SignedIn, gantry.auth.Error> = try {
@@ -507,7 +512,7 @@ priv fn dispatch_route(
                 }
                 .Err(gantry.auth.Error.InvalidCredentials)
                 | .Err(gantry.auth.Error.InvalidEmail) => {
-                    ctx.flash_redirect(app.signer, "/login", "alert", "Invalid email or password.")
+                    ctx.flash_redirect(app.signer, "/login", "alert", "Try another email address or password.")
                 }
                 .Err(gantry.auth.Error.RateLimited { .. })
                 | .Err(gantry.auth.Error.TooManyAttempts) => {
@@ -532,24 +537,10 @@ priv fn dispatch_route(
             ctx.html(200u16, render_forgot_password_page(app.assets, p))
         }
         R_PWD_CREATE => {
-            let email = gantry.auth.normalize_email(ctx.form_value("email_address"))
-            if gantry.auth.find_user_by_email(email)? is .Some(u) {
-                let tok = gantry.auth.reset_token(app.signer, u)
-                let link = "${app.origin}/passwords/$tok/edit"
-                try {
-                    gantry.mail.Mailer.send(gantry.mail.Message {
-                        from: app.mail_from.clone(),
-                        to: u.email_address,
-                        subject: "Reset your password",
-                        text: "Reset your password: $link",
-                    })?
-                } catch {
-                    mail_err => {
-                        std.sys.Stdio.eprintln("vbc: password reset email delivery failed: $mail_err")
-                        fail gantry.web.Error.Internal { message: "unable to send password reset email" }
-                    }
-                }
+            if !gantry.auth.throttle("passwords:${ctx.client_ip}", FORM_TRIES, FORM_TRIES_SECS)? {
+                return ctx.flash_redirect(app.signer, "/passwords/new", "alert", "Try again later.")
             }
+            queue_reset_mail(gantry.auth.normalize_email(ctx.form_value("email_address")))?
             ctx.flash_redirect(app.signer, "/login", "notice", "Password reset instructions sent (if user with that email address exists).")
         }
         R_PWD_EDIT => {
@@ -600,7 +591,7 @@ priv fn dispatch_admin_route(
     route_id: u32,
     mut ctx: gantry.web.Context,
     now_s: i64,
-) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, gantry.native.Native, http.Client } fails { gantry.web.Error, gantry.db.Error, gantry.storage.Error, gantry.auth.Error } {
+) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, gantry.native.Native, http.Client, std.tasks.Tasks, PushPressMemory } fails { gantry.web.Error, gantry.db.Error, gantry.storage.Error, gantry.auth.Error } {
     let me = match require_admin_or_redirect(app, mut ctx)? {
         .Ok(u) => u,
         .Err(redir) => return redir,
@@ -609,7 +600,7 @@ priv fn dispatch_admin_route(
     match route_id {
         R_ADMIN_DASH => {
             let s = get_or_create_site()?
-            let week = load_schedule_week(app.pp, now_s, 0, schedule_settings_of(s), false)?
+            let week = load_schedule_week(app.pp, now_s, 0, schedule_settings_of(s))?
             let p = admin_page_meta(app.assets, app.signer, mut ctx, "Dashboard", true)?
             ctx.html(200u16, render_dashboard_page(app.assets, p, week))
         }
@@ -1141,47 +1132,6 @@ priv fn validate_admin_user(id: i64, email: str, password: str, confirmation: st
     errs
 }
 
-priv fn new_cache_lock(workers: u64) -> std.sync.Mutex<gantry.web.PageCache> {
-    std.sync.Mutex.new(gantry.web.PageCache.for_workers(workers))
-}
-
-priv fn drop_cache_lock(move m: std.sync.Mutex<gantry.web.PageCache>) {
-    let _ = std.sync.Mutex.into_inner(move m)
-}
-
-pub layer VbcExchange(app: App, peers: gantry.web.PeerTracker, workers: u64): http.Exchange needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, gantry.native.Native, http.Client, http.SseHub, gantry.mail.Mailer } {
-    let cache_lock: std.sync.Mutex<gantry.web.PageCache> = new_cache_lock(workers)
-    defer drop_cache_lock(move cache_lock)
-
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        app.router.register_exchange_routes(mut b, [])?
-    }
-
-    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        if meta.route_id == gantry.web.ROUTE_DEV_RELOAD {
-            if app.router.dev_reload is .Some(rel) {
-                return rel.open_stream(meta.conn_id)
-            }
-        }
-        let rx_copy = std.bytes.Bytes.new()
-        rx_copy.push_bytes(req.rx.view_of())
-        let owned_req = http.Request.from_wire(req.wire(), move rx_copy)
-        let peer_ip = peers.ip_for(meta.conn_id)
-        if owned_req.method() is .Get | .Head {
-            let resp = cache_lock.with { mut cache =>
-                handle_request(app, move owned_req, peer_ip, mut cache)
-            }
-            return http.Outcome.Reply(move resp)
-        }
-        let no_cache = gantry.web.PageCache.new()
-        http.Outcome.Reply(handle_request(app, move owned_req, peer_ip, mut no_cache))
-    }
-
-    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
-        http.SseHub.unsubscribe_all(meta.conn_id)
-    }
-}
-
 priv fn ensure_dev_admin(hash_cfg: gantry.auth.HashConfig) needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native } fails { gantry.auth.Error } {
     let users = list_users()?
     if !users.is_empty() {
@@ -1190,89 +1140,44 @@ priv fn ensure_dev_admin(hash_cfg: gantry.auth.HashConfig) needs { sql.Db, std.s
     let _ = gantry.auth.create_user("admin@valleybuiltcrossfit.localhost", "ValleyBuilt2026!", "ValleyBuilt2026!", hash_cfg)?
 }
 
-priv fn run_one_worker(
-    cfg: Config,
-    mail_cfg: gantry.mail.Config,
-    signer_key: Vec<u8>,
-    panel_html: str,
-    reuseport: bool,
-    total_workers: u64,
-) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, gantry.native.Native, http.Client } {
-    let peers = gantry.web.PeerTracker.new()
-    defer peers.release()
-    let signer = try {
-        gantry.sign.Signer.new(signer_key)?
-    } catch {
-        sign_err => {
-            std.sys.Stdio.eprintln("valleybuiltcrossfit: worker signer init failed: $sign_err")
-            return false
-        }
-    }
-    let w_app = try {
-        build_app_with_signer(cfg.clone(), move signer, false, panel_html.clone())?
-    } catch {
-        io_err => {
-            std.sys.Stdio.eprintln("valleybuiltcrossfit: worker asset load failed: $io_err")
-            return false
-        }
-    }
-    try {
-        provide {
-            sql.sqlite.Open(cfg.database_path.clone(), sql.sqlite.OpenOptions {}),
-            gantry.mail.Mailer.Configured(mail_cfg.clone()),
-            http.SseHub.Memory(http.SseHubConfig {}),
-            VbcExchange(w_app, peers, total_workers),
-        } {
-            gantry.db.tune_sqlite_cache_kib(256)
-            try {
-                gantry.web.serve_exchange_addr_with_peers(cfg.addr.clone(), peers, reuseport)?
-                true
-            } catch {
-                std.sys.IoError { path, kind } => {
-                    std.sys.Stdio.eprintln("valleybuiltcrossfit: worker I/O error ($path): $kind")
-                    false
-                }
-                route_err => {
-                    std.sys.Stdio.eprintln("valleybuiltcrossfit: worker route conflict: $route_err")
-                    false
-                }
-            }
-        }
-    } catch {
-        std.sys.IoError { path, kind } => {
-            std.sys.Stdio.eprintln("valleybuiltcrossfit: worker SSE hub I/O error ($path): $kind")
-            false
-        }
-        sql_err => {
-            std.sys.Stdio.eprintln("valleybuiltcrossfit: worker database open error: $sql_err")
-            false
-        }
-    }
+pub fn first_line(text: str) -> str {
+    let end = text.find("\n") ?? text.len()
+    let line = text[0..end]
+    if line.ends_with("\r") { line[0..(line.len() - 1u64)].clone() } else { line.clone() }
 }
 
-priv fn run_workers(
-    remaining: u64,
-    total_workers: u64,
-    cfg: Config,
-    mail_cfg: gantry.mail.Config,
-    signer_key: Vec<u8>,
-    panel_html: str,
-) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, gantry.native.Native, http.Client, std.tasks.Tasks } {
-    if remaining <= 1u64 {
-        return run_one_worker(cfg, mail_cfg, signer_key, panel_html, true, total_workers)
+priv fn password_from_stdin() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    first_line(std.sys.Stdio.read_all_bytes(4_096u64)?.to_str()?)
+}
+
+priv fn add_user(args: [str], hash_cfg: gantry.auth.HashConfig) -> u8 needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native } {
+    if args.len() != 2u64 {
+        std.sys.Stdio.eprintln("usage: valleybuiltcrossfit adduser EMAIL < password")
+        return 2u8
     }
-    let sk_copy = signer_key.clone()
-    scope {
-        let t = fork { run_one_worker(cfg, mail_cfg, sk_copy, panel_html, true, total_workers) }
-        let rest_ok = run_workers(remaining - 1u64, total_workers, cfg, mail_cfg, signer_key, panel_html)
-        let mine_ok = match std.tasks.Task.join<bool, std.tasks.NoError>(move t) {
-            .Ok(v) => v,
-            .Err(join_err) => {
-                std.sys.Stdio.eprintln("valleybuiltcrossfit: worker task join failed: $join_err")
-                false
-            }
+    try {
+        let password = password_from_stdin()?
+        let errs = password_errors(password, password)
+        if !errs.is_empty() {
+            std.sys.Stdio.eprintln(join_sentence(errs))
+            return 1u8
         }
-        mine_ok && rest_ok
+        let user = gantry.auth.create_user_direct(gantry.auth.normalize_email(args[1]), password, hash_cfg)?
+        std.sys.Stdio.write_out("added ${user.email_address} (id ${user.id})\n")?
+        0u8
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("valleybuiltcrossfit: adduser: $kind")
+            1u8
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("valleybuiltcrossfit: adduser: the password is not readable text")
+            1u8
+        }
+        err => {
+            std.sys.Stdio.eprintln("valleybuiltcrossfit: adduser: $err")
+            1u8
+        }
     }
 }
 
@@ -1288,7 +1193,7 @@ pub fn main() -> u8 {
             }
         }
         let mail_cfg = try {
-            gantry.mail.Config.from_env(cfg.gantry_env)?
+            gantry.mail.Config.from_env(cfg.gantry_env, cfg.mail_from)?
         } catch {
             e => {
                 std.sys.Stdio.eprintln("valleybuiltcrossfit: invalid mail configuration: $e")
@@ -1430,28 +1335,8 @@ pub fn main() -> u8 {
                         return 1u8
                     }
                 }
-                if args.len() >= 2 && args[0] == "adduser" {
-                    let email = gantry.auth.normalize_email(args[1])
-                    let pwd = if args.len() >= 3 { args[2].clone() } else { "ValleyBuilt2026!" }
-                    let errs = password_errors(pwd, pwd)
-                    if !errs.is_empty() {
-                        std.sys.Stdio.eprintln(join_sentence(errs))
-                        return 1u8
-                    }
-                    try {
-                        let _ = gantry.auth.create_user_direct(email.clone(), pwd, app.hash_cfg)?
-                    } catch {
-                        auth_err => {
-                            std.sys.Stdio.eprintln("valleybuiltcrossfit: adduser failed: $auth_err")
-                            return 1u8
-                        }
-                    }
-                    try {
-                        std.sys.Stdio.write_out("added admin user\n")?
-                    } catch {
-                        io_err => std.sys.Stdio.eprintln("valleybuiltcrossfit: failed to write adduser output: $io_err"),
-                    }
-                    return 0u8
+                if !args.is_empty() && args[0] == "adduser" {
+                    return add_user(args, app.hash_cfg)
                 }
                 if args.len() >= 2 && args[0] == "--db" && args[1] == "status" {
                     let st = try {
@@ -1498,39 +1383,32 @@ pub fn main() -> u8 {
                 } catch {
                     io_err => std.sys.Stdio.eprintln("valleybuiltcrossfit: failed to write startup banner: $io_err"),
                 }
-                let workers_str = (std.sys.Env.var("GANTRY_WORKERS") ?? "1").trim()
-                let workers = try {
-                    std.num.parse_u64(workers_str)?
+                let reactors = try {
+                    std.num.parse_u64((std.sys.Env.var("GANTRY_WORKERS") ?? "1").trim())?
                 } catch {
                     std.Malformed { .. } | std.Overflow { .. } => {
                         std.sys.Stdio.eprintln("valleybuiltcrossfit: invalid GANTRY_WORKERS value")
                         return 1u8
                     }
                 }
-                if workers <= 1u64 {
-                    gantry.db.tune_sqlite_cache_kib(2048)
-                    let peers = gantry.web.PeerTracker.new()
-                    defer peers.release()
-                    provide { VbcExchange(app, peers, 1u64) } {
-                        try {
-                            gantry.web.serve_exchange_addr_with_peers(cfg.addr, peers)?
-                        } catch {
-                            std.sys.IoError { path, kind } => {
-                                std.sys.Stdio.eprintln("valleybuiltcrossfit: server I/O error ($path): $kind")
-                                return 1u8
-                            }
-                            route_err => {
-                                std.sys.Stdio.eprintln("valleybuiltcrossfit: route conflict: $route_err")
-                                return 1u8
-                            }
-                        }
+                let watcher = try {
+                    std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+                } catch {
+                    std.sys.IoError { kind, .. } => {
+                        std.sys.Stdio.eprintln("valleybuiltcrossfit: can't listen for a stop signal: $kind")
+                        return 1u8
                     }
-                } else {
-                    let ok_all = true
-                    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
-                        ok_all = run_workers(workers, workers, cfg, mail_cfg, signer_key, panel_html)
+                }
+                gantry.db.tune_sqlite_cache_kib(256)
+                queue_startup_jobs()
+                provide { std.tasks.Tasks = std.tasks.PoolTasks, PushPressNotebook, std.os.Libc } {
+                    let ok = serve_site(app, cfg, mail_cfg, std.num.max<u64>(reactors, 1u64), watcher)
+                    try {
+                        std.sys.Signals.close(move watcher)?
+                    } catch {
+                        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("valleybuiltcrossfit: letting go of the stop signal: $kind"),
                     }
-                    if !ok_all { return 1u8 }
+                    return if ok { 0u8 } else { 1u8 }
                 }
             }
         } catch {

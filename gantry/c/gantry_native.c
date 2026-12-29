@@ -14,6 +14,7 @@
 #include <crypt.h>
 #include <webp/encode.h>
 #include <avif/avif.h>
+#include <libheif/heif.h>
 #include <curl/curl.h>
 
 static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
@@ -339,7 +340,8 @@ int32_t gantry_native_aes256gcm_open(
 
 enum {
     GANTRY_BUF_WEBP = 1,
-    GANTRY_BUF_AVIF = 2
+    GANTRY_BUF_AVIF = 2,
+    GANTRY_BUF_PIXELS = 3
 };
 
 typedef struct {
@@ -448,6 +450,120 @@ uint64_t gantry_native_avif_encode_rgba(
     return (uint64_t)(uintptr_t)buf;
 }
 
+static struct heif_context *heif_open_primary(
+    const uint8_t *data, size_t data_len,
+    uint64_t max_pixels,
+    struct heif_image_handle **out_handle
+) {
+    if (!data || data_len < 12 || !out_handle) {
+        return NULL;
+    }
+    struct heif_context *ctx = heif_context_alloc();
+    if (!ctx) {
+        return NULL;
+    }
+    uint64_t side = max_pixels < 32768ULL ? max_pixels : 32768ULL;
+    heif_context_set_maximum_image_size_limit(ctx, (int)side);
+    struct heif_error err = heif_context_read_from_memory_without_copy(ctx, data, data_len, NULL);
+    if (err.code == heif_error_Ok) {
+        err = heif_context_get_primary_image_handle(ctx, out_handle);
+    }
+    if (err.code != heif_error_Ok) {
+        heif_context_free(ctx);
+        return NULL;
+    }
+    return ctx;
+}
+
+int32_t gantry_native_heif_size(
+    const uint8_t *data, size_t data_len,
+    uint32_t *out_w, uint32_t *out_h
+) {
+    if (!out_w || !out_h) {
+        return -1;
+    }
+    struct heif_image_handle *handle = NULL;
+    struct heif_context *ctx = heif_open_primary(data, data_len, UINT64_MAX, &handle);
+    if (!ctx) {
+        return -1;
+    }
+    int w = heif_image_handle_get_width(handle);
+    int h = heif_image_handle_get_height(handle);
+    heif_image_handle_release(handle);
+    heif_context_free(ctx);
+    if (w <= 0 || h <= 0) {
+        return -1;
+    }
+    *out_w = (uint32_t)w;
+    *out_h = (uint32_t)h;
+    return 0;
+}
+
+uint64_t gantry_native_heif_decode_rgba(
+    const uint8_t *data, size_t data_len,
+    uint64_t max_pixels,
+    uint32_t *out_w, uint32_t *out_h,
+    uint64_t *out_len
+) {
+    if (!out_w || !out_h || !out_len) {
+        return 0;
+    }
+    struct heif_image_handle *handle = NULL;
+    struct heif_context *ctx = heif_open_primary(data, data_len, max_pixels, &handle);
+    if (!ctx) {
+        return 0;
+    }
+    GantryBuf *buf = NULL;
+    uint8_t *pixels = NULL;
+    struct heif_image *img = NULL;
+    int declared_w = heif_image_handle_get_width(handle);
+    int declared_h = heif_image_handle_get_height(handle);
+    if (declared_w <= 0 || declared_h <= 0 ||
+        (uint64_t)declared_w * (uint64_t)declared_h > max_pixels) {
+        goto done;
+    }
+    struct heif_error err = heif_decode_image(
+        handle, &img, heif_colorspace_RGB, heif_chroma_interleaved_RGBA, NULL);
+    if (err.code != heif_error_Ok || !img) {
+        goto done;
+    }
+    int w = heif_image_get_primary_width(img);
+    int h = heif_image_get_primary_height(img);
+    int stride = 0;
+    const uint8_t *plane = heif_image_get_plane_readonly(img, heif_channel_interleaved, &stride);
+    if (!plane || w <= 0 || h <= 0 || stride < w * 4 ||
+        (uint64_t)w * (uint64_t)h > max_pixels) {
+        goto done;
+    }
+    size_t row = (size_t)w * 4U;
+    size_t total = row * (size_t)h;
+    pixels = (uint8_t *)malloc(total);
+    buf = (GantryBuf *)calloc(1, sizeof(GantryBuf));
+    if (!pixels || !buf) {
+        free(pixels);
+        free(buf);
+        buf = NULL;
+        goto done;
+    }
+    for (int y = 0; y < h; y++) {
+        memcpy(pixels + (size_t)y * row, plane + (size_t)y * (size_t)stride, row);
+    }
+    buf->kind = GANTRY_BUF_PIXELS;
+    buf->data = pixels;
+    buf->len = total;
+    *out_w = (uint32_t)w;
+    *out_h = (uint32_t)h;
+    *out_len = (uint64_t)total;
+
+done:
+    if (img) {
+        heif_image_release(img);
+    }
+    heif_image_handle_release(handle);
+    heif_context_free(ctx);
+    return (uint64_t)(uintptr_t)buf;
+}
+
 int32_t gantry_native_buf_copy_and_free(
     uint64_t handle,
     uint8_t *dst, size_t dst_len
@@ -466,6 +582,8 @@ int32_t gantry_native_buf_copy_and_free(
         WebPFree(buf->data);
     } else if (buf->kind == GANTRY_BUF_AVIF) {
         avifRWDataFree(&buf->avif_raw);
+    } else if (buf->kind == GANTRY_BUF_PIXELS) {
+        free(buf->data);
     }
     free(buf);
     return rc;

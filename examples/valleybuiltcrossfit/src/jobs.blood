@@ -1,0 +1,150 @@
+namespace valleybuiltcrossfit
+
+pub const DEFAULT_QUEUE: str = "default"
+pub const SCHEDULE_QUEUE: str = "schedule"
+pub const VISITOR_QUEUE: str = "visitors"
+pub const PHOTOS_QUEUE: str = "photos"
+
+pub const JOB_SCHEDULE_REFRESH: str = "schedule_refresh"
+pub const JOB_SCHEDULE_PERIODIC: str = "schedule_periodic"
+pub const JOB_SCHEDULE_IMMINENT: str = "schedule_imminent"
+pub const JOB_BTWB: str = "btwb_sync"
+pub const JOB_INSTAGRAM: str = "instagram_sync"
+pub const JOB_PHOTOS: str = "warm_photos"
+pub const JOB_RESET_MAIL: str = "password_reset_mail"
+
+@derive(Eq, Show, std.Json)
+pub struct ResetMail {
+    pub email: str
+}
+
+pub fn job_lanes() -> Vec<str> {
+    [DEFAULT_QUEUE, DEFAULT_QUEUE, SCHEDULE_QUEUE, VISITOR_QUEUE, PHOTOS_QUEUE]
+}
+
+pub fn recurring_jobs() -> Vec<gantry.jobs.Recurring> {
+    [
+        gantry.jobs.Recurring { task: JOB_BTWB, cron: "*/10 * * * *", name: JOB_BTWB },
+        gantry.jobs.Recurring { task: JOB_INSTAGRAM, cron: "0 */3 * * *", name: JOB_INSTAGRAM },
+        gantry.jobs.Recurring { task: JOB_SCHEDULE_PERIODIC, cron: "*/15 * * * *", name: JOB_SCHEDULE_PERIODIC, queue: SCHEDULE_QUEUE },
+        gantry.jobs.Recurring { task: JOB_SCHEDULE_IMMINENT, cron: "* * * * *", name: JOB_SCHEDULE_IMMINENT, queue: SCHEDULE_QUEUE },
+    ]
+}
+
+pub fn queue_job(name: str, queue: str = DEFAULT_QUEUE) needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    try {
+        let _ = gantry.jobs.enqueue_once(name, "{}", gantry.jobs.OnceOpts { queue: queue.clone() })?
+    } catch {
+        err => std.sys.Stdio.eprintln("vbc: could not queue $name: $err"),
+    }
+}
+
+pub fn queue_reset_mail(email: str) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { gantry.web.Error } {
+    try {
+        let _ = gantry.jobs.enqueue_once(JOB_RESET_MAIL, std.json.encode(ResetMail { email: email.clone() }), gantry.jobs.OnceOpts {})?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("vbc: could not queue a password reset mail: $err")
+            fail gantry.web.Error.Internal { message: "can't send mail right now" }
+        }
+    }
+}
+
+pub fn reset_mail_text(link: str) -> str {
+    let minutes = gantry.auth.RESET_VALIDITY_SECS / 60
+    "You can reset your password on\n$link\n\nThis link will expire in $minutes minutes.\n"
+}
+
+priv fn send_reset_mail(app: App, args: str) needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native, gantry.mail.Mailer } fails { ServiceError } {
+    let asked = try {
+        std.json.decode<ResetMail>(args)?
+    } catch {
+        bad => fail svc_err("can't read whose password to reset: $bad"),
+    }
+    let found = try {
+        gantry.auth.find_user_by_email(asked.email)?
+    } catch {
+        err => fail svc_err("looking up whose password to reset: $err"),
+    }
+    let .Some(user) = found else { return }
+    let token = gantry.auth.reset_token(app.signer, user)
+    try {
+        gantry.mail.Mailer.send(gantry.mail.Message {
+            from: app.mail_from.clone(),
+            to: user.email_address,
+            subject: "Reset your password",
+            text: reset_mail_text("${app.origin}/passwords/$token/edit"),
+        })?
+    } catch {
+        err => fail svc_err("sending a password reset mail: $err"),
+    }
+}
+
+pub fn queue_startup_jobs() needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    let _ = queue_schedule_refresh(ScheduleRefresh { weeks: SCHEDULE_HORIZON_WEEKS, force: true })
+    queue_job(JOB_BTWB)
+    queue_job(JOB_INSTAGRAM)
+    queue_job(JOB_PHOTOS, PHOTOS_QUEUE)
+}
+
+pub layer VbcJobs(app: App): gantry.jobs.Handler needs { sql.Db, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, gantry.native.Native, gantry.mail.Mailer, PushPressMemory } {
+    fn run(job: gantry.jobs.JobRecord) -> Result<(), str> {
+        try {
+            run_job(app, job)?
+            .Ok(())
+        } catch {
+            err => .Err(err.message),
+        }
+    }
+}
+
+pub fn run_job(
+    app: App,
+    job: gantry.jobs.JobRecord,
+) needs { sql.Db, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, gantry.native.Native, gantry.mail.Mailer, PushPressMemory } fails { ServiceError } {
+    let now_s = chicago_now_secs()
+    if job.name == JOB_BTWB {
+        if !app.btwb.api_key.is_empty() && !app.btwb.tracks.is_empty() { let _ = sync_btwb(app.btwb, now_s)? }
+    } else if job.name == JOB_INSTAGRAM {
+        if sync_instagram(app.photos, now_s, app.instagram_feed_base)? > 0u64 { queue_job(JOB_PHOTOS, PHOTOS_QUEUE) }
+    } else if job.name == JOB_RESET_MAIL {
+        send_reset_mail(app, job.args)?
+    } else if job.name == JOB_PHOTOS {
+        let made = try {
+            app.photos.warm()?
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("vbc: preparing photos: $err")
+                fail svc_err("could not prepare the photos")
+            }
+        }
+        if made > 0u64 { bump_version_logged("prepare photos") }
+    } else if job.queue == SCHEDULE_QUEUE || job.queue == VISITOR_QUEUE {
+        run_schedule_job(app, job, now_s)?
+    } else {
+        fail svc_err("no job named ${job.name}")
+    }
+}
+
+priv fn run_schedule_job(
+    app: App,
+    job: gantry.jobs.JobRecord,
+    now_s: i64,
+) needs { sql.Db, http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, PushPressMemory } fails { ServiceError } {
+    if app.pp.api_key.is_empty() { return }
+    let set = try { schedule_settings_of(get_or_create_site()?) } catch { e => fail db_problem("read the site", e) }
+    if job.name == JOB_SCHEDULE_PERIODIC {
+        refresh_schedule_weeks(app.pp, now_s, 0, periodic_weeks(now_s), set)?
+    } else if job.name == JOB_SCHEDULE_IMMINENT {
+        if imminent_turn(now_s) { refresh_imminent_classes(app.pp, now_s, set)? }
+    } else if job.name == JOB_SCHEDULE_REFRESH {
+        let asked = try {
+            std.json.decode<ScheduleRefresh>(job.args)?
+        } catch {
+            bad => fail svc_err("can't read what to refresh: $bad"),
+        }
+        run_schedule_refresh(app.pp, now_s, asked, set)?
+    } else {
+        fail svc_err("no job named ${job.name}")
+    }
+}

@@ -1,5 +1,7 @@
 namespace gantry.storage
 
+priv const VARIANT_CACHE_CONTROL: str = "public, max-age=31556952, immutable"
+
 @derive(Eq, Show)
 pub enum Error {
     NotFound
@@ -125,6 +127,16 @@ priv fn sniff_content_type(filename: str, data: [u8]) -> str {
     "application/octet-stream"
 }
 
+priv fn base_name(name: str) -> str {
+    let last = name.clone()
+    for part in name.split("/") {
+        for piece in part.split("\\") {
+            last = piece.trim().clone()
+        }
+    }
+    if last.is_empty() || last == "." || last == ".." { "file" } else { last }
+}
+
 @derive(std.Json)
 priv struct BlobMeta {
     identified: bool = true
@@ -195,11 +207,12 @@ priv fn Store.store_internal(
     at: Option<Ref>,
     file: UploadFile,
 ) -> Blob needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio, gantry.native.Native } fails { Error } {
-    let key = new_blob_key(file.filename)?
+    let filename = base_name(file.filename)
+    let key = new_blob_key(filename)?
     let width: u32 = 0u32
     let height: u32 = 0u32
     let analyzed = false
-    let content_type = sniff_content_type(file.filename, file.data)
+    let content_type = sniff_content_type(filename, file.data)
 
     let probe_res: Result<gantry.images.Dimensions, gantry.images.Error> = try {
         s.images.dimensions(file.data)?
@@ -225,7 +238,7 @@ priv fn Store.store_internal(
     }
     try {
         std.sys.Fs.make_dir_all(parent)?
-        std.sys.Fs.write(target, file.data.clone())?
+        gantry.images.write_atomically(target, file.data)?
     } catch {
         e => fail Error.Io(e),
     }
@@ -241,7 +254,7 @@ priv fn Store.store_internal(
                 "INSERT INTO active_storage_blobs (key, filename, content_type, metadata, service_name, byte_size, checksum, created_at) VALUES ($1, $2, $3, $4, 'local', $5, $6, $7)",
                 [
                     sql.Val.Text(key.clone()),
-                    sql.Val.Text(file.filename.clone()),
+                    sql.Val.Text(filename.clone()),
                     sql.Val.Text(content_type.clone()),
                     sql.Val.Text(meta_json.clone()),
                     sql.Val.Int(byte_size),
@@ -285,18 +298,10 @@ priv fn Store.store_internal(
             err => std.sys.Stdio.eprintln("gantry.storage: failed to purge replaced blob $old_blob_id: $err")
         }
     }
-    if analyzed {
-        try {
-            let _ = s.images.prepare(key, file.data)?
-        } catch {
-            err => std.sys.Stdio.eprintln("gantry.storage: failed to pre-generate image variants for $key: $err")
-        }
-    }
-
     Blob {
         id: blob_id,
         key,
-        filename: file.filename.clone(),
+        filename,
         content_type,
         byte_size,
         checksum,
@@ -392,6 +397,55 @@ pub fn Store.read_bytes(s: Store, blob: Blob) -> Vec<u8> needs { std.sys.Fs } fa
     }
 }
 
+pub fn Store.warm(s: Store) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Stdio, gantry.native.Native } fails { Error } {
+    let rows = try {
+        gantry.db.query_rows(
+            "SELECT id, key, filename, content_type, metadata, byte_size, checksum FROM active_storage_blobs WHERE id IN (SELECT blob_id FROM active_storage_attachments) AND (content_type LIKE 'image/%' OR content_type = 'application/octet-stream') ORDER BY id",
+            [],
+        )?
+    } catch {
+        e => fail Error.Db(e),
+    }
+    let formats: Vec<gantry.images.Format> = [s.images.format]
+    if s.images.avif_enabled && !(s.images.format is .Avif) {
+        formats.push(gantry.images.Format.Avif)
+    }
+    let built: u64 = 0u64
+    for rec in rows.items {
+        let blob = blob_from_row(rec)
+        try {
+            built += s.warm_blob(blob, formats)?
+        } catch {
+            err => std.sys.Stdio.eprintln("gantry.storage.warm: skipped ${blob.key}: $err")
+        }
+    }
+    built
+}
+
+priv fn Store.warm_blob(
+    s: Store,
+    blob: Blob,
+    formats: [gantry.images.Format],
+) -> u64 needs { sql.Db, std.sys.Fs, gantry.native.Native } fails { Error } {
+    let data = s.read_bytes(blob)?
+    let measured: u64 = 0u64
+    if !blob.is_image() {
+        let dims = try { s.images.dimensions(data)? } catch { e => fail Error.Image(e) }
+        let meta = BlobMeta { identified: true, analyzed: true, width: dims.width, height: dims.height }
+        try {
+            let _ = gantry.db.exec(
+                "UPDATE active_storage_blobs SET content_type = $1, metadata = $2 WHERE id = $3",
+                [sql.Val.Text(dims.content_type()), sql.Val.Text(std.json.encode<BlobMeta>(meta)), sql.Val.Int(blob.id)],
+            )?
+        } catch {
+            e => fail Error.Db(e),
+        }
+        measured = 1u64
+    }
+    let made = try { s.images.prepare(blob.key, data, formats)? } catch { e => fail Error.Image(e) }
+    made + measured
+}
+
 pub fn Store.img(s: Store, blob: Blob, opts: gantry.images.ImgOptions = gantry.images.ImgOptions {}) -> html.Html {
     if !blob.is_image() {
         return html.Html.empty()
@@ -407,69 +461,45 @@ pub fn Store.img(s: Store, blob: Blob, opts: gantry.images.ImgOptions = gantry.i
     gantry.images.img_tag(s.prefix, blob.key, blob.width, blob.height, s.images.widths, s.images.format, effective)
 }
 
+priv fn variant_etag(key: str, width: u32, fmt: gantry.images.Format) -> str {
+    "\"$key-w$width${fmt.ext()}\""
+}
+
+priv fn variant_response(key: str, width: u32, fmt: gantry.images.Format, move bytes: Vec<u8>) -> http.Response {
+    http.Response.bytes(200u16, move bytes)
+        .with_content_type(fmt.content_type())
+        .with_header("ETag", variant_etag(key, width, fmt))
+        .with_header("Cache-Control", VARIANT_CACHE_CONTROL)
+}
+
+pub fn Store.serve_ready(s: Store, req: http.Request, request_path: str) -> Option<http.Response> needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some((key, width, fmt)) = gantry.images.parse_variant_request(request_path, s.prefix) else { return .None }
+    if req.header("If-None-Match") is .Some(inm) {
+        let trimmed = inm.trim()
+        let clean_inm = if trimmed.starts_with("W/") { trimmed[2..trimmed.len()].trim().clone() } else { trimmed }
+        let etag = variant_etag(key, width, fmt)
+        if clean_inm == etag || clean_inm == "*" {
+            return .Some(
+                http.Response.empty(304u16)
+                    .with_header("ETag", etag)
+                    .with_header("Cache-Control", VARIANT_CACHE_CONTROL),
+            )
+        }
+    }
+    let .Some(bytes) = s.images.read_cached_variant(key, width, .Some(fmt)) else { return .None }
+    .Some(variant_response(key, width, fmt, move bytes))
+}
+
 pub fn Store.serve(s: Store, req: http.Request, request_path: str) -> Option<http.Response> needs { sql.Db, std.sys.Fs, std.sys.Stdio, gantry.native.Native } {
     let clean_pre = if s.prefix.ends_with("/") { s.prefix.clone() } else { "${s.prefix}/" }
     if !request_path.starts_with(clean_pre) {
         return .None
     }
-    if gantry.images.parse_variant_request(request_path, clean_pre) is .Some(parsed) {
-        let key = parsed.0
-        let width = parsed.1
-        let fmt = parsed.2
-        let etag = "\"$key-w$width${fmt.ext()}\""
-        let cc = "public, max-age=${gantry.images.YEAR_SECS}, immutable"
-        if req.header("If-None-Match") is .Some(inm) {
-            let trimmed = inm.trim()
-            let clean_inm = if trimmed.starts_with("W/") { trimmed[2..trimmed.len()].trim().clone() } else { trimmed }
-            if clean_inm == etag || clean_inm == "*" {
-                return .Some(
-                    http.Response.empty(304u16)
-                        .with_header("ETag", etag)
-                        .with_header("Cache-Control", cc),
-                )
-            }
-        }
-        let cached_opt = s.images.read_cached_variant(key, width, .Some(fmt))
-        let bytes: Vec<u8> = match cached_opt {
-            .Some(b) => b,
-            .None => {
-                let blob_opt = try {
-                    s.find_by_key(key)?
-                } catch {
-                    err => {
-                        std.sys.Stdio.eprintln("gantry.storage.serve: failed to look up blob $key: $err")
-                        return .Some(http.Response.text(500u16, "Internal Server Error"))
-                    }
-                }
-                let .Some(blob) = blob_opt else { return .None }
-                if !blob.is_image() {
-                    return .None
-                }
-                let src = try {
-                    s.read_bytes(blob)?
-                } catch {
-                    Error.Io(std.sys.IoError { kind: std.sys.IoKind.NotFound, .. }) => return .None
-                    err => {
-                        std.sys.Stdio.eprintln("gantry.storage.serve: failed to read blob $key: $err")
-                        return .Some(http.Response.text(500u16, "Internal Server Error"))
-                    }
-                }
-                try {
-                    s.images.get_or_make_variant(key, src, width, .Some(fmt))?
-                } catch {
-                    err => {
-                        std.sys.Stdio.eprintln("gantry.storage.serve: failed to build variant for $key: $err")
-                        return .Some(http.Response.text(500u16, "Internal Server Error"))
-                    }
-                }
-            }
-        }
-        return .Some(
-            http.Response.bytes(200u16, move bytes)
-                .with_content_type(fmt.content_type())
-                .with_header("ETag", etag)
-                .with_header("Cache-Control", cc),
-        )
+    if s.serve_ready(req, request_path) is .Some(ready) {
+        return .Some(ready)
+    }
+    if gantry.images.parse_variant_request(request_path, clean_pre) is .Some((key, width, fmt)) {
+        return s.build_variant(key, width, fmt)
     }
 
     let key = request_path[clean_pre.len()..request_path.len()].clone()
@@ -501,6 +531,38 @@ pub fn Store.serve(s: Store, req: http.Request, request_path: str) -> Option<htt
             .with_header("Content-Disposition", "attachment; filename=\"$safe_name\"")
             .with_header("X-Content-Type-Options", "nosniff"),
     )
+}
+
+priv fn Store.build_variant(
+    s: Store,
+    key: str,
+    width: u32,
+    fmt: gantry.images.Format,
+) -> Option<http.Response> needs { sql.Db, std.sys.Fs, std.sys.Stdio, gantry.native.Native } {
+    try {
+        let .Some(blob) = s.find_by_key(key)? else { return .None }
+        if !blob.is_image() || !gantry.images.widths_for(blob.width, s.images.widths).contains(width) {
+            return .None
+        }
+        let src = s.read_bytes(blob)?
+        let bytes = try {
+            s.images.get_or_make_variant(key, src, width, .Some(fmt))?
+        } catch {
+            gantry.images.Error.Io(e) => fail Error.Io(e),
+            e => fail Error.Image(e),
+        }
+        .Some(variant_response(key, width, fmt, move bytes))
+    } catch {
+        Error.Io(std.sys.IoError { kind: std.sys.IoKind.NotFound, .. }) => .None,
+        Error.Image(e) => {
+            std.sys.Stdio.eprintln("gantry.storage.serve: picture $key can't be read: $e")
+            .None
+        }
+        err => {
+            std.sys.Stdio.eprintln("gantry.storage.serve: failed to build a copy of $key: $err")
+            .Some(http.Response.text(500u16, "Internal Server Error"))
+        }
+    }
 }
 
 priv fn sanitize_filename(name: str) -> str {

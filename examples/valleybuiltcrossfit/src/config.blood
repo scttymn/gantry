@@ -26,7 +26,7 @@ pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } fails { std.sys
     let gantry_env = env_or("GANTRY_ENV", "production")
     let dev_mode = gantry_env == "development"
     let data_dir = env_or("DATA_DIR", if dev_mode { ".gantry/data" } else { "/data" })
-    let db_path = env_or("DATABASE_PATH", std.path.join(data_dir, "valleybuiltcrossfit.sqlite3"))
+    let db_path = env_or("DATABASE_PATH", database_file(std.sys.Env.var("DATABASE_URL") ?? "", data_dir))
     let raw_secret = std.sys.Env.var("SECRET_KEY") ?? ""
     let secret_key = raw_secret.trim()
     let assets_dir = env_or("ASSETS_DIR", if std.sys.Fs.exists("assets")? { "assets" } else { "/assets" })
@@ -48,6 +48,11 @@ pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } fails { std.sys
         dev_reload: dev_mode && (std.sys.Env.var("GANTRY_DEV_RELOAD") ?? "true") != "false",
         dev_warnings: dev_mode && (std.sys.Env.var("GANTRY_DEV_WARNINGS") ?? "true") != "false",
     }
+}
+
+pub fn database_file(url: str, data_dir: str) -> str {
+    let t = url.trim()
+    if t.starts_with("sqlite://") { t["sqlite://".len()..t.len()].clone() } else { std.path.join(data_dir, "production.sqlite3") }
 }
 
 pub fn Config.is_dev(c: Config) -> bool {

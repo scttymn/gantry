@@ -1070,6 +1070,25 @@ priv fn push_day_classes(mut b: html.Buffer, day: ScheduleDay, now_secs: i64) {
     }
 }
 
+pub fn render_schedule_loading(s: Site) -> html.Html {
+    html.build { mut b =>
+        b.open("div", [("id", "schedule_frame"), ("data-schedule", ""), ("hx-get", "/schedule?week=0"), ("hx-trigger", "load"), ("hx-swap", "outerHTML")])
+        open_styled(mut b, "div", [("class", "wrap stack")], "gap:28px") { mut b =>
+            b.open("div", [("class", "schedule-head")])
+            b.open("div", [("class", "section-head")])
+            b.element("span", [("class", "eyebrow")], "Book a class")
+            b.element("h2", [("class", "section-title")], "Class schedule")
+            b.element("p", [("class", "lede")], s.schedule_intro.clone())
+            b.close("div")
+            b.close("div")
+            b.open("p", [("class", "schedule-loading")])
+            b.element("a", [("href", "/schedule?week=0")], "Loading this week's classes…")
+            b.close("p")
+        }
+        b.close("div")
+    }
+}
+
 pub fn render_schedule_fragment(
     s: Site,
     week: ScheduleWeek,
@@ -1350,7 +1369,7 @@ pub fn render_home_page(
     pp: PushPressConfig,
     origin: str,
     now_secs: i64,
-) -> html.Html needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client } fails { gantry.db.Error, gantry.storage.Error } {
+) -> html.Html needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { gantry.db.Error, gantry.storage.Error } {
     let s = get_or_create_site()?
     let pillars = list_pillars()?
     let services = list_services()?
@@ -1360,7 +1379,7 @@ pub fn render_home_page(
     let faqs = list_faqs()?
     let posts = list_instagram_posts()?
     let photos = load_page_photos(store, s)?
-    let week = load_schedule_week(pp, now_secs, 0, schedule_settings_of(s), false)?
+    let week = stored_schedule_week(pp, now_secs, 0, schedule_settings_of(s))?
     let year = chicago_today(now_secs).year
     let links = home_links()
     let page = page_meta_for(assets, s, origin, "/")
@@ -1375,7 +1394,13 @@ pub fn render_home_page(
         push_services(mut b, s, services, photos, false, links)
         push_steps(mut b, s, steps, links)
         b.open("section", [("id", "schedule"), ("class", "band")])
-        b.html(render_schedule_fragment(s, week, 0, now_secs, false))
+        match week {
+            .Some(w) => b.html(render_schedule_fragment(s, w, 0, now_secs, false)),
+            .None => {
+                let _ = queue_schedule_refresh(ScheduleRefresh { only_cold: true })
+                b.html(render_schedule_loading(s))
+            }
+        }
         b.close("section")
         push_dropin(mut b, s, links)
         push_membership(mut b, s, options, false, links)
@@ -1653,14 +1678,16 @@ pub fn render_area_page(
     render_landing_shell(assets, page, s, chicago_today(now_secs).year, links, move inner)
 }
 
-pub fn parse_week_offset(raw: Option<str>) -> i64 fails { gantry.web.Error } {
-    let .Some(s) = raw else { return 0 }
-    let t = s.trim()
-    if t.is_empty() { return 0 }
+pub fn parse_week_offset(raw: Option<str>) -> i64 {
+    let t = (raw ?? "").trim()
+    let end: u64 = 0u64
+    if !t.is_empty() && (t.byte(0) == '-' || t.byte(0) == '+') { end = 1u64 }
+    while end < t.len() && t.byte(end) >= '0' && t.byte(end) <= '9' { end += 1u64 }
+    let digits = if t.starts_with("+") { t[1..end] } else { t[0..end] }
     let n = try {
-        std.num.parse_i64(t)?
+        std.num.parse_i64(digits)?
     } catch {
-        std.Malformed { .. } | std.Overflow { .. } => fail gantry.web.Error.BadRequest { message: "invalid week parameter" },
+        std.Malformed { .. } | std.Overflow { .. } => 0,
     }
     std.num.clamp<i64>(n, 0, SCHEDULE_MAX_OFFSET)
 }
@@ -1671,10 +1698,11 @@ pub fn render_schedule_page(
     origin: str,
     now_secs: i64,
     week_param: Option<str>,
-) -> (html.Html, bool) needs { sql.Db, std.sys.Clock, std.sys.Stdio, http.Client } fails { gantry.web.Error, gantry.db.Error } {
+) -> (html.Html, bool) needs { sql.Db, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { gantry.web.Error, gantry.db.Error } {
     let s = get_or_create_site()?
-    let offset = parse_week_offset(week_param)?
-    let week = load_schedule_week(pp, now_secs, offset, schedule_settings_of(s), true)?
+    let offset = parse_week_offset(week_param)
+    let week = load_schedule_week(pp, now_secs, offset, schedule_settings_of(s))?
+    prefetch_schedule(pp, now_secs, offset, schedule_settings_of(s))?
     let has_week_q = week_param.is_some()
     let page = page_meta_for(assets, s, origin, "/schedule")
     page.title = "Class schedule — Valley Built CrossFit"

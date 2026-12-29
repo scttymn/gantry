@@ -199,7 +199,7 @@ pub fn bump_version_logged(action: str) needs { sql.Db, std.sys.Stdio } {
 
 pub fn migrate_all() needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { gantry.db.Error, gantry.auth.Error } {
     let _ = gantry.db.migrate(gantry.auth.migrations(), "gantry_auth_migrations")?
-    let _ = gantry.db.migrate(gantry.jobs.migrations(), "gantry_blood_jobs_migrations")?
+    let _ = gantry.jobs.migrate("gantry_blood_jobs_migrations")?
     let _ = gantry.db.migrate(gantry.storage.migrations(), "gantry_storage_migrations")?
     let _ = gantry.db.migrate(app_migrations(), "vbc_app_migrations")?
     let _ = gantry.auth.migrate_legacy_identities()?

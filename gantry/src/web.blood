@@ -2050,6 +2050,35 @@ pub fn Router.register_http_routes(_rt: Router, mut b: http.RouterBuilder) fails
     b.add(http.Method.Options, "/*rest", 6u32)?
 }
 
+priv const ROUTE_WORKER: u32 = 10_000u32
+
+pub fn Router.register_worker_routes(rt: Router, mut b: http.RouterBuilder, slow_gets: [str] = []) fails { http.RouteConflict } {
+    let plan = http.BodyPlan.Worker { max_bytes: .Some(rt.limits.data) }
+    let id = ROUTE_WORKER
+    for method in [http.Method.Post, http.Method.Put, http.Method.Patch, http.Method.Delete] {
+        b.add_with_plan(method, "/*rest", id, plan)?
+        id += 1u32
+    }
+    for path in slow_gets {
+        b.add_with_plan(http.Method.Get, path, id, http.BodyPlan.Worker { max_bytes: .Some(0u64) })?
+        id += 1u32
+    }
+    if rt.dev_reload.is_some() {
+        b.add_stream(http.Method.Get, RELOAD_EVENTS_PATH, ROUTE_DEV_RELOAD)?
+    }
+    b.add_with_plan(http.Method.Get, "/*rest", 1u32, http.BodyPlan.Discard)?
+    b.add_with_plan(http.Method.Options, "/*rest", 6u32, http.BodyPlan.Discard)?
+}
+
+pub fn Router.check_body(rt: Router, req: http.Request, may_upload: () -> bool from { may_upload }) -> http.ExchangeHeadVerdict {
+    if req.method() is .Get | .Head | .Options { return .Proceed }
+    let chunked = req.header("Transfer-Encoding").is_some()
+    let size = std.num.parse_u64((req.header("Content-Length") ?? "0").trim()) ?? 0u64
+    if !chunked && size <= rt.limits.form { return .Proceed }
+    if size <= rt.limits.data && may_upload() { return .Proceed }
+    .Reply(http.Response.text(413u16, "Request body too large").with_header("Connection", "close"))
+}
+
 pub fn Router.register_exchange_routes(rt: Router, mut b: http.RouterBuilder, stream_paths: [str] = []) fails { http.RouteConflict } {
     let next_id: u32 = 100u32
     for sp in stream_paths {

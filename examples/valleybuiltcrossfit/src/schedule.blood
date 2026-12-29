@@ -1,0 +1,833 @@
+namespace valleybuiltcrossfit
+
+pub const SCHEDULE_HORIZON_WEEKS: i64 = 8
+pub const SCHEDULE_NEAR_WEEKS: i64 = 3
+pub const SCHEDULE_MAX_OFFSET: i64 = 52
+pub const SCHEDULE_CACHE_TTL_SECS: i64 = 3_600
+pub const SCHEDULE_REFRESH_RETRY_SECS: i64 = 300
+pub const SCHEDULE_PREFETCH_WEEKS: i64 = 3
+pub const SCHEDULE_IMMINENT_SECS: i64 = 3_600
+pub const SCHEDULE_MAX_PENDING: i64 = 16
+pub const SCHEDULE_PAGE_WAIT_MS: u64 = 10_000u64
+
+priv const SCHEDULE_THREADS: u64 = 6u64
+priv const PUSHPRESS_PAGE: u64 = 100u64
+priv const PUSHPRESS_ATTEMPTS: u64 = 4u64
+priv const PUSHPRESS_MAX_WAIT_MS: i64 = 5_000
+priv const PUSHPRESS_MAX_COOLDOWN_MS: i64 = 600_000
+priv const COACH_KEEP_SECS: i64 = 86_400
+
+@derive(Eq, Show)
+pub struct ScheduleSettings {
+    pub capacity: Option<i64>
+    pub uncapped: str
+    pub subdomain: str
+}
+
+pub fn schedule_settings_of(s: Site) -> ScheduleSettings {
+    ScheduleSettings {
+        capacity: s.class_capacity,
+        uncapped: s.uncapped_class_types.clone(),
+        subdomain: s.pushpress_subdomain.clone(),
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Slot {
+    pub id: str = ""
+    pub name: str = ""
+    pub starts_at: i64 = 0
+    pub ends_at: i64 = 0
+    pub coach: str = ""
+    pub reserved: i64 = 0
+    pub count_unknown: bool = false
+    pub capacity: Option<i64> = .None
+    pub register_url: str = ""
+}
+
+pub fn Slot.open_spots(s: Slot) -> Option<i64> {
+    if s.count_unknown {
+        return .None
+    }
+    let .Some(cap) = s.capacity else { return .None }
+    .Some(std.num.max<i64>(cap - s.reserved, 0))
+}
+
+pub fn Slot.bookable(s: Slot, now_secs: i64) -> bool {
+    s.ends_at > now_secs
+}
+
+pub fn Slot.is_full(s: Slot) -> bool {
+    match s.open_spots() {
+        .Some(0) => true,
+        _ => false,
+    }
+}
+
+pub struct ScheduleDay {
+    pub date: std.time.Date
+    pub classes: Vec<Slot>
+    pub wods: Vec<Wod>
+}
+
+pub fn ScheduleDay.is_rest(d: ScheduleDay) -> bool {
+    d.classes.is_empty()
+}
+
+pub struct ScheduleWeek {
+    pub start: std.time.Date
+    pub days: Vec<ScheduleDay>
+    pub error: str
+}
+
+pub fn week_start_date(now_secs: i64, offset: i64) -> std.time.Date {
+    let today = chicago_today(now_secs)
+    let wd = weekday_sunday_index(std.time.weekday(today))
+    let sunday = std.time.add_days(today, -wd)
+    let clamped = std.num.clamp<i64>(offset, 0, SCHEDULE_MAX_OFFSET)
+    std.time.add_days(sunday, 7 * clamped)
+}
+
+pub fn schedule_week_key(start: std.time.Date, set: ScheduleSettings) -> str {
+    let cap_str = match set.capacity {
+        .Some(n) => "$n",
+        .None => "nil",
+    }
+    "${std.time.format_date(start)}|$cap_str|${set.uncapped}|${set.subdomain}"
+}
+
+pub fn active_reservation_status(status: str) -> bool {
+    match std.text.ascii_lower_str(status.trim()) {
+        "reserved" | "checked-in" | "checked_in" | "attended" => true,
+        _ => false,
+    }
+}
+
+@derive(std.Json)
+priv struct PpClass {
+    id: str = ""
+    title: Option<str> = .None
+    classTypeName: Option<str> = .None
+    coachUuid: Option<str> = .None
+    start: i64 = 0
+    end: i64 = 0
+}
+
+@derive(std.Json)
+priv struct PpClassData {
+    resultArray: Option<Vec<PpClass>> = .None
+}
+
+@derive(std.Json)
+priv struct PpClassPage {
+    data: PpClassData = PpClassData {}
+}
+
+@derive(std.Json)
+priv struct PpReservation {
+    status: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct PpResData {
+    resultArray: Option<Vec<PpReservation>> = .None
+}
+
+@derive(std.Json)
+priv struct PpResPage {
+    data: PpResData = PpResData {}
+}
+
+@derive(std.Json)
+priv struct PpCustomerName {
+    first: Option<str> = .None
+    last: Option<str> = .None
+    nickname: Option<str> = .None
+}
+
+@derive(std.Json)
+priv struct PpCustomer {
+    name: PpCustomerName = PpCustomerName {}
+}
+
+@derive(Eq, Show)
+pub struct ServiceError {
+    pub message: str
+    pub rate_limited: bool = false
+}
+
+priv fn svc_err(message: str) -> ServiceError {
+    ServiceError { message: message.clone() }
+}
+
+pub struct PushPressConfig {
+    pub api_key: str
+    pub base_url: str = "https://api.pushpress.com/v3"
+}
+
+pub shareable service PushPressMemory {
+    fn quiet_until_ms() -> i64
+    fn stay_quiet_until(ms: i64) -> i64
+    fn coach(id: str, now_secs: i64) -> Option<str>
+    fn keep_coach(id: str, name: str, until_secs: i64)
+}
+
+priv struct PushPressNotes {
+    quiet_until_ms: i64 = 0
+    coaches: Map<str, (str, i64)>
+}
+
+priv fn new_notes() -> std.sync.Mutex<PushPressNotes> {
+    std.sync.Mutex.new(PushPressNotes { coaches: Map.new<str, (str, i64)>() })
+}
+
+priv fn drop_notes(move m: std.sync.Mutex<PushPressNotes>) {
+    let _ = std.sync.Mutex.into_inner(move m)
+}
+
+pub layer PushPressNotebook: PushPressMemory {
+    let notes: std.sync.Mutex<PushPressNotes> = new_notes()
+    defer drop_notes(move notes)
+
+    fn quiet_until_ms() -> i64 { notes.with { mut n => n.quiet_until_ms } }
+    fn stay_quiet_until(ms: i64) -> i64 {
+        notes.with { mut n =>
+            if ms > n.quiet_until_ms { n.quiet_until_ms = ms }
+            n.quiet_until_ms
+        }
+    }
+    fn coach(id: str, now_secs: i64) -> Option<str> {
+        notes.with { mut n =>
+            match n.coaches.lookup(id) {
+                .Some((name, until)) => if now_secs < until { .Some(name) } else { .None },
+                .None => .None,
+            }
+        }
+    }
+    fn keep_coach(id: str, name: str, until_secs: i64) {
+        notes.with { mut n => n.coaches.insert(id.clone(), (name.clone(), until_secs)) }
+    }
+}
+
+priv fn wall_ms() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000
+}
+
+pub fn pause(ms: i64) -> bool needs { std.tasks.Tasks } {
+    try {
+        std.tasks.sleep(std.time.millis(ms))?
+        true
+    } catch {
+        std.tasks.Cancelled { .. } => false,
+    }
+}
+
+priv fn retry_after_ms(resp: http.ClientResponse, attempt: u64) -> i64 {
+    let backoff: i64 = 1_000
+    for _ in 0u64..attempt { backoff *= 2 }
+    let asked = match resp.retry_after_secs() {
+        .Some(secs) => std.num.min<u64>(secs, 86_400u64).to_i64() * 1_000,
+        .None => backoff,
+    }
+    std.num.clamp<i64>(asked, 1_000, PUSHPRESS_MAX_COOLDOWN_MS)
+}
+
+priv fn short_text(resp: http.ClientResponse) -> str {
+    let end = std.num.min<u64>(resp.body.len(), 200u64)
+    std.text.from_utf8_slice(resp.body[0..end]) ?? "(unreadable answer)"
+}
+
+priv fn pushpress_get(
+    cfg: PushPressConfig,
+    path: str,
+) -> str needs { http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, PushPressMemory } fails { ServiceError } {
+    if cfg.api_key.is_empty() {
+        fail svc_err("PushPress API key is not configured")
+    }
+    let name = path.split("?")[0].clone()
+    let base = if cfg.base_url.is_empty() { "https://api.pushpress.com/v3" } else { cfg.base_url.clone() }
+    for attempt in 0u64..PUSHPRESS_ATTEMPTS {
+        let left = PushPressMemory.quiet_until_ms() - wall_ms()
+        if left > PUSHPRESS_MAX_WAIT_MS {
+            fail ServiceError { message: "PushPress $name rate limited (retry after ${left / 1_000}s)", rate_limited: true }
+        }
+        if left > 0 && !pause(left) { fail svc_err("stopped") }
+        let req = try {
+            http.ClientRequest.get("$base$path")
+                .with_timeout(http.ClientTimeout { connect_ms: 10_000u64, headers_ms: 20_000u64, total_ms: 20_000u64, idle_ms: 20_000u64 })
+                .with_header("API-KEY", cfg.api_key)?
+                .with_header("Accept", "application/json")?
+        } catch {
+            hdr_err => fail svc_err("PushPress invalid header: $hdr_err"),
+        }
+        let resp = try { http.Client.execute(req)? } catch { e => fail svc_err("PushPress $name: ${e.describe()}") }
+        if resp.status == 429u16 {
+            let wait = PushPressMemory.stay_quiet_until(wall_ms() + retry_after_ms(resp, attempt)) - wall_ms()
+            if attempt + 1u64 >= PUSHPRESS_ATTEMPTS || wait > PUSHPRESS_MAX_WAIT_MS {
+                fail ServiceError { message: "PushPress $name returned 429: ${short_text(resp)}", rate_limited: true }
+            }
+            std.sys.Stdio.eprintln("vbc: PushPress $name rate limited; waiting $wait ms")
+            continue
+        }
+        if resp.status < 200u16 || resp.status > 299u16 {
+            fail svc_err("PushPress $name returned ${resp.status}: ${short_text(resp)}")
+        }
+        return try { resp.text()? } catch { e => fail svc_err("PushPress $name: ${e.describe()}") }
+    }
+    fail ServiceError { message: "PushPress $name rate limited", rate_limited: true }
+}
+
+priv fn is_uncapped(uncapped_csv: str, class_type: str) -> bool {
+    let want = std.text.ascii_lower_str(class_type.trim())
+    if want.is_empty() {
+        return false
+    }
+    for part in uncapped_csv.split(",") {
+        if std.text.ascii_lower_str(part.trim()) == want {
+            return true
+        }
+    }
+    false
+}
+
+priv fn format_coach_name(c: PpCustomer) -> str {
+    let nickname = (c.name.nickname ?? "").trim()
+    let first = if nickname.is_empty() { (c.name.first ?? "").trim() } else { nickname }
+    "$first ${(c.name.last ?? "").trim()}".trim()
+}
+
+priv fn fetch_classes(
+    pp: PushPressConfig,
+    from_unix: i64,
+    to_unix: i64,
+) -> Vec<PpClass> needs { http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, PushPressMemory } fails { ServiceError } {
+    let out: Vec<PpClass> = []
+    let page: i64 = 1
+    while true {
+        let body = pushpress_get(pp, "/classes?startsAfter=${from_unix - 1}&order=ascending&limit=$PUSHPRESS_PAGE&page=$page")?
+        let parsed = try { std.json.decode<PpClassPage>(body)? } catch { bad => fail svc_err("PushPress /classes: invalid JSON: $bad") }
+        let batch = parsed.data.resultArray ?? []
+        for c in batch {
+            if c.start >= from_unix && c.start < to_unix { out.push(c.clone()) }
+        }
+        if batch.len() < PUSHPRESS_PAGE || batch[batch.len() - 1].start >= to_unix { break }
+        page += 1
+    }
+    out
+}
+
+priv fn count_reservations(
+    pp: PushPressConfig,
+    class_id: str,
+) -> i64 needs { http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, PushPressMemory } fails { ServiceError } {
+    let active: i64 = 0
+    let page: i64 = 1
+    while true {
+        let body = pushpress_get(pp, "/reservations?calendarItemId=${url_encode_component(class_id)}&limit=$PUSHPRESS_PAGE&page=$page")?
+        let parsed = try { std.json.decode<PpResPage>(body)? } catch { bad => fail svc_err("PushPress /reservations: invalid JSON: $bad") }
+        let batch = parsed.data.resultArray ?? []
+        for r in batch {
+            if active_reservation_status(r.status ?? "") { active += 1 }
+        }
+        if batch.len() < PUSHPRESS_PAGE { break }
+        page += 1
+    }
+    active
+}
+
+priv struct ReservationCounts {
+    counts: Map<str, i64>
+    failures: Vec<(str, str)>
+    rate_limited: Option<ServiceError>
+}
+
+priv fn reservation_counts(
+    pp: PushPressConfig,
+    class_ids: Vec<str>,
+) -> ReservationCounts needs { http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, PushPressMemory } {
+    let limited = std.sync.WaitFlag.new()
+    let answers: Vec<Option<Result<i64, ServiceError>>> = std.tasks.for_n_bounded(class_ids.len(), SCHEDULE_THREADS, |i| {
+        if limited.is_set() { return .None }
+        let got: Result<i64, ServiceError> = try { count_reservations(pp, class_ids[i])? }
+        if got is .Err(e) && e.rate_limited { limited.notify_all() }
+        .Some(got)
+    })
+    std.sync.WaitFlag.close(move limited)
+    let out = ReservationCounts { counts: Map.new<str, i64>(), failures: [], rate_limited: .None }
+    for i in 0u64..answers.len() {
+        match answers[i] {
+            .Some(.Ok(n)) => out.counts.insert(class_ids[i].clone(), n),
+            .Some(.Err(e)) => {
+                if e.rate_limited {
+                    out.rate_limited = .Some(e.clone())
+                } else {
+                    out.failures.push((class_ids[i].clone(), e.message.clone()))
+                }
+            }
+            .None => {}
+        }
+    }
+    out
+}
+
+priv fn coach_name(
+    pp: PushPressConfig,
+    coach_id: str,
+    now_secs: i64,
+) -> Option<str> needs { http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, PushPressMemory } {
+    if PushPressMemory.coach(coach_id, now_secs) is .Some(name) { return .Some(name) }
+    try {
+        let body = pushpress_get(pp, "/customers/${url_encode_component(coach_id)}")?
+        let customer = try { std.json.decode<PpCustomer>(body)? } catch { bad => fail svc_err("PushPress /customers: invalid JSON: $bad") }
+        let name = format_coach_name(customer)
+        PushPressMemory.keep_coach(coach_id, name, now_secs + COACH_KEEP_SECS)
+        .Some(name)
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("vbc: PushPress coach $coach_id: ${err.message}")
+            .None
+        }
+    }
+}
+
+priv struct StoredWeek {
+    key: str
+    week_start: str
+    slots: Vec<Slot>
+    fetched_at: i64
+}
+
+priv fn stored_weeks(last_key: str) -> Vec<StoredWeek> needs { sql.Db, std.sys.Stdio } fails { gantry.db.Error } {
+    let rows = gantry.db.query_rows("SELECT key, week_start, slots, fetched_at FROM cached_schedule_weeks ORDER BY fetched_at, key = $1", [sql.Val.Text(last_key.clone())])?
+    let out: Vec<StoredWeek> = []
+    for rec in rows.items {
+        let key = gantry.db.val_str(rec.vals[0])
+        match decode_cached_slots(gantry.db.val_str(rec.vals[2])) {
+            .Some(slots) => out.push(StoredWeek {
+                key,
+                week_start: gantry.db.val_str(rec.vals[1]),
+                slots,
+                fetched_at: parse_db_timestamp_secs(rec.vals[3]) ?? 0,
+            }),
+            .None => std.sys.Stdio.eprintln("vbc: stored schedule week $key can't be read"),
+        }
+    }
+    out
+}
+
+priv fn stored_week(key: str) -> Option<StoredWeek> needs { sql.Db, std.sys.Stdio } fails { gantry.db.Error } {
+    let rows = gantry.db.query_rows("SELECT week_start, slots, fetched_at FROM cached_schedule_weeks WHERE key = $1 LIMIT 1", [sql.Val.Text(key.clone())])?
+    if rows.items.is_empty() { return .None }
+    let rec = rows.items[0]
+    let .Some(slots) = decode_cached_slots(gantry.db.val_str(rec.vals[1])) else {
+        std.sys.Stdio.eprintln("vbc: stored schedule week $key can't be read")
+        return .None
+    }
+    .Some(StoredWeek {
+        key: key.clone(),
+        week_start: gantry.db.val_str(rec.vals[0]),
+        slots,
+        fetched_at: parse_db_timestamp_secs(rec.vals[2]) ?? 0,
+    })
+}
+
+priv fn known_slots(key: str) -> Map<str, Slot> needs { sql.Db, std.sys.Stdio } fails { gantry.db.Error } {
+    let out = Map.new<str, Slot>()
+    for w in stored_weeks(key)? {
+        for sl in w.slots {
+            if !sl.count_unknown { out.insert(sl.id.clone(), sl.clone()) }
+        }
+    }
+    out
+}
+
+priv fn build_slots(
+    pp: PushPressConfig,
+    now_secs: i64,
+    classes: Vec<PpClass>,
+    set: ScheduleSettings,
+    known: Map<str, Slot>,
+) -> (Vec<Slot>, Option<ServiceError>) needs { http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, PushPressMemory } fails { ServiceError } {
+    let seen = Set.new<str>()
+    let ids: Vec<str> = []
+    for c in classes {
+        if seen.insert(c.id.clone()) { ids.push(c.id.clone()) }
+    }
+    let got = reservation_counts(pp, ids)
+    if !ids.is_empty() && got.counts.len() == 0 {
+        if got.rate_limited is .Some(e) { fail e }
+        fail svc_err(got.failures[0].1)
+    }
+    for f in got.failures {
+        let then = if known.contains(f.0) { "keeping the count it had" } else { "count unknown" }
+        std.sys.Stdio.eprintln("vbc: PushPress reservations for class ${f.0}, $then: ${f.1}")
+    }
+    let slots: Vec<Slot> = []
+    for c in classes {
+        let before = known.lookup(c.id)
+        let class_type = c.classTypeName ?? ""
+        let title = (c.title ?? "").trim()
+        let coach_id = (c.coachUuid ?? "").trim()
+        let coach = if coach_id.is_empty() {
+            ""
+        } else {
+            match coach_name(pp, coach_id, now_secs) {
+                .Some(name) => name,
+                .None => match before { .Some(b) => b.coach.clone(), .None => "" },
+            }
+        }
+        let count: Option<i64> = match got.counts.lookup(c.id) {
+            .Some(n) => .Some(n),
+            .None => match before { .Some(b) => .Some(b.reserved), .None => .None },
+        }
+        slots.push(Slot {
+            id: c.id.clone(),
+            name: if title.is_empty() { class_type.trim() } else { title },
+            starts_at: c.start,
+            ends_at: c.end,
+            coach,
+            reserved: count ?? 0,
+            count_unknown: count.is_none(),
+            capacity: if is_uncapped(set.uncapped, class_type) { .None } else { set.capacity },
+            register_url: "https://${set.subdomain}.pushpress.com/landing/events/${c.id}",
+        })
+    }
+    sort_slots(mut slots)
+    (slots, got.rate_limited)
+}
+
+priv fn save_week(now_secs: i64, w: StoredWeek) -> bool needs { sql.Db, std.sys.Stdio } fails { gantry.db.Error } {
+    let changed = match stored_week(w.key)? {
+        .Some(old) => old.slots != w.slots,
+        .None => true,
+    }
+    save_cached_week(w.key, w.week_start, w.slots, w.fetched_at)?
+    let _ = gantry.db.exec("DELETE FROM cached_schedule_weeks WHERE week_start < $1", [sql.Val.Text(std.time.format_date(week_start_date(now_secs, 0)))])?
+    changed
+}
+
+priv fn db_problem(what: str, err: gantry.db.Error) -> ServiceError needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("vbc: could not $what: $err")
+    svc_err("could not $what")
+}
+
+pub fn refresh_schedule_weeks(
+    pp: PushPressConfig,
+    now_secs: i64,
+    starting: i64,
+    weeks: i64,
+    set: ScheduleSettings,
+) needs { sql.Db, http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, PushPressMemory } fails { ServiceError } {
+    let first = week_start_date(now_secs, starting)
+    let classes = fetch_classes(pp, chicago_midnight_unix(first), chicago_midnight_unix(std.time.add_days(first, 7 * weeks)))?
+    let changed = false
+    let problem: Option<ServiceError> = .None
+    for i in 0..weeks {
+        let start = std.time.add_days(first, 7 * i)
+        let from_unix = chicago_midnight_unix(start)
+        let to_unix = chicago_midnight_unix(std.time.add_days(start, 7))
+        let mine: Vec<PpClass> = []
+        for c in classes {
+            if c.start >= from_unix && c.start < to_unix { mine.push(c.clone()) }
+        }
+        let key = schedule_week_key(start, set)
+        let built: Result<Option<ServiceError>, ServiceError> = try {
+            let known = (try { known_slots(key)? } catch { e => fail db_problem("read the stored weeks", e) })
+            let (slots, limited) = build_slots(pp, now_secs, mine, set, known)?
+            let week = StoredWeek { key: key.clone(), week_start: std.time.format_date(start), slots, fetched_at: now_secs }
+            if (try { save_week(now_secs, week)? } catch { e => fail db_problem("save a week", e) }) { changed = true }
+            limited
+        }
+        match built {
+            .Ok(.None) => {}
+            .Ok(.Some(limited)) => {
+                if i + 1 < weeks { problem = .Some(limited) }
+                break
+            }
+            .Err(err) => {
+                problem = .Some(err)
+                break
+            }
+        }
+    }
+    if changed { bump_version_logged("refresh schedule") }
+    if problem is .Some(err) { fail err }
+}
+
+pub fn refresh_imminent_classes(
+    pp: PushPressConfig,
+    now_secs: i64,
+    set: ScheduleSettings,
+) needs { sql.Db, http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, PushPressMemory } fails { ServiceError } {
+    let weeks: Vec<StoredWeek> = []
+    let ids: Vec<str> = []
+    let seen = Set.new<str>()
+    for offset in 0i64..2i64 {
+        let start = week_start_date(now_secs, offset)
+        if chicago_midnight_unix(start) > now_secs + SCHEDULE_IMMINENT_SECS { continue }
+        let found = (try { stored_week(schedule_week_key(start, set))? } catch { e => fail db_problem("read a stored week", e) })
+        if found is .Some(w) {
+            for sl in w.slots {
+                if sl.bookable(now_secs) && sl.starts_at <= now_secs + SCHEDULE_IMMINENT_SECS && seen.insert(sl.id.clone()) {
+                    ids.push(sl.id.clone())
+                }
+            }
+            weeks.push(w)
+        }
+    }
+    if ids.is_empty() { return }
+    let got = reservation_counts(pp, ids)
+    if got.counts.len() == 0 {
+        if got.rate_limited is .Some(e) { fail e }
+        fail svc_err(got.failures[0].1)
+    }
+    for f in got.failures {
+        std.sys.Stdio.eprintln("vbc: PushPress reservations for class ${f.0}, count left as it was: ${f.1}")
+    }
+    let changed = false
+    for w in weeks {
+        let slots: Vec<Slot> = []
+        for sl in w.slots {
+            match got.counts.lookup(sl.id) {
+                .Some(n) => slots.push(Slot { reserved: n, count_unknown: false, ..sl.clone() }),
+                .None => slots.push(sl.clone()),
+            }
+        }
+        if slots != w.slots {
+            let week = StoredWeek { key: w.key.clone(), week_start: w.week_start.clone(), slots, fetched_at: w.fetched_at }
+            if (try { save_week(now_secs, week)? } catch { e => fail db_problem("save a week", e) }) { changed = true }
+        }
+    }
+    if changed { bump_version_logged("refresh near classes") }
+}
+
+pub fn periodic_weeks(now_secs: i64) -> i64 {
+    if (now_secs / 900) % 3 == 0 { SCHEDULE_HORIZON_WEEKS } else { SCHEDULE_NEAR_WEEKS }
+}
+
+pub fn imminent_turn(now_secs: i64) -> bool {
+    (now_secs / 60) % 15 != 0
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ScheduleRefresh {
+    pub starting: i64 = 0
+    pub weeks: i64 = 1
+    pub only_cold: bool = false
+    pub force: bool = false
+}
+
+pub fn queue_schedule_refresh(r: ScheduleRefresh, not_within_secs: i64 = 0) -> Option<i64> needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    let queue = if r.only_cold { VISITOR_QUEUE } else { SCHEDULE_QUEUE }
+    try {
+        gantry.jobs.enqueue_once(JOB_SCHEDULE_REFRESH, std.json.encode<ScheduleRefresh>(r), gantry.jobs.OnceOpts {
+            queue,
+            max_pending: SCHEDULE_MAX_PENDING,
+            not_within_secs,
+        })?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("vbc: could not queue a schedule refresh: $err")
+            .None
+        }
+    }
+}
+
+pub fn run_schedule_refresh(
+    pp: PushPressConfig,
+    now_secs: i64,
+    r: ScheduleRefresh,
+    set: ScheduleSettings,
+) needs { sql.Db, http.Client, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, PushPressMemory } fails { ServiceError } {
+    if !r.force {
+        let missing = false
+        for i in 0..r.weeks {
+            let key = schedule_week_key(week_start_date(now_secs, r.starting + i), set)
+            let fine = match (try { stored_week(key)? } catch { e => fail db_problem("read a stored week", e) }) {
+                .Some(w) => r.only_cold || !is_stale(w, now_secs),
+                .None => false,
+            }
+            if !fine { missing = true }
+        }
+        if !missing { return }
+    }
+    refresh_schedule_weeks(pp, now_secs, r.starting, r.weeks, set)?
+}
+
+priv fn is_stale(w: StoredWeek, now_secs: i64) -> bool {
+    now_secs - w.fetched_at >= SCHEDULE_CACHE_TTL_SECS
+}
+
+priv fn sort_slots(mut slots: Vec<Slot>) {
+    let i: u64 = 1u64
+    while i < slots.len() {
+        let j = i
+        while j > 0 && slots[j].starts_at < slots[j - 1].starts_at {
+            let tmp = slots[j].clone()
+            slots[j] = slots[j - 1].clone()
+            slots[j - 1] = move tmp
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+pub fn save_cached_week(key: str, week_start: str, slots: Vec<Slot>, fetched_at: i64) needs { sql.Db } fails { gantry.db.Error } {
+    let json = std.json.encode<Vec<Slot>>(slots)
+    let _ = gantry.db.exec(
+        "INSERT INTO cached_schedule_weeks (key, week_start, slots, fetched_at) VALUES ($1, $2, $3, $4) ON CONFLICT(key) DO UPDATE SET week_start = excluded.week_start, slots = excluded.slots, fetched_at = excluded.fetched_at",
+        [sql.Val.Text(key.clone()), sql.Val.Text(week_start.clone()), sql.Val.Text(json), sql.Val.Int(fetched_at)],
+    )?
+}
+
+@derive(std.Json)
+priv struct GoSlot {
+    ID: str = ""
+    Name: str = ""
+    StartsAt: str = ""
+    EndsAt: str = ""
+    Coach: str = ""
+    Reserved: i64 = 0
+    CountUnknown: bool = false
+    Capacity: Option<i64> = .None
+    RegisterURL: str = ""
+}
+
+pub fn decode_cached_slots(raw: str) -> Option<Vec<Slot>> {
+    if raw.contains("\"StartsAt\"") {
+        let go_opt: Option<Vec<GoSlot>> = try { .Some(std.json.decode<Vec<GoSlot>>(raw)?) } catch { std.json.Bad { .. } => .None }
+        let .Some(go_slots) = go_opt else { return .None }
+        let out: Vec<Slot> = []
+        for g in go_slots {
+            let s_ts = try { std.time.parse_rfc3339(g.StartsAt)?.ns / 1_000_000_000 } catch { std.Malformed { .. } => 0 }
+            let e_ts = try { std.time.parse_rfc3339(g.EndsAt)?.ns / 1_000_000_000 } catch { std.Malformed { .. } => 0 }
+            out.push(Slot {
+                id: g.ID.clone(),
+                name: g.Name.clone(),
+                starts_at: s_ts,
+                ends_at: e_ts,
+                coach: g.Coach.clone(),
+                reserved: g.Reserved,
+                count_unknown: g.CountUnknown,
+                capacity: g.Capacity,
+                register_url: g.RegisterURL.clone(),
+            })
+        }
+        return .Some(move out)
+    }
+    try { .Some(std.json.decode<Vec<Slot>>(raw)?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn stored_schedule_week(
+    pp: PushPressConfig,
+    now_secs: i64,
+    offset: i64,
+    set: ScheduleSettings,
+) -> Option<ScheduleWeek> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { gantry.db.Error } {
+    let start = week_start_date(now_secs, offset)
+    match stored_week(schedule_week_key(start, set))? {
+        .Some(w) => {
+            if is_stale(w, now_secs) && !pp.api_key.is_empty() {
+                let _ = queue_schedule_refresh(ScheduleRefresh { starting: offset }, SCHEDULE_REFRESH_RETRY_SECS)
+            }
+            .Some(week_with_slots(start, w.slots, "")?)
+        }
+        .None => if pp.api_key.is_empty() {
+            .Some(week_with_slots(start, [], "PushPress API key is not configured")?)
+        } else {
+            .None
+        },
+    }
+}
+
+pub fn load_schedule_week(
+    pp: PushPressConfig,
+    now_secs: i64,
+    offset: i64,
+    set: ScheduleSettings,
+    wait_ms: u64 = SCHEDULE_PAGE_WAIT_MS,
+) -> ScheduleWeek needs { sql.Db, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { gantry.db.Error } {
+    if stored_schedule_week(pp, now_secs, offset, set)? is .Some(week) { return week }
+    let start = week_start_date(now_secs, offset)
+    let .Some(job_id) = queue_schedule_refresh(ScheduleRefresh { starting: offset, only_cold: true }) else {
+        return week_with_slots(start, [], "too many visitors are waiting for a schedule")?
+    }
+    for _ in 0u64..(wait_ms / 50u64) {
+        let ended = job_ended(job_id)
+        if stored_week(schedule_week_key(start, set))? is .Some(w) {
+            return week_with_slots(start, w.slots, "")?
+        }
+        if ended is .Some(why) {
+            return week_with_slots(start, [], if why.is_empty() { "PushPress gave no classes" } else { why })?
+        }
+        if !pause(50) { break }
+    }
+    week_with_slots(start, [], "PushPress is taking too long")?
+}
+
+priv fn job_ended(id: i64) -> Option<str> needs { sql.Db, std.sys.Stdio } {
+    try {
+        match gantry.jobs.find_job(id)? {
+            .Some(job) => if job.state == "ready" || job.state == "claimed" { .None } else { .Some(job.error) },
+            .None => .Some(""),
+        }
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("vbc: could not look up a schedule refresh: $err")
+            .None
+        }
+    }
+}
+
+pub fn prefetch_schedule(
+    pp: PushPressConfig,
+    now_secs: i64,
+    offset: i64,
+    set: ScheduleSettings,
+) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { gantry.db.Error } {
+    if pp.api_key.is_empty() { return }
+    let first: i64 = -1
+    let last: i64 = -1
+    for o in (offset + 1)..(offset + SCHEDULE_PREFETCH_WEEKS + 1) {
+        if o > SCHEDULE_MAX_OFFSET { break }
+        let fresh = match stored_week(schedule_week_key(week_start_date(now_secs, o), set))? {
+            .Some(w) => !is_stale(w, now_secs),
+            .None => false,
+        }
+        if !fresh {
+            if first < 0 { first = o }
+            last = o
+        }
+    }
+    if first >= 0 {
+        let _ = queue_schedule_refresh(ScheduleRefresh { starting: first, weeks: last - first + 1 }, SCHEDULE_REFRESH_RETRY_SECS)
+    }
+}
+
+priv fn week_with_slots(
+    start: std.time.Date,
+    slots: Vec<Slot>,
+    error: str,
+) -> ScheduleWeek needs { sql.Db } fails { gantry.db.Error } {
+    let by_date = Map.new<str, Vec<Slot>>()
+    for sl in slots {
+        let d = std.time.format_date(chicago_datetime(sl.starts_at).date)
+        let cur = by_date.lookup(d) ?? []
+        cur.push(sl.clone())
+        by_date.insert(move d, move cur)
+    }
+    let last = std.time.add_days(start, 6)
+    let wods_map = list_wods_between(std.time.format_date(start), std.time.format_date(last))?
+    let days: Vec<ScheduleDay> = []
+    for i in 0..7 {
+        let date = std.time.add_days(start, i.to_i64())
+        let ds = std.time.format_date(date)
+        days.push(ScheduleDay {
+            date,
+            classes: by_date.lookup(ds) ?? [],
+            wods: wods_map.lookup(ds) ?? [],
+        })
+    }
+    ScheduleWeek { start, days, error: error.clone() }
+}
+

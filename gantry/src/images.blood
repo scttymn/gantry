@@ -52,24 +52,131 @@ pub enum Error {
 }
 
 @derive(Copy, Eq, Show)
+pub enum SourceFormat {
+    Heic
+    Known(image.Format)
+}
+
+@derive(Copy, Eq, Show)
 pub struct Dimensions {
     pub width: u32
     pub height: u32
-    pub format: image.Format
+    pub format: SourceFormat
 }
 
 pub fn Dimensions.content_type(d: Dimensions) -> str {
     match d.format {
-        .Png => "image/png",
-        .Jpeg => "image/jpeg",
-        .Gif => "image/gif",
-        .Webp => "image/webp",
-        .Bmp => "image/bmp",
-        .Qoi => "image/qoi",
-        .Ppm => "image/x-portable-pixmap",
-        .Tga => "image/x-tga",
-        .Tiff => "image/tiff",
+        .Heic => "image/heic",
+        .Known(.Png) => "image/png",
+        .Known(.Jpeg) => "image/jpeg",
+        .Known(.Gif) => "image/gif",
+        .Known(.Webp) => "image/webp",
+        .Known(.Bmp) => "image/bmp",
+        .Known(.Qoi) => "image/qoi",
+        .Known(.Ppm) => "image/x-portable-pixmap",
+        .Known(.Tga) => "image/x-tga",
+        .Known(.Tiff) => "image/tiff",
     }
+}
+
+pub fn is_heic(data: [u8]) -> bool {
+    if data.len() < 12u64 || data[4..8] != b"ftyp" {
+        return false
+    }
+    match std.text.from_utf8_slice(data[8..12]) ?? "" {
+        "heic" | "heix" | "heim" | "heis" | "hevc" | "hevx" | "mif1" | "msf1" => true,
+        _ => false,
+    }
+}
+
+priv fn u16_at(data: [u8], at: u64, big: bool) -> u64 {
+    let a = data[at].to_u64()
+    let b = data[at + 1u64].to_u64()
+    if big { a * 256u64 + b } else { b * 256u64 + a }
+}
+
+priv fn u32_at(data: [u8], at: u64, big: bool) -> u64 {
+    let a = u16_at(data, at, big)
+    let b = u16_at(data, at + 2u64, big)
+    if big { a * 65_536u64 + b } else { b * 65_536u64 + a }
+}
+
+pub fn orientation(data: [u8]) -> u64 {
+    if data.len() < 4u64 || data[0] != 0xFFu8 || data[1] != 0xD8u8 {
+        return 1u64
+    }
+    let pos: u64 = 2u64
+    while pos + 4u64 <= data.len() {
+        if data[pos] != 0xFFu8 {
+            return 1u64
+        }
+        let marker = data[pos + 1u64]
+        if marker == 0xDAu8 || marker == 0xD9u8 {
+            return 1u64
+        }
+        let size = u16_at(data, pos + 2u64, true)
+        let end = pos + 2u64 + size
+        if size < 2u64 || end > data.len() {
+            return 1u64
+        }
+        let segment = data[(pos + 4u64)..end]
+        if marker == 0xE1u8 && segment.len() > 14u64 && segment[0..6] == b"Exif\0\0" {
+            return tiff_orientation(segment[6..segment.len()])
+        }
+        pos = end
+    }
+    1u64
+}
+
+priv fn tiff_orientation(tiff: [u8]) -> u64 {
+    if tiff.len() < 8u64 || tiff[0] != tiff[1] || (tiff[0] != 'I' && tiff[0] != 'M') {
+        return 1u64
+    }
+    let big = tiff[0] == 'M'
+    let ifd = u32_at(tiff, 4u64, big)
+    if ifd + 2u64 > tiff.len() {
+        return 1u64
+    }
+    for i in 0u64..u16_at(tiff, ifd, big) {
+        let at = ifd + 2u64 + 12u64 * i
+        if at + 12u64 > tiff.len() {
+            return 1u64
+        }
+        if u16_at(tiff, at, big) == 0x0112u64 {
+            let o = u16_at(tiff, at + 8u64, big)
+            return if o >= 1u64 && o <= 8u64 { o } else { 1u64 }
+        }
+    }
+    1u64
+}
+
+priv fn upright(move img: image.Image, o: u64) -> image.Image {
+    if o <= 1u64 || o > 8u64 {
+        return img
+    }
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    let turned = o >= 5u64
+    let out_w = if turned { h } else { w }
+    let out_h = if turned { w } else { h }
+    let src = img.pixels.view_of()
+    let out = Vec.with_capacity_u8(src.len())
+    for y in 0u64..out_h {
+        for x in 0u64..out_w {
+            let (sx, sy) = match o {
+                2 => (w - 1u64 - x, y),
+                3 => (w - 1u64 - x, h - 1u64 - y),
+                4 => (x, h - 1u64 - y),
+                5 => (y, x),
+                6 => (y, h - 1u64 - x),
+                7 => (w - 1u64 - y, h - 1u64 - x),
+                _ => (w - 1u64 - y, x),
+            }
+            let at = (sy * w + sx) * 4u64
+            out.push_bytes(src[at..(at + 4u64)])
+        }
+    }
+    image.Image { w: out_w.to_u32(), h: out_h.to_u32(), pixels: move out }
 }
 
 pub fn standard_widths() -> Vec<u32> {
@@ -108,27 +215,83 @@ pub fn Pipeline.new(dir: str = "") -> Pipeline {
     Pipeline { dir: dir.clone() }
 }
 
-pub fn Pipeline.dimensions(p: Pipeline, data: [u8]) -> Dimensions fails { Error } {
-    let caps = image.Caps { max_pixels: p.max_pixels }
-    let .Some(hdr) = image.probe(data, caps) else {
-        let huge = image.Caps { max_pixels: 1_000_000_000u64 }
-        if image.probe(data, huge) is .Some(big) {
-            let pixels = big.w.to_u64() * big.h.to_u64()
-            if pixels > p.max_pixels {
-                fail Error.TooManyPixels { pixels, max: p.max_pixels }
-            }
-        }
+pub fn Pipeline.dimensions(p: Pipeline, data: [u8]) -> Dimensions needs { gantry.native.Native } fails { Error } {
+    let dims = source_dimensions(data)?
+    let pixels = dims.width.to_u64() * dims.height.to_u64()
+    if pixels == 0u64 {
         fail Error.UnsupportedImage
     }
-    let pixels = hdr.w.to_u64() * hdr.h.to_u64()
     if pixels > p.max_pixels {
         fail Error.TooManyPixels { pixels, max: p.max_pixels }
     }
-    Dimensions { width: hdr.w, height: hdr.h, format: hdr.format }
+    dims
+}
+
+priv fn source_dimensions(data: [u8]) -> Dimensions needs { gantry.native.Native } fails { Error } {
+    if is_heic(data) {
+        let .Some((width, height)) = gantry.native.Native.heif_size(data) else { fail Error.UnsupportedImage }
+        return Dimensions { width, height, format: SourceFormat.Heic }
+    }
+    let .Some(hdr) = image.probe(data, image.Caps { max_pixels: 1_000_000_000u64 }) else {
+        fail Error.UnsupportedImage
+    }
+    let turned = orientation(data) >= 5u64
+    Dimensions {
+        width: if turned { hdr.h } else { hdr.w },
+        height: if turned { hdr.w } else { hdr.h },
+        format: SourceFormat.Known(hdr.format),
+    }
+}
+
+priv fn Pipeline.decode(p: Pipeline, data: [u8]) -> image.Image needs { gantry.native.Native } fails { Error } {
+    let dims = p.dimensions(data)?
+    if dims.format is .Heic {
+        let px = try {
+            gantry.native.Native.heif_decode_rgba(data, p.max_pixels)?
+        } catch {
+            gantry.native.DecodeFailed {} => fail Error.DecodeFailed,
+        }
+        let gantry.native.Pixels { w, h, rgba } = move px
+        return image.Image { w, h, pixels: move rgba }
+    }
+    let raw = try {
+        image.decode(data, image.Caps { max_pixels: p.max_pixels })?
+    } catch {
+        image.Error.PixelLimit { w, h } => fail Error.TooManyPixels { pixels: w.to_u64() * h.to_u64(), max: p.max_pixels },
+        image.Error.Malformed | image.Error.Unsupported => fail Error.DecodeFailed,
+    }
+    upright(move raw, orientation(data))
+}
+
+priv fn height_for(img: view image.Image, width: u32) -> u32 {
+    let scaled = (img.h.to_u64() * width.to_u64() + (img.w.to_u64() / 2u64)) / img.w.to_u64()
+    if scaled == 0u64 { 1u32 } else { scaled.to_u32() }
+}
+
+priv fn Pipeline.shrink(p: Pipeline, img: view image.Image, width: u32) -> image.Image fails { Error } {
+    try {
+        image.resize_with_cap(img, width, height_for(img, width), p.max_pixels)?
+    } catch {
+        image.Error.PixelLimit { w, h } => fail Error.TooManyPixels { pixels: w.to_u64() * h.to_u64(), max: p.max_pixels },
+        image.Error.Malformed | image.Error.Unsupported => fail Error.EncodeFailed,
+    }
+}
+
+priv fn Pipeline.render(
+    p: Pipeline,
+    img: view image.Image,
+    target_width: u32,
+    fmt: Format,
+) -> Vec<u8> needs { gantry.native.Native } fails { Error } {
+    if target_width == 0u32 || target_width >= img.w {
+        return encode_image(img, fmt, p.quality, p.avif_quality, p.avif_speed)?
+    }
+    let small = p.shrink(img, target_width)?
+    encode_image(small, fmt, p.quality, p.avif_quality, p.avif_speed)?
 }
 
 priv fn encode_image(
-    img: image.Image,
+    img: view image.Image,
     fmt: Format,
     quality: u32,
     avif_quality: u32,
@@ -158,37 +321,8 @@ pub fn Pipeline.resize_bytes(
     target_width: u32,
     fmt: Option<Format> = .None,
 ) -> Vec<u8> needs { gantry.native.Native } fails { Error } {
-    let dims = p.dimensions(data)?
-    let caps = image.Caps { max_pixels: p.max_pixels }
-    let decoded = try {
-        image.decode(data, caps)?
-    } catch {
-        image.Error.PixelLimit { w, h } => fail Error.TooManyPixels { pixels: w.to_u64() * h.to_u64(), max: p.max_pixels },
-        image.Error.Malformed | image.Error.Unsupported => fail Error.DecodeFailed,
-    }
-    let out_fmt = fmt ?? p.format
-    let w = if target_width == 0u32 || target_width >= dims.width {
-        dims.width
-    } else {
-        target_width
-    }
-    let h = if w == dims.width {
-        dims.height
-    } else {
-        let scaled = (dims.height.to_u64() * w.to_u64() + (dims.width.to_u64() / 2u64)) / dims.width.to_u64()
-        if scaled == 0u64 { 1u32 } else { scaled.to_u32() }
-    }
-    let final_img = if w == dims.width && h == dims.height {
-        decoded
-    } else {
-        try {
-            image.resize_with_cap(decoded, w, h, p.max_pixels)?
-        } catch {
-            image.Error.PixelLimit { w: rw, h: rh } => fail Error.TooManyPixels { pixels: rw.to_u64() * rh.to_u64(), max: p.max_pixels },
-            image.Error.Malformed | image.Error.Unsupported => fail Error.EncodeFailed,
-        }
-    }
-    encode_image(final_img, out_fmt, p.quality, p.avif_quality, p.avif_speed)?
+    let img = p.decode(data)?
+    p.render(img, target_width, fmt ?? p.format)?
 }
 
 pub fn Pipeline.placeholder_data_uri(p: Pipeline, data: [u8]) -> str needs { gantry.native.Native } fails { Error } {
@@ -218,31 +352,18 @@ priv fn svg_uri_encode(raw: str) -> str {
     out.to_str() ?? ""
 }
 
-pub fn Pipeline.placeholder_svg_uri(p: Pipeline, data: [u8]) -> str fails { Error } {
-    let dims = p.dimensions(data)?
+pub fn Pipeline.placeholder_svg_uri(p: Pipeline, data: [u8]) -> str needs { gantry.native.Native } fails { Error } {
+    let img = p.decode(data)?
+    p.placeholder_of(img)?
+}
+
+priv fn Pipeline.placeholder_of(p: Pipeline, img: view image.Image) -> str fails { Error } {
     let pw = if p.placeholder_width == 0u32 { DEFAULT_PLACEHOLDER_WIDTH } else { p.placeholder_width }
-    let w = if pw >= dims.width { dims.width } else { pw }
-    let h_u64 = (dims.height.to_u64() * w.to_u64() + (dims.width.to_u64() / 2u64)) / dims.width.to_u64()
-    let h = if h_u64 == 0u64 { 1u32 } else { h_u64.to_u32() }
-    let caps = image.Caps { max_pixels: p.max_pixels }
-    let decoded = try {
-        image.decode(data, caps)?
-    } catch {
-        image.Error.PixelLimit { w: pw2, h: ph2 } => fail Error.TooManyPixels { pixels: pw2.to_u64() * ph2.to_u64(), max: p.max_pixels },
-        image.Error.Malformed | image.Error.Unsupported => fail Error.DecodeFailed,
-    }
-    let resized = if w == dims.width && h == dims.height {
-        decoded
-    } else {
-        try {
-            image.resize_with_cap(decoded, w, h, p.max_pixels)?
-        } catch {
-            image.Error.PixelLimit { w: rw, h: rh } => fail Error.TooManyPixels { pixels: rw.to_u64() * rh.to_u64(), max: p.max_pixels },
-            image.Error.Malformed | image.Error.Unsupported => fail Error.EncodeFailed,
-        }
-    }
+    let w = std.num.min<u32>(pw, img.w)
+    let h = height_for(img, w)
+    let shrunk = p.shrink(img, w)?
     let small = try {
-        image.jpeg_encode_420(resized, 55u32)?
+        image.jpeg_encode_420(shrunk, 55u32)?
     } catch {
         image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => fail Error.EncodeFailed,
     }
@@ -251,47 +372,42 @@ pub fn Pipeline.placeholder_svg_uri(p: Pipeline, data: [u8]) -> str fails { Erro
     "data:image/svg+xml,${svg_uri_encode(svg)}"
 }
 
-pub fn Pipeline.placeholder_cached(p: Pipeline, key: str, source_bytes: [u8]) -> str needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
-    if !p.dir.is_empty() {
-        let dir = std.path.join(p.dir, key)
-        let path = std.path.join(dir, "placeholder-svg.uri")
-        let exists = try {
-            std.sys.Fs.exists(path)?
-        } catch {
-            std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => false
-            err => {
-                std.sys.Stdio.eprintln("gantry.images.placeholder_cached: stat failed: $err")
-                false
-            }
-        }
-        if exists {
-            let cached_opt: Option<str> = try {
-                .Some(std.sys.Fs.read_text(path)?)
-            } catch {
-                std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .None
-                std.sys.IoError { path: io_p, kind: io_k } => {
-                    std.sys.Stdio.eprintln("gantry.images.placeholder_cached: cache read failed ($io_k: $io_p)")
-                    .None
-                }
-                Malformed { .. } => {
-                    std.sys.Stdio.eprintln("gantry.images.placeholder_cached: corrupt UTF-8 in cache for $key")
-                    .None
-                }
-            }
-            if cached_opt is .Some(cached) {
-                return cached
-            }
-        }
-        let uri = p.placeholder_svg_uri(source_bytes)?
-        try {
-            std.sys.Fs.make_dir_all(dir)?
-            std.sys.write_text(path, uri.clone())?
-        } catch {
-            err => std.sys.Stdio.eprintln("gantry.images.placeholder_cached: failed to cache placeholder for $key: $err")
-        }
-        return uri
+priv fn Pipeline.placeholder_path(p: Pipeline, key: str) -> str {
+    std.path.join(std.path.join(p.dir, key), "placeholder-svg.uri")
+}
+
+pub fn Pipeline.placeholder(p: Pipeline, key: str) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    if p.dir.is_empty() {
+        return ""
     }
-    p.placeholder_svg_uri(source_bytes)?
+    let made: Option<str> = try {
+        .Some(std.sys.Fs.read_text(p.placeholder_path(key))?)
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => .None,
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("gantry.images.placeholder: cache read failed ($kind: $path)")
+            .None
+        }
+        Malformed { .. } => {
+            std.sys.Stdio.eprintln("gantry.images.placeholder: corrupt UTF-8 in cache for $key")
+            .None
+        }
+    }
+    made ?? ""
+}
+
+pub fn write_atomically(path: str, data: Vec<u8>) needs { std.sys.Fs, gantry.native.Native } fails { std.sys.IoError } {
+    let salt = std.enc.hex_str(gantry.native.Native.random_bytes(8u64) ?? [])
+    let tmp = "$path.$salt.tmp"
+    try {
+        std.sys.Fs.write(tmp, data)?
+        std.sys.Fs.rename(tmp, path)?
+    } catch {
+        err => {
+            std.sys.Fs.remove(tmp) ?? ()
+            fail err
+        }
+    }
 }
 
 pub fn Pipeline.read_cached_variant(
@@ -380,45 +496,48 @@ pub fn Pipeline.forget(p: Pipeline, key: str) needs { std.sys.Fs, std.sys.Stdio 
     }
 }
 
+priv fn Pipeline.has(p: Pipeline, path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.exists(path)? } catch { e => fail Error.Io(e) }
+}
+
 pub fn Pipeline.prepare(
     p: Pipeline,
     key: str,
     data: [u8],
-) -> Vec<u32> needs { std.sys.Fs, gantry.native.Native } fails { Error } {
-    p.prepare_format(key, data, p.format)?
-}
-
-pub fn Pipeline.prepare_format(
-    p: Pipeline,
-    key: str,
-    data: [u8],
-    fmt: Format,
-) -> Vec<u32> needs { std.sys.Fs, gantry.native.Native } fails { Error } {
-    let dims = p.dimensions(data)?
-    let chosen = widths_for(dims.width, p.widths)
+    formats: [Format],
+) -> u64 needs { std.sys.Fs, gantry.native.Native } fails { Error } {
     if p.dir.is_empty() {
-        return chosen
+        return 0u64
     }
-    let dir = std.path.join(p.dir, key)
+    let dims = p.dimensions(data)?
+    let wanted: Vec<(u32, Format)> = []
+    for fmt in formats {
+        for w in widths_for(dims.width, p.widths) {
+            if !p.has(p.variant_path(key, w, .Some(fmt)))? {
+                wanted.push((w, fmt))
+            }
+        }
+    }
+    let ph_path = p.placeholder_path(key)
+    let ph_missing = !p.has(ph_path)?
+    if wanted.is_empty() && !ph_missing {
+        return 0u64
+    }
     try {
-        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.make_dir_all(std.path.join(p.dir, key))?
     } catch {
         e => fail Error.Io(e),
     }
-    for w in chosen {
-        let path = p.variant_path(key, w, .Some(fmt))
-        let already = try { std.sys.Fs.exists(path)? } catch { e => fail Error.Io(e) }
-        if already {
-            continue
-        }
-        let encoded = p.resize_bytes(data, w, .Some(fmt))?
-        try {
-            std.sys.Fs.write(path, encoded)?
-        } catch {
-            e => fail Error.Io(e),
-        }
+    let img = p.decode(data)?
+    if ph_missing {
+        let uri = p.placeholder_of(img)?
+        try { write_atomically(ph_path, std.bytes.of_str(uri))? } catch { e => fail Error.Io(e) }
     }
-    chosen
+    for pair in wanted {
+        let encoded = p.render(img, pair.0, pair.1)?
+        try { write_atomically(p.variant_path(key, pair.0, .Some(pair.1)), encoded)? } catch { e => fail Error.Io(e) }
+    }
+    wanted.len()
 }
 
 pub fn Pipeline.get_or_make_variant(
@@ -439,7 +558,7 @@ pub fn Pipeline.get_or_make_variant(
         let dir = std.path.join(p.dir, key)
         try {
             std.sys.Fs.make_dir_all(dir)?
-            std.sys.Fs.write(path, encoded.clone())?
+            write_atomically(path, encoded)?
         } catch {
             e => fail Error.Io(e),
         }
@@ -467,6 +586,9 @@ pub fn img_tag(
     opts: ImgOptions = ImgOptions {},
 ) -> html.Html {
     let chosen = widths_for(natural_width, widths)
+    if chosen.is_empty() {
+        return html.Html.empty()
+    }
     let ext = fmt.ext()
     let clean_pre = if prefix.ends_with("/") { prefix.clone() } else { "$prefix/" }
     let srcset_parts: Vec<str> = []

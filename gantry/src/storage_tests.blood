@@ -61,3 +61,66 @@ test "storage attaches image blobs in rails disk layout, serves webp variants an
         assert !std.sys.Fs.exists(st.disk_path(doc_blob.key))?
     }
 }
+
+test "storage keeps unreadable pictures out of pages and answers 404 for their sizes" {
+    provide { std.sys.Clock.Test, std.sys.SystemStdio, std.sys.MemFs, sql.sqlite.Memory, gantry.native.Live } {
+        let _ = gantry.db.migrate(migrations(), "gantry_storage_migrations")?
+        let st = Store.new("/data/storage", "/photos/")
+        let at = Ref { record_type: "Service", record_id: 1, name: "photo" }
+
+        let bad = st.attach(at, UploadFile { filename: "holiday.jpg", data: std.bytes.of_str("this is not a picture") })?
+        assert !bad.is_image()
+        assert st.img(bad).into_str() == ""
+        let bad_path = "/photos/${bad.key}/w160.webp"
+        assert st.serve(gantry.web.test_request("GET", bad_path)?, bad_path).is_none()
+
+        let empty = st.attach(at, UploadFile { filename: "empty.png", data: [] })?
+        assert !empty.is_image()
+
+        let good = st.attach(at, UploadFile { filename: "good.png", data: sample_png(320u32, 200u32) })?
+        std.sys.Fs.write(st.disk_path(good.key), b"broken on disk")?
+        let good_path = "/photos/${good.key}/w160.webp"
+        assert st.serve(gantry.web.test_request("GET", good_path)?, good_path).is_none()
+        assert st.warm()? == 0u64
+        std.sys.Fs.remove(st.disk_path(good.key))?
+        assert st.serve(gantry.web.test_request("GET", good_path)?, good_path).is_none()
+    }
+}
+
+test "storage only makes the sizes a page can ask for" {
+    provide { std.sys.Clock.Test, std.sys.SystemStdio, std.sys.MemFs, sql.sqlite.Memory, gantry.native.Live } {
+        let _ = gantry.db.migrate(migrations(), "gantry_storage_migrations")?
+        let st = Store.new("/data/storage", "/photos/")
+        let blob = st.attach(Ref { record_type: "Service", record_id: 1, name: "photo" }, UploadFile { filename: "a.png", data: sample_png(320u32, 200u32) })?
+        for w in [161u32, 360u32, 99_999u32] {
+            let path = "/photos/${blob.key}/w$w.webp"
+            assert st.serve(gantry.web.test_request("GET", path)?, path).is_none()
+        }
+    }
+}
+
+test "storage warms every size once and measures photos an older app left unmeasured" {
+    provide { std.sys.Clock.Test, std.sys.SystemStdio, std.sys.MemFs, sql.sqlite.Memory, gantry.native.Live } {
+        let _ = gantry.db.migrate(migrations(), "gantry_storage_migrations")?
+        let st = Store.new("/data/storage", "/photos/")
+        let at = Ref { record_type: "Service", record_id: 1, name: "photo" }
+        let blob = st.attach(at, UploadFile { filename: "a.png", data: sample_png(320u32, 200u32) })?
+        let _ = gantry.db.exec("UPDATE active_storage_blobs SET metadata = '{}', content_type = 'application/octet-stream'", [])?
+        assert st.warm()? > 0u64
+        assert st.warm()? == 0u64
+        let .Some(again) = st.find(at)? else { assert false; return }
+        assert again.width == 320u32 && again.content_type == "image/png"
+        assert st.images.placeholder(blob.key) != ""
+        let path = "/photos/${blob.key}/w240.webp"
+        assert st.serve_ready(gantry.web.test_request("GET", path)?, path) is .Some(_)
+    }
+}
+
+test "storage keeps only the last part of an uploaded filename" {
+    assert base_name("../../etc/passwd") == "passwd"
+    assert base_name("C:\\Users\\me\\hero.png") == "hero.png"
+    assert base_name("photo.jpg") == "photo.jpg"
+    assert base_name("..") == "file"
+    assert base_name("a/") == "file"
+    assert base_name("") == "file"
+}

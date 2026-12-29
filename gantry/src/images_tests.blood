@@ -53,11 +53,13 @@ test "images probes dimensions, enforces max_pixels, resizes without enlarging, 
 }
 
 test "images prepares cached variants in memfs and builds responsive picture tag with avif + webp" {
-    provide { std.sys.MemFs, gantry.native.Live } {
+    provide { std.sys.MemFs, std.sys.SystemStdio, gantry.native.Live } {
         let png = make_test_png(400u32, 200u32)
         let p = Pipeline.new("/variants")
-        let made = p.prepare("abc123", png)?
-        assert made == [160u32, 240u32, 360u32]
+        assert p.prepare("abc123", png, [Format.WebP])? == 3u64
+        assert p.prepare("abc123", png, [Format.WebP])? == 0u64
+        assert p.placeholder("abc123").starts_with("data:image/svg+xml,")
+        assert p.placeholder("nothing") == ""
         assert std.sys.Fs.exists("/variants/abc123/w160.webp")?
         assert std.sys.Fs.exists("/variants/abc123/w360.webp")?
 
@@ -78,4 +80,74 @@ test "images prepares cached variants in memfs and builds responsive picture tag
         assert parse_variant_request("/storage/abc123/w240.webp", "/storage/") == .Some(("abc123", 240u32, Format.WebP))
         assert parse_variant_request("/storage/abc123/w240.avif", "/storage/") == .Some(("abc123", 240u32, Format.Avif))
     }
+}
+
+priv fn exif_jpeg(o: u8, big: bool) -> Vec<u8> {
+    let tiff: Vec<u8> = if big {
+        ['M', 'M', 0u8, 42u8, 0u8, 0u8, 0u8, 8u8, 0u8, 1u8, 0x01u8, 0x12u8, 0u8, 3u8, 0u8, 0u8, 0u8, 1u8, 0u8, o, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    } else {
+        ['I', 'I', 42u8, 0u8, 8u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0x12u8, 0x01u8, 3u8, 0u8, 1u8, 0u8, 0u8, 0u8, o, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    }
+    let out: Vec<u8> = [0xFFu8, 0xD8u8, 0xFFu8, 0xE0u8, 0u8, 4u8, 'J', 'F', 0xFFu8, 0xE1u8, 0u8, 34u8, 'E', 'x', 'i', 'f', 0u8, 0u8]
+    out.push_bytes(tiff)
+    out.push_bytes([0xFFu8, 0xDAu8, 0u8, 2u8])
+    out
+}
+
+test "images reads how a camera held the photo and ignores broken notes" {
+    for o in 1u64..9u64 {
+        assert orientation(exif_jpeg(o.to_u8(), true)) == o
+        assert orientation(exif_jpeg(o.to_u8(), false)) == o
+    }
+    assert orientation(exif_jpeg(9u8, true)) == 1u64
+    let whole = exif_jpeg(6u8, true)
+    for n in 0u64..whole.len() {
+        let cut = orientation(whole[0..n])
+        assert cut == 1u64 || cut == 6u64
+    }
+    assert orientation(make_test_png(4u32, 4u32)) == 1u64
+}
+
+test "images turns every camera position upright" {
+    let grid: Vec<u8> = []
+    for v in b"abcdef" {
+        for _ in 0..4 { grid.push(v) }
+    }
+    let wanted = ["abcdef 3x2", "cbafed 3x2", "fedcba 3x2", "defabc 3x2", "adbecf 2x3", "daebfc 2x3", "fcebda 2x3", "cfbead 2x3"]
+    for i in 0u64..8u64 {
+        let img = upright(image.Image { w: 3u32, h: 2u32, pixels: grid.clone() }, i + 1u64)
+        let letters: Vec<u8> = []
+        for p in 0u64..6u64 { letters.push(img.pixels[p * 4u64]) }
+        let got = "${std.text.from_utf8_slice(letters) ?? ""} ${img.w}x${img.h}"
+        assert got == wanted[i]
+    }
+}
+
+test "images opens an iPhone HEIC photo and refuses a damaged one" {
+    provide { std.sys.Host, gantry.native.Live } {
+        let photo = std.sys.Fs.read("gantry/testdata/photo.heic")?
+        let p = Pipeline.new()
+        let dims = p.dimensions(photo)?
+        assert dims.width == 400u32 && dims.height == 500u32
+        assert dims.content_type() == "image/heic"
+        let webp = p.resize_bytes(photo, 160u32)?
+        let small = p.dimensions(webp)?
+        assert small.width == 160u32 && small.height == 200u32
+
+        for bad in [photo[0..600], photo[0..12], b"not a picture at all"] {
+            let refused = try {
+                let _ = p.resize_bytes(bad, 160u32)?
+                false
+            } catch {
+                Error.DecodeFailed | Error.UnsupportedImage => true,
+                other => fail other,
+            }
+            assert refused
+        }
+    }
+}
+
+test "images leaves out the tag when a picture has no size" {
+    let tag = img_tag("/photos/", "k", 0u32, 0u32, standard_widths(), Format.WebP, ImgOptions { alt: "x" })
+    assert tag.into_str() == ""
 }

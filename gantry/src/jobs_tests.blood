@@ -65,3 +65,146 @@ test "crash recovery fails job after 3 dead processes and cron ticks deduplicate
         assert t2.is_none()
     }
 }
+
+test "the same waiting job is queued once, within the caps" {
+    provide { std.sys.Clock.Test, std.sys.SystemStdio, sql.sqlite.Memory } {
+        migrate()?
+        let .Some(first) = enqueue_once("warm", "{}", queue: "photos")? else { assert false; return }
+        assert enqueue_once("warm", "{}", queue: "photos")? == .Some(first)
+        let .Some(running) = claim_next("p", "photos")? else { assert false; return }
+        assert running.id == first
+        let .Some(second) = enqueue_once("warm", "{}", queue: "photos")? else { assert false; return }
+        assert second != first
+        complete(first, "p")?
+
+        assert enqueue_once("refresh", "1", max_pending: 2)?.is_some()
+        assert enqueue_once("refresh", "2", max_pending: 2)?.is_some()
+        assert enqueue_once("refresh", "3", max_pending: 2)?.is_none()
+
+        let .Some(done) = claim_next("p", "photos")? else { assert false; return }
+        complete(done.id, "p")?
+        assert enqueue_once("warm", "{}", queue: "photos", not_within_secs: 300)? == .Some(second)
+        std.sys.Clock.Test.advance(std.time.seconds(301))
+        assert enqueue_once("warm", "{}", queue: "photos", not_within_secs: 300)? != .Some(second)
+    }
+}
+
+priv layer PickyHandler: Handler {
+    fn run(job: JobRecord) -> Result<(), str> {
+        if job.name == "good" { .Ok(()) } else { .Err("no such job: ${job.name}") }
+    }
+}
+
+test "running a job records how it went" {
+    provide { std.sys.Clock.Test, std.sys.SystemStdio, sql.sqlite.Memory, PickyHandler } {
+        migrate()?
+        let good = enqueue("good", "{}")?
+        let bad = enqueue("bad", "{}")?
+        assert run_next("p")? is .Some(_)
+        assert run_next("p")? is .Some(_)
+        assert run_next("p")?.is_none()
+        assert find_job(good)? is .Some(r) && r.state == "done"
+        assert find_job(bad)? is .Some(r) && r.state == "failed" && r.error == "no such job: bad"
+        std.sys.Clock.Test.advance(std.time.seconds(KEEP_FINISHED_SECS + 1))
+        prune()?
+        assert find_job(good)?.is_none() && find_job(bad)?.is_none()
+    }
+}
+
+test "a stopping process hands its running jobs back" {
+    provide { std.sys.Clock.Test, std.sys.SystemStdio, sql.sqlite.Memory } {
+        migrate()?
+        let id = enqueue("sync", "{}")?
+        heartbeat("old")?
+        assert claim_next("old")? is .Some(_)
+        leave("old")?
+        let .Some(again) = claim_next("new")? else { assert false; return }
+        assert again.id == id && again.crashes == 0
+    }
+}
+
+test "a recurring job does not pile up behind one that still waits" {
+    provide { std.sys.Clock.Test, std.sys.SystemStdio, sql.sqlite.Memory } {
+        migrate()?
+        let tasks = [Recurring { task: "sync", cron: "* * * * *", name: "sync" }]
+        for _ in 0..3 {
+            assert minute_steps("p", tasks, true).is_empty()
+            std.sys.Clock.Test.advance(std.time.seconds(60))
+        }
+        assert claim_next("p")? is .Some(_)
+        assert claim_next("p")?.is_none()
+        assert minute_steps("p", [Recurring { task: "bad", cron: "nonsense", name: "x" }], false).len() == 1u64
+    }
+}
+
+test "job tables a Go app made keep working" {
+    provide { std.sys.Clock.Test, std.sys.SystemStdio, sql.sqlite.Memory } {
+        for ddl in [
+            "CREATE TABLE gantry_jobs (id integer PRIMARY KEY AUTOINCREMENT NOT NULL, queue text NOT NULL, name text NOT NULL, args text NOT NULL, priority integer NOT NULL DEFAULT 0, run_at datetime NOT NULL, attempts integer NOT NULL DEFAULT 0, state text NOT NULL DEFAULT 'ready', limit_key text NOT NULL DEFAULT '', claimed_by text NOT NULL DEFAULT '', claimed_at datetime, finished_at datetime, error text NOT NULL DEFAULT '', created_at datetime NOT NULL)",
+            "CREATE TABLE gantry_job_processes (id text PRIMARY KEY NOT NULL, heartbeat_at datetime NOT NULL)",
+            "CREATE TABLE gantry_job_semaphores (key text PRIMARY KEY NOT NULL, value integer NOT NULL, expires_at datetime NOT NULL)",
+            "CREATE TABLE gantry_job_ticks (task text NOT NULL, run_at datetime NOT NULL, PRIMARY KEY (task, run_at))",
+            "INSERT INTO gantry_jobs (queue, name, args, run_at, created_at) VALUES ('default', 'waiting', '{}', '2026-12-28 09:00:00.12+00:00', '2026-12-28 09:00:00.12+00:00')",
+            "INSERT INTO gantry_jobs (queue, name, args, run_at, state, claimed_by, claimed_at, created_at) VALUES ('default', 'running', '{}', '2026-12-28 09:00:00+00:00', 'claimed', 'go-1', '2026-12-28 09:00:01+00:00', '2026-12-28 09:00:00+00:00')",
+            "INSERT INTO gantry_job_processes VALUES ('go-1', '2026-12-28 09:00:00+00:00')",
+            "INSERT INTO gantry_job_ticks VALUES ('sync', '2026-12-28 09:00:00+00:00')",
+        ] {
+            let _ = gantry.db.exec(ddl, [])?
+        }
+        migrate("gantry_blood_jobs_migrations")?
+        migrate("gantry_blood_jobs_migrations")?
+        let .Some(a) = claim_next("blood")? else { assert false; return }
+        let .Some(b) = claim_next("blood")? else { assert false; return }
+        assert a.name == "waiting" && b.name == "running" && b.crashes == 0
+        assert claim_next("blood")?.is_none()
+        assert minute_steps("blood", [Recurring { task: "sync", cron: "* * * * *", name: "sync" }], true).is_empty()
+        assert claim_next("blood")? is .Some(_)
+    }
+}
+
+priv fn hand_over_a_job(path: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Error, sql.Error, std.tasks.Cancelled } {
+    provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}) } {
+        std.tasks.sleep(std.time.millis(400))?
+        let t0 = std.sys.Clock.now()
+        let id = enqueue("good", "{}")?
+        while (std.sys.Clock.now() - t0) / 1_000_000u64 < 5_000u64 {
+            std.tasks.sleep(std.time.millis(10))?
+            if find_job(id)? is .Some(r) && r.state == "done" { break }
+        }
+        (std.sys.Clock.now() - t0) / 1_000_000u64
+    }
+}
+
+test "a lane picks up new work from another connection at once and stops when told" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = "/tmp/gantry-jobs-lane-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let path = "$dir/jobs.sqlite3"
+        provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}) } { migrate()? }
+        let stop = std.sync.WaitFlag.new()
+        let took_ms = 9_999u64
+        scope {
+            let lane = fork {
+                try {
+                    provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}), PickyHandler } { work("p", "default", stop) }
+                } catch {
+                    err => std.sys.Stdio.eprintln("lane: $err"),
+                }
+            }
+            took_ms = try {
+                hand_over_a_job(path)?
+            } catch {
+                std.tasks.Cancelled { .. } => 9_999u64,
+                Error.Db(_) | Error.StaleFence | Error.InvalidCron { .. } => 9_999u64,
+                sql_err => {
+                    std.sys.Stdio.eprintln("handing over a job: $sql_err")
+                    9_999u64
+                }
+            }
+            stop.notify_all()
+            std.tasks.Task.join_ok(move lane)
+        }
+        std.sync.WaitFlag.close(move stop)
+        assert took_ms < 900u64
+    }
+}

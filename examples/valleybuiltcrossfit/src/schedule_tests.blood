@@ -1,0 +1,357 @@
+namespace valleybuiltcrossfit
+
+priv const START: i64 = 1_800
+
+fn keep_week(offset: i64, slots: Vec<Slot>, fetched_at: i64) needs { sql.Db, std.sys.Clock } fails { gantry.db.Error } {
+    let start = week_start_date(chicago_now_secs(), offset)
+    save_cached_week(schedule_week_key(start, schedule_settings_of(get_or_create_site()?)), std.time.format_date(start), slots, fetched_at)?
+}
+
+priv fn kept_slots(offset: i64) -> Vec<Slot> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { gantry.db.Error } {
+    let start = week_start_date(chicago_now_secs(), offset)
+    match stored_week(schedule_week_key(start, schedule_settings_of(get_or_create_site()?)))? {
+        .Some(w) => w.slots,
+        .None => [],
+    }
+}
+
+priv fn class_json(id: str, start: i64, coach: str) -> str {
+    "{\"id\":\"$id\",\"title\":\"Class $id\",\"classTypeName\":\"CrossFit\",\"start\":$start,\"end\":${start + 3_600},\"coachUuid\":\"$coach\"}"
+}
+
+priv fn offer_classes(classes: Vec<str>) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.on(http.Method.Get, http.StubMatch.Prefix { prefix: "/v3/classes" }, 200u16, "{\"data\":{\"resultArray\":[${std.text.join(classes, ",")}]}}")
+}
+
+priv fn offer_reservations(id: str, status: u16, booked: u64) needs { http.ClientStubCtrl } {
+    let rows: Vec<str> = []
+    for _ in 0u64..booked { rows.push("{\"status\":\"reserved\"}") }
+    http.ClientStubCtrl.on(
+        http.Method.Get,
+        http.StubMatch.Target { target: "/v3/reservations?calendarItemId=$id&limit=100&page=1" },
+        status,
+        "{\"data\":{\"resultArray\":[${std.text.join(rows, ",")}]}}",
+    )
+}
+
+priv fn slot(id: str, starts_at: i64, reserved: i64) -> Slot {
+    Slot { id: id.clone(), name: "Class $id", starts_at, ends_at: starts_at + 3_600, coach: "Chad Worman", reserved, capacity: .Some(14) }
+}
+
+priv fn asked_for(path: str) -> u64 needs { http.ClientStubCtrl } {
+    let n: u64 = 0u64
+    for r in http.ClientStubCtrl.requests() {
+        if r.url.contains(path) { n += 1u64 }
+    }
+    n
+}
+
+test "the week in the address is read the way Go reads it" {
+    let cases: [(str, i64)] = [("", 0), ("3", 3), ("x", 0), ("1.5", 1), ("+2", 2), ("-4", 0), ("99", 52), (" 7 ", 7), ("99999999999999999999999", 0)]
+    for c in cases { assert parse_week_offset(.Some(c.0.clone())) == c.1 }
+    assert parse_week_offset(.None) == 0
+}
+
+test "a coach PushPress no longer knows doesn't lose the week" {
+    provide {
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        std.sys.SystemStdio,
+        gantry.native.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        PushPressNotebook,
+        std.sys.MemFs,
+        sql.sqlite.Memory,
+        http.Client.Stub(http.ClientStubConfig {}),
+        gantry.mail.Mailer.DbInbox,
+    } {
+        let app = make_test_app()?
+        offer_classes([class_json("a", START, "gone"), class_json("b", START + 3_600, "known")])
+        offer_reservations("a", 200u16, 3u64)
+        offer_reservations("b", 200u16, 1u64)
+        http.ClientStubCtrl.on_get("/v3/customers/gone", 404u16, "{}")
+        http.ClientStubCtrl.on_get("/v3/customers/known", 200u16, "{\"name\":{\"first\":\"Chad\",\"last\":\"Worman\"}}")
+        refresh_schedule_weeks(app.pp, chicago_now_secs(), 0, 1, schedule_settings_of(get_or_create_site()?))?
+        let slots = kept_slots(0)?
+        assert slots.len() == 2u64
+        assert slots[0].coach == "" && slots[0].reserved == 3
+        assert slots[1].coach == "Chad Worman" && slots[1].reserved == 1
+    }
+}
+
+test "a class PushPress can't count keeps the count it had, a new one says it's unknown" {
+    provide {
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        std.sys.SystemStdio,
+        gantry.native.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        PushPressNotebook,
+        std.sys.MemFs,
+        sql.sqlite.Memory,
+        http.Client.Stub(http.ClientStubConfig {}),
+        gantry.mail.Mailer.DbInbox,
+    } {
+        let app = make_test_app()?
+        let now_s = chicago_now_secs()
+        keep_week(0, [slot("a", START, 9)], now_s)?
+        offer_classes([class_json("a", START, ""), class_json("b", START, ""), class_json("c", START, "")])
+        offer_reservations("a", 500u16, 0u64)
+        offer_reservations("b", 500u16, 0u64)
+        offer_reservations("c", 200u16, 2u64)
+        refresh_schedule_weeks(app.pp, now_s, 0, 1, schedule_settings_of(get_or_create_site()?))?
+        for sl in kept_slots(0)? {
+            if sl.id == "a" { assert sl.reserved == 9 && !sl.count_unknown }
+            if sl.id == "b" { assert sl.count_unknown }
+            if sl.id == "c" { assert sl.reserved == 2 }
+        }
+    }
+}
+
+test "when PushPress says wait, nothing more is asked and the kept week stays" {
+    provide {
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        std.sys.SystemStdio,
+        gantry.native.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        PushPressNotebook,
+        std.sys.MemFs,
+        sql.sqlite.Memory,
+        http.Client.Stub(http.ClientStubConfig {}),
+        gantry.mail.Mailer.DbInbox,
+    } {
+        let app = make_test_app()?
+        let now_s = chicago_now_secs()
+        keep_week(0, [slot("a", START, 9)], now_s)?
+        let headers = http.ClientHeaders.new()
+        headers.set("Retry-After", "60")?
+        http.ClientStubCtrl.add_route(http.StubRoute {
+            matcher: http.StubMatch.Prefix { prefix: "/v3/" },
+            reply: http.StubReply.Ok { status: 429u16, headers },
+        })
+        let set = schedule_settings_of(get_or_create_site()?)
+        for _ in 0..3 {
+            let got: Result<(), ServiceError> = try { refresh_schedule_weeks(app.pp, now_s, 0, 1, set)? }
+            assert got is .Err(e) && e.rate_limited
+        }
+        assert http.ClientStubCtrl.request_count() == 1u64
+        assert kept_slots(0)?[0].reserved == 9
+    }
+}
+
+test "each class is counted once and a coach is looked up once" {
+    provide {
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        std.sys.SystemStdio,
+        gantry.native.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        PushPressNotebook,
+        std.sys.MemFs,
+        sql.sqlite.Memory,
+        http.Client.Stub(http.ClientStubConfig {}),
+        gantry.mail.Mailer.DbInbox,
+    } {
+        let app = make_test_app()?
+        let now_s = chicago_now_secs()
+        let classes: Vec<str> = []
+        for i in 0..20 {
+            classes.push(class_json("c$i", START + i.to_i64() * 60, "k"))
+            offer_reservations("c$i", 200u16, i)
+        }
+        offer_classes(classes)
+        http.ClientStubCtrl.on_get("/v3/customers/k", 200u16, "{\"name\":{\"nickname\":\"Coach K\"}}")
+        refresh_schedule_weeks(app.pp, now_s, 0, 1, schedule_settings_of(get_or_create_site()?))?
+        let slots = kept_slots(0)?
+        assert slots.len() == 20u64
+        for i in 0u64..20u64 { assert slots[i].reserved == i.to_i64() && slots[i].coach == "Coach K" }
+        assert asked_for("/reservations") == 20u64
+        assert asked_for("/customers/") == 1u64
+        assert asked_for("/classes") == 1u64
+    }
+}
+
+test "just before a class only its count is asked for" {
+    provide {
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        std.sys.SystemStdio,
+        gantry.native.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        PushPressNotebook,
+        std.sys.MemFs,
+        sql.sqlite.Memory,
+        http.Client.Stub(http.ClientStubConfig {}),
+        gantry.mail.Mailer.DbInbox,
+    } {
+        let app = make_test_app()?
+        let now_s = chicago_now_secs()
+        keep_week(0, [slot("soon", now_s + 600, 2), slot("later", now_s + 9_000, 5)], now_s - 100)?
+        offer_reservations("soon", 200u16, 4u64)
+        refresh_imminent_classes(app.pp, now_s, schedule_settings_of(get_or_create_site()?))?
+        let slots = kept_slots(0)?
+        assert slots[0].reserved == 4 && slots[1].reserved == 5
+        assert http.ClientStubCtrl.request_count() == 1u64
+    }
+}
+
+test "a visitor's page never asks PushPress itself" {
+    provide {
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        std.sys.SystemStdio,
+        gantry.native.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        PushPressNotebook,
+        std.sys.MemFs,
+        sql.sqlite.Memory,
+        http.Client.Stub(http.ClientStubConfig {}),
+        gantry.mail.Mailer.DbInbox,
+    } {
+        let app = make_test_app()?
+        let now_s = chicago_now_secs()
+        let cache = gantry.web.PageCache.new()
+        let home = dispatch_test(app, gantry.web.test_request("GET", "/", [])?, mut cache)
+        assert home.status == 200u16
+        assert resp_body(home).contains("class=\"schedule-loading\"")
+        assert !resp_body(home).contains("Rest day")
+        let cold = load_schedule_week(app.pp, now_s, 0, schedule_settings_of(get_or_create_site()?), 100u64)?
+        assert cold.error == "PushPress is taking too long"
+        keep_week(0, [slot("a", START, 9)], now_s)?
+        let warm = load_schedule_week(app.pp, now_s, 0, schedule_settings_of(get_or_create_site()?), 100u64)?
+        assert warm.error == ""
+        assert http.ClientStubCtrl.request_count() == 0u64
+    }
+}
+
+test "a waiting visitor's week is fetched by the visitors lane" {
+    provide {
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        std.sys.SystemStdio,
+        gantry.native.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        PushPressNotebook,
+        std.sys.MemFs,
+        sql.sqlite.Memory,
+        http.Client.Stub(http.ClientStubConfig {}),
+        gantry.mail.Mailer.DbInbox,
+    } {
+        let app = make_test_app()?
+        let now_s = chicago_now_secs()
+        offer_classes([class_json("a", START, "")])
+        offer_reservations("a", 200u16, 3u64)
+        let set = schedule_settings_of(get_or_create_site()?)
+        let _ = queue_schedule_refresh(ScheduleRefresh { only_cold: true })
+        provide { VbcJobs(app) } {
+            assert gantry.jobs.run_next("p", DEFAULT_QUEUE)?.is_none()
+            assert gantry.jobs.run_next("p", VISITOR_QUEUE)?.is_some()
+        }
+        assert load_schedule_week(app.pp, now_s, 0, set, 100u64)?.error == ""
+        assert kept_slots(0)?[0].reserved == 3
+    }
+}
+
+test "opening a week prepares the ones after it, once" {
+    provide {
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        std.sys.SystemStdio,
+        gantry.native.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        PushPressNotebook,
+        std.sys.MemFs,
+        sql.sqlite.Memory,
+        http.Client.Stub(http.ClientStubConfig {}),
+        gantry.mail.Mailer.DbInbox,
+    } {
+        let app = make_test_app()?
+        let now_s = chicago_now_secs()
+        let set = schedule_settings_of(get_or_create_site()?)
+        keep_week(1, [], now_s)?
+        prefetch_schedule(app.pp, now_s, 0, set)?
+        prefetch_schedule(app.pp, now_s, 0, set)?
+        let rows = gantry.db.query_rows("SELECT args FROM gantry_jobs WHERE queue = $1", [sql.Val.Text(SCHEDULE_QUEUE)])?
+        assert rows.items.len() == 1u64
+        let asked = std.json.decode<ScheduleRefresh>(gantry.db.val_str(rows.items[0].vals[0]))?
+        assert asked.starting == 2 && asked.weeks == 2
+    }
+}
+
+test "every third quarter of an hour looks eight weeks ahead" {
+    assert periodic_weeks(0) == SCHEDULE_HORIZON_WEEKS
+    assert periodic_weeks(900) == SCHEDULE_NEAR_WEEKS
+    assert periodic_weeks(1_800) == SCHEDULE_NEAR_WEEKS
+    assert periodic_weeks(2_700) == SCHEDULE_HORIZON_WEEKS
+    assert !imminent_turn(0) && imminent_turn(60) && !imminent_turn(900)
+}
+
+test "a password reset is mailed by a job and answers the same for a stranger" {
+    provide {
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        std.sys.SystemStdio,
+        gantry.native.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        PushPressNotebook,
+        std.sys.MemFs,
+        sql.sqlite.Memory,
+        http.Client.Stub(http.ClientStubConfig {}),
+        gantry.mail.Mailer.DbInbox,
+    } {
+        let app = make_test_app()?
+        let cache = gantry.web.PageCache.new()
+        let _ = gantry.auth.create_user_direct("owner@valleybuiltcrossfit.localhost", "ValleyBuilt2026!", app.hash_cfg)?
+        let known = dispatch_test(app, form_req("POST", "/passwords", [("email_address", "owner@valleybuiltcrossfit.localhost")])?, mut cache)
+        let stranger = dispatch_test(app, form_req("POST", "/passwords", [("email_address", "nobody@example.com")])?, mut cache)
+        assert known.status == 303u16 && stranger.status == 303u16
+        assert known.header("Location") == stranger.header("Location")
+        provide { VbcJobs(app) } {
+            assert gantry.jobs.run_next("p", DEFAULT_QUEUE)?.is_some()
+            assert gantry.jobs.run_next("p", DEFAULT_QUEUE)?.is_some()
+        }
+        let rows = gantry.db.query_rows("SELECT text_body, to_address FROM inbox_messages", [])?
+        assert rows.items.len() == 1u64
+        let text = gantry.db.val_str(rows.items[0].vals[0])
+        assert text.starts_with("You can reset your password on\nhttps://valleybuiltcrossfit.com/passwords/")
+        assert text.ends_with("/edit\n\nThis link will expire in 15 minutes.\n")
+    }
+}
+
+test "the eleventh sign-in try in three minutes is turned away" {
+    provide {
+        std.sys.Clock.Test,
+        std.sys.Random.Fixed,
+        std.sys.SystemStdio,
+        gantry.native.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        PushPressNotebook,
+        std.sys.MemFs,
+        sql.sqlite.Memory,
+        http.Client.Stub(http.ClientStubConfig {}),
+        gantry.mail.Mailer.DbInbox,
+    } {
+        let app = make_test_app()?
+        let cache = gantry.web.PageCache.new()
+        let last = ""
+        for _ in 0..11 {
+            let r = dispatch_test(app, form_req("POST", "/login", [("email_address", "a@example.com"), ("password", "wrong-password")])?, mut cache)
+            let page = dispatch_test(app, gantry.web.test_request("GET", "/login", [("Cookie", cookie_header_from(r))])?, mut cache)
+            last = resp_body(page)
+            assert last.contains("Try again later.") || last.contains("Try another email address or password.")
+        }
+        assert last.contains("Try again later.")
+    }
+}
+
+test "the first line of standard input is the password" {
+    assert first_line("secret one\r\nmore\n") == "secret one"
+    assert first_line("secret") == "secret"
+    assert first_line("\n") == ""
+}
+
+test "the live database keeps its file name" {
+    assert database_file("", "/data") == "/data/production.sqlite3"
+    assert database_file("sqlite:///srv/site.db", "/data") == "/srv/site.db"
+}

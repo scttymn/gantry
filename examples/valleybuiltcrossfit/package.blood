@@ -1,6 +1,7 @@
 Package {
     name: "valleybuiltcrossfit"
     entry: "valleybuiltcrossfit.main"
+    ffi: Ffi {}
     deps: [
         Dep { name: "gantry", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "html", source: .Blood }

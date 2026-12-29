@@ -29,7 +29,7 @@ priv fn dispatch_test(
     app: App,
     move req: http.Request,
     mut cache: gantry.web.PageCache,
-) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, gantry.native.Native, http.Client, gantry.mail.Mailer } {
+) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, gantry.native.Native, http.Client, gantry.mail.Mailer, std.tasks.Tasks, PushPressMemory } {
     handle_request(app, move req, "127.0.0.1", mut cache)
 }
 
@@ -98,7 +98,7 @@ priv fn cookie_header_from(resp: http.Response) -> str {
     std.text.join(parts, "; ")
 }
 
-priv fn login_as_admin(app: App, mut cache: gantry.web.PageCache) -> str needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, gantry.native.Native, http.Client, gantry.mail.Mailer } fails { http.Rejected, gantry.auth.Error } {
+priv fn login_as_admin(app: App, mut cache: gantry.web.PageCache) -> str needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, gantry.native.Native, http.Client, gantry.mail.Mailer, std.tasks.Tasks, PushPressMemory } fails { http.Rejected, gantry.auth.Error } {
     let _ = gantry.auth.create_user("admin@valleybuiltcrossfit.localhost", "ValleyBuilt2026!", "ValleyBuilt2026!", app.hash_cfg)?
     let req = form_req("POST", "/login", [
         ("email_address", "admin@valleybuiltcrossfit.localhost"),
@@ -206,6 +206,8 @@ test "public pages, JSON-LD, page cache Vary HX-Request, dynamic favicon, manife
         std.sys.Random.Fixed,
         std.sys.SystemStdio,
         gantry.native.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        PushPressNotebook,
         std.sys.MemFs,
         sql.sqlite.Memory,
         http.Client.Stub(http.ClientStubConfig {}),
@@ -299,6 +301,8 @@ test "PushPress schedule refresh, BTWB WOD sync, and Behold Instagram sync via s
         std.sys.Random.Fixed,
         std.sys.SystemStdio,
         gantry.native.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        PushPressNotebook,
         std.sys.MemFs,
         sql.sqlite.Memory,
         http.Client.Stub(http.ClientStubConfig {}),
@@ -394,6 +398,8 @@ test "admin auth guard, full CMS CRUD, multipart photo upload and serving, site 
         std.sys.Random.Fixed,
         std.sys.SystemStdio,
         gantry.native.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        PushPressNotebook,
         std.sys.MemFs,
         sql.sqlite.Memory,
         http.Client.Stub(http.ClientStubConfig {}),
@@ -443,11 +449,11 @@ test "admin auth guard, full CMS CRUD, multipart photo upload and serving, site 
         assert oly_id > 0
         let blob_opt = app.photos.find(gantry.storage.Ref { record_type: "Service", record_id: oly_id, name: "photo" })?
         let .Some(blob) = blob_opt else { assert false; return }
-        let r_photo = dispatch_test(app, gantry.web.test_request("GET", "/photos/${blob.key}/w360.webp", [])?, mut cache)
+        let r_photo = dispatch_test(app, gantry.web.test_request("GET", "/photos/${blob.key}/w${blob.width}.webp", [])?, mut cache)
         assert r_photo.status == 200u16
         assert (r_photo.header("Content-Type") ?? "").contains("image/webp")
 
-        let r_avif = dispatch_test(app, gantry.web.test_request("GET", "/photos/${blob.key}/w360.avif", [])?, mut cache)
+        let r_avif = dispatch_test(app, gantry.web.test_request("GET", "/photos/${blob.key}/w${blob.width}.avif", [])?, mut cache)
         assert r_avif.status == 200u16
         assert (r_avif.header("Content-Type") ?? "").contains("image/avif")
 
@@ -491,7 +497,7 @@ test "admin auth guard, full CMS CRUD, multipart photo upload and serving, site 
 test "features.yaml matches all routes and passes gantry.testkit.verify_features" {
     let yaml = ""
     provide { std.sys.SystemFs } {
-        yaml = std.sys.Fs.read_text("/home/scttymn/Work/gantry-blood/examples/valleybuiltcrossfit/test/features.yaml")?
+        yaml = std.sys.Fs.read_text("examples/valleybuiltcrossfit/test/features.yaml")?
     }
     let features = gantry.testkit.parse_features_yaml(yaml)?
     provide {
@@ -499,12 +505,15 @@ test "features.yaml matches all routes and passes gantry.testkit.verify_features
         std.sys.Random.Fixed,
         std.sys.SystemStdio,
         gantry.native.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        PushPressNotebook,
         std.sys.MemFs,
         sql.sqlite.Memory,
         http.Client.Stub(http.ClientStubConfig {}),
         gantry.mail.Mailer.DbInbox,
     } {
         let app = make_test_app()?
+        keep_week(0, [], chicago_now_secs())?
         let cache = gantry.web.PageCache.new()
         let cookie = login_as_admin(app, mut cache)?
         let report = gantry.testkit.verify_features(app.router.routes(), features) { role, path, inm =>
@@ -549,6 +558,8 @@ test "database read failure returns 500 rather than empty or not found" {
         std.sys.Random.Fixed,
         std.sys.SystemStdio,
         gantry.native.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        PushPressNotebook,
         std.sys.MemFs,
         sql.sqlite.Memory,
         http.Client.Stub(http.ClientStubConfig {}),
@@ -559,8 +570,6 @@ test "database read failure returns 500 rather than empty or not found" {
         let _ = gantry.db.exec("DROP TABLE pillars", [])?
         let r_home = dispatch_test(app, gantry.web.test_request("GET", "/", [])?, mut cache)
         assert r_home.status == 500u16
-        let r_bad_week = dispatch_test(app, gantry.web.test_request("GET", "/schedule?week=banana", [])?, mut cache)
-        assert r_bad_week.status == 400u16
         let r_bad_date = dispatch_test(app, gantry.web.test_request("GET", "/wod?date=not-a-date", [])?, mut cache)
         assert r_bad_date.status == 400u16
     }
