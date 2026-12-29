@@ -1,0 +1,384 @@
+namespace gantry.assets
+
+pub const YEAR_SECS: u64 = 31_556_952u64
+pub const DEFAULT_INLINE_LIMIT: u64 = 16_384u64
+
+@derive(Eq, Show)
+pub struct Asset {
+    pub name: str
+    pub digested: str
+    pub content_type: str
+    pub body: Vec<u8>
+    pub gzipped: Option<Vec<u8>>
+    pub etag: str
+    pub csp_hash: str
+}
+
+pub struct Assets {
+    pub prefix: str = "/assets/"
+    priv by_name: Map<str, str>
+    priv by_digest: Map<str, Asset>
+    priv public_files: Map<str, Asset>
+}
+
+pub fn Assets.new(prefix: str = "/assets/") -> Assets {
+    Assets {
+        prefix: if prefix.is_empty() { "/assets/" } else { prefix.clone() },
+        by_name: Map.new<str, str>(),
+        by_digest: Map.new<str, Asset>(),
+        public_files: Map.new<str, Asset>(),
+    }
+}
+
+pub fn content_type_for(name: str) -> str {
+    let lower = std.text.ascii_lower_str(name)
+    if lower.ends_with(".css") { return "text/css; charset=utf-8" }
+    if lower.ends_with(".js") || lower.ends_with(".mjs") { return "application/javascript; charset=utf-8" }
+    if lower.ends_with(".json") { return "application/json; charset=utf-8" }
+    if lower.ends_with(".svg") { return "image/svg+xml" }
+    if lower.ends_with(".png") { return "image/png" }
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") { return "image/jpeg" }
+    if lower.ends_with(".webp") { return "image/webp" }
+    if lower.ends_with(".avif") { return "image/avif" }
+    if lower.ends_with(".woff2") { return "font/woff2" }
+    if lower.ends_with(".wasm") { return "application/wasm" }
+    if lower.ends_with(".webmanifest") { return "application/manifest+json; charset=utf-8" }
+    if lower.ends_with(".glb") { return "model/gltf-binary" }
+    if lower.ends_with(".txt") { return "text/plain; charset=utf-8" }
+    if lower.ends_with(".html") { return "text/html; charset=utf-8" }
+    "application/octet-stream"
+}
+
+pub fn fingerprint_name(name: str, digest_hex8: str) -> str {
+    let last_dot: Option<u64> = .None
+    for i in 0..name.len() {
+        if name.byte(i) == '.' {
+            last_dot = .Some(i)
+        }
+    }
+    if last_dot is .Some(dot) {
+        let stem = name[0..dot].clone()
+        let ext = name[dot..name.len()].clone()
+        "$stem-$digest_hex8$ext"
+    } else {
+        "$name-$digest_hex8"
+    }
+}
+
+pub fn csp_sha256(data: [u8]) -> str {
+    let sum = std.crypto.sha256(data)
+    let b64 = std.enc.base64_str(sum, std.enc.Base64.Standard)
+    "'sha256-$b64'"
+}
+
+pub fn Assets.register(mut a: Assets, name: str, data: [u8]) {
+    let ct = content_type_for(name)
+    let owned: Vec<u8> = []
+    for b in data {
+        owned.push(b)
+    }
+    let sum = std.crypto.sha256(owned)
+    let hex8 = std.enc.hex_32(sum)[0..8].clone()
+    let digested = fingerprint_name(name, hex8)
+    let etag = "\"$hex8\""
+    let hash = csp_sha256(owned)
+    let gz: Option<Vec<u8>> = if gantry.compress.compressible(ct) && !owned.is_empty() {
+        .Some(gantry.compress.gzip_bytes(owned))
+    } else {
+        .None
+    }
+    let asset = Asset {
+        name: name.clone(),
+        digested: digested.clone(),
+        content_type: ct,
+        body: move owned,
+        gzipped: move gz,
+        etag,
+        csp_hash: hash,
+    }
+    a.by_name.insert(name.clone(), digested.clone())
+    a.by_digest.insert(move digested, move asset)
+}
+
+pub fn Assets.register_text(mut a: Assets, name: str, content: str) {
+    a.register(name, std.bytes.of_str(content))
+}
+
+pub fn Assets.register_public(mut a: Assets, name: str, data: [u8]) {
+    let ct = content_type_for(name)
+    let owned: Vec<u8> = []
+    for b in data {
+        owned.push(b)
+    }
+    let sum = std.crypto.sha256(owned)
+    let hex8 = std.enc.hex_32(sum)[0..8].clone()
+    let etag = "\"$hex8\""
+    let hash = csp_sha256(owned)
+    let gz: Option<Vec<u8>> = if gantry.compress.compressible(ct) && !owned.is_empty() {
+        .Some(gantry.compress.gzip_bytes(owned))
+    } else {
+        .None
+    }
+    let asset = Asset {
+        name: name.clone(),
+        digested: name.clone(),
+        content_type: ct,
+        body: move owned,
+        gzipped: move gz,
+        etag,
+        csp_hash: hash,
+    }
+    a.public_files.insert(name.clone(), move asset)
+}
+
+pub fn Assets.read_bytes(a: Assets, name: str) -> Option<Vec<u8>> {
+    if a.by_name.get_view(name) is .Some(digested) {
+        if a.by_digest.get_view(digested) is .Some(asset) {
+            return .Some(asset.body.clone())
+        }
+    }
+    if a.public_files.get_view(name) is .Some(asset) {
+        return .Some(asset.body.clone())
+    }
+    .None
+}
+
+pub fn Assets.public_path(a: Assets, name: str) -> str {
+    if a.public_files.contains(name) {
+        "/$name"
+    } else {
+        a.path(name) ?? "/$name"
+    }
+}
+
+pub fn Assets.rewrite_css_urls(a: Assets, css: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(css.len() + 256)
+    let i: u64 = 0u64
+    let n = css.len()
+    while i < n {
+        let pos_opt: Option<u64> = try { .Some(css.find_from("url(", i)?) } catch { NotFound { .. } => .None }
+        let .Some(pos) = pos_opt else {
+            out.push_str(css[i..n].clone())
+            break
+        }
+        out.push_str(css[i..pos].clone())
+        let end_opt: Option<u64> = try { .Some(css.find_from(")", pos + 4)?) } catch { NotFound { .. } => .None }
+        let .Some(end) = end_opt else {
+            out.push_str(css[pos..n].clone())
+            break
+        }
+        let inner = css[(pos + 4)..end].trim().clone()
+        let quote: str = ""
+        let target = inner.clone()
+        if target.len() >= 2 && (target.byte(0) == '"' || target.byte(0) == '\'') && target.byte(target.len() - 1) == target.byte(0) {
+            quote = target[0..1].clone()
+            target = target[1..(target.len() - 1)].clone()
+        }
+        let lookup_name = if target.starts_with(a.prefix) {
+            target[a.prefix.len()..target.len()].clone()
+        } else {
+            target.clone()
+        }
+        if a.path(lookup_name) is .Some(resolved) {
+            out.push_str("url($quote$resolved$quote)")
+        } else {
+            out.push_str(css[pos..(end + 1)].clone())
+        }
+        i = end + 1
+    }
+    out.to_str() ?? css.clone()
+}
+
+pub fn Assets.load_dir(mut a: Assets, root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Load non-CSS assets first so CSS url(...) rewriting resolves fingerprinted font/image paths
+    let subdirs: Vec<str> = ["fonts", "images", "js", "wasm"]
+    for sub in subdirs {
+        let full = std.path.join(root, sub)
+        if std.sys.Fs.exists(full)? {
+            load_subdir(mut a, full, "", false, false)?
+        }
+    }
+    let pub_dir = std.path.join(root, "public")
+    if std.sys.Fs.exists(pub_dir)? {
+        load_subdir(mut a, pub_dir, "", true, false)?
+    }
+    let css_dir = std.path.join(root, "css")
+    if std.sys.Fs.exists(css_dir)? {
+        load_subdir(mut a, css_dir, "", false, true)?
+    }
+}
+
+priv fn load_subdir(
+    mut a: Assets,
+    dir: str,
+    rel: str,
+    is_public: bool,
+    is_css: bool,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    for item in entries {
+        let full = std.path.join(dir, item.name)
+        let name = if rel.is_empty() { item.name.clone() } else { "$rel/${item.name}" }
+        match item.kind {
+            .Dir => load_subdir(mut a, full, name, is_public, is_css)?,
+            .File => {
+                let bytes = std.sys.Fs.read(full)?
+                if is_public {
+                    a.register_public(name, bytes)
+                } else if is_css && name.ends_with(".css") {
+                    let text = std.text.from_utf8(bytes) ?? ""
+                    let rewritten = a.rewrite_css_urls(text)
+                    a.register_text(name, rewritten)
+                } else {
+                    a.register(name, bytes)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn Assets.bundle_css(mut a: Assets, bundle_name: str, names: [str]) {
+    let out = std.bytes.Bytes.new()
+    for n in names {
+        if a.by_name.get_view(n) is .Some(digested) {
+            if a.by_digest.get_view(digested) is .Some(asset) {
+                out.push_bytes(asset.body)
+                out.push_byte('\n')
+            }
+        }
+    }
+    let joined = out.to_str() ?? ""
+    a.register_text(bundle_name, joined)
+}
+
+pub fn Assets.serve_public(a: Assets, req: http.Request, request_path: str) -> Option<http.Response> {
+    if !request_path.starts_with("/") || request_path.len() <= 1 {
+        return .None
+    }
+    let name = request_path[1..request_path.len()].clone()
+    let .Some(asset) = a.public_files.get_view(name) else { return .None }
+    let cc = "public, max-age=86400"
+    if req.header("If-None-Match") is .Some(inm) {
+        if inm.trim() == asset.etag {
+            return .Some(http.Response.empty(304u16).with_header("ETag", asset.etag.clone()).with_header("Cache-Control", cc))
+        }
+    }
+    .Some(
+        http.Response.bytes(200u16, asset.body.clone())
+            .with_content_type(asset.content_type.clone())
+            .with_header("ETag", asset.etag.clone())
+            .with_header("Cache-Control", cc),
+    )
+}
+
+pub fn Assets.path(a: Assets, name: str) -> Option<str> {
+    let .Some(digested) = a.by_name.get_view(name) else { return .None }
+    .Some("${a.prefix}$digested")
+}
+
+pub fn Assets.csp_hash(a: Assets, name: str) -> Option<str> {
+    let .Some(digested) = a.by_name.get_view(name) else { return .None }
+    let .Some(asset) = a.by_digest.get_view(digested) else { return .None }
+    .Some(asset.csp_hash.clone())
+}
+
+pub fn Assets.style_tag(a: Assets, name: str, inline_limit: u64 = DEFAULT_INLINE_LIMIT) -> html.Html {
+    let .Some(digested) = a.by_name.get_view(name) else { return html.Html.empty() }
+    let .Some(asset) = a.by_digest.get_view(digested) else { return html.Html.empty() }
+    if asset.body.len() <= inline_limit {
+        let css = std.text.from_utf8(asset.body.clone()) ?? ""
+        return html.Html.raw_trusted("<style>$css</style>")
+    }
+    let href = "${a.prefix}$digested"
+    html.build { mut b =>
+        b.void_element("link", [("rel", "stylesheet"), ("href", href.clone())])
+    }
+}
+
+pub fn Assets.script_tag(a: Assets, name: str, defer_load: bool = true, is_module: bool = false) -> html.Html {
+    let .Some(src) = a.path(name) else { return html.Html.empty() }
+    let url = try { html.Url.parse_local(src.clone())? } catch { _ => html.Url.raw_trusted(src.clone()) }
+    let attrs = html.Attrs.new()
+    if is_module {
+        attrs = attrs.set("type", "module")
+    } else if defer_load {
+        attrs = attrs.flag("defer")
+    }
+    html.build { mut b =>
+        b.script_src(url, attrs)
+    }
+}
+
+pub fn Assets.serve(a: Assets, req: http.Request, request_path: str) -> Option<http.Response> {
+    if !request_path.starts_with(a.prefix) {
+        return .None
+    }
+    let digested = request_path[a.prefix.len()..request_path.len()].clone()
+    let .Some(asset) = a.by_digest.get_view(digested) else { return .None }
+    let cc = "public, max-age=$YEAR_SECS, immutable"
+    if req.header("If-None-Match") is .Some(inm) {
+        if inm.trim() == asset.etag {
+            return .Some(
+                http.Response.empty(304u16)
+                    .with_header("ETag", asset.etag.clone())
+                    .with_header("Cache-Control", cc),
+            )
+        }
+    }
+    let ae = req.header("Accept-Encoding") ?? ""
+    if asset.gzipped is .Some(gz) && gantry.compress.accepts_gzip(ae) {
+        return .Some(
+            http.Response.bytes(200u16, gz.clone())
+                .with_content_type(asset.content_type.clone())
+                .with_header("Content-Encoding", "gzip")
+                .with_header("Vary", "Accept-Encoding")
+                .with_header("ETag", asset.etag.clone())
+                .with_header("Cache-Control", cc),
+        )
+    }
+    .Some(
+        http.Response.bytes(200u16, asset.body.clone())
+            .with_content_type(asset.content_type.clone())
+            .with_header("ETag", asset.etag.clone())
+            .with_header("Cache-Control", cc)
+            .with_header("Vary", "Accept-Encoding"),
+    )
+}
+
+pub struct ImportMap {
+    priv imports: std.OrderedMap<str, str>
+}
+
+pub fn ImportMap.new() -> ImportMap {
+    ImportMap { imports: std.OrderedMap.new<str, str>() }
+}
+
+pub fn ImportMap.pin(mut m: ImportMap, module_name: str, asset_path: str) {
+    m.imports.insert(module_name.clone(), asset_path.clone())
+}
+
+pub fn ImportMap.json(m: ImportMap) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"imports\":{")
+    let entries = m.imports.entries()
+    for i in 0..entries.len() {
+        if i > 0 {
+            b.push_byte(',')
+        }
+        let k = std.json.encode<str>(entries[i].0)
+        let v = std.json.encode<str>(entries[i].1)
+        b.push_str("$k:$v")
+    }
+    b.push_str("}}")
+    b.to_str() ?? "{\"imports\":{}}"
+}
+
+pub fn ImportMap.tag(m: ImportMap) -> html.Html {
+    let json = m.json()
+    html.Html.raw_trusted("<script type=\"importmap\">$json</script>")
+}
+
+pub fn ImportMap.csp_hash(m: ImportMap) -> str {
+    csp_sha256(std.bytes.of_str(m.json()))
+}

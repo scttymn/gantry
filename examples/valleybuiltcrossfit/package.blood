@@ -1,0 +1,14 @@
+Package {
+    name: "valleybuiltcrossfit"
+    entry: "valleybuiltcrossfit.main"
+    deps: [
+        Dep { name: "gantry", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "html", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "regex", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "yaml", source: .Blood }
+    ]
+}

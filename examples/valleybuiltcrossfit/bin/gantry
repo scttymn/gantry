@@ -1,0 +1,100 @@
+#!/bin/sh
+set -eu
+
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$root"
+cache=$root/.gantry/bin
+export PATH="$HOME/.blood/bin:$PATH"
+
+houston_version="v0.5.12"
+houston_base=${HOUSTON_RELEASE_BASE:-https://github.com/scttymn/houston/releases/download}
+
+die() {
+  printf '%s\n' "bin/gantry: $*" >&2
+  exit 1
+}
+
+os=$(uname -s | tr '[:upper:]' '[:lower:]')
+case $(uname -m) in
+  x86_64 | amd64) arch=amd64 ;;
+  arm64 | aarch64) arch=arm64 ;;
+  *) arch=$(uname -m) ;;
+esac
+case $os in
+  darwin | linux) ;;
+  *) die "$os isn't a supported system" ;;
+esac
+case $arch in
+  amd64 | arm64) ;;
+  *) die "$arch isn't a supported architecture" ;;
+esac
+
+file_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  else
+    return 1
+  fi
+}
+
+sums_entry() {
+  awk -v want="$1" '
+    NF >= 2 {
+      f = $2
+      sub(/^\*/, "", f)
+      if (f == want && $1 ~ /^[0-9a-fA-F]{64}$/) { print tolower($1); found = 1; exit 0 }
+    }
+    END { if (!found) exit 1 }
+  '
+}
+
+if [ -n "${GANTRY_BIN:-}" ]; then
+  [ -x "$GANTRY_BIN" ] || die "GANTRY_BIN ($GANTRY_BIN) isn't executable"
+elif [ -x "$cache/gantry" ]; then
+  GANTRY_BIN="$cache/gantry"
+elif [ -x "$root/../../bin/gantry" ]; then
+  GANTRY_BIN="$root/../../bin/gantry"
+elif [ -x "$root/../bin/gantry" ]; then
+  GANTRY_BIN="$root/../bin/gantry"
+elif command -v gantry >/dev/null 2>&1; then
+  GANTRY_BIN=$(command -v gantry)
+else
+  die "no gantry binary found (build it with: blood build gantry_cli.main -o bin/gantry)"
+fi
+
+if named=$("$GANTRY_BIN" houston-release 2>/dev/null) && printf '%s\n' "$named" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+  houston_version=$named
+  houston_pins=$("$GANTRY_BIN" houston-release --sha256 2>/dev/null) || houston_pins=""
+else
+  houston_pins=""
+fi
+
+if [ -n "${HOUSTON_BIN:-}" ]; then
+  [ -x "$HOUSTON_BIN" ] || die "HOUSTON_BIN ($HOUSTON_BIN) isn't executable"
+  mkdir -p "$cache"
+  ln -sfn "$HOUSTON_BIN" "$cache/houston"
+elif ! command -v houston >/dev/null 2>&1; then
+  remote="houston-$os-$arch"
+  kept="houston-$houston_version-$os-$arch"
+  dest="$cache/$kept"
+  mkdir -p "$cache"
+  if [ ! -x "$dest" ]; then
+    command -v curl >/dev/null 2>&1 || die "curl is required to fetch houston $houston_version"
+    partial="$cache/.$kept.$$"
+    printf '%s\n' "bin/gantry: fetching houston $houston_version ($os/$arch)..." >&2
+    curl -fsSL --proto =https --retry 3 --retry-delay 1 -o "$partial" "$houston_base/$houston_version/$remote" || { rm -f "$partial"; die "could not download houston $houston_version"; }
+    if [ -n "$houston_pins" ]; then
+      want=$(printf '%s\n' "$houston_pins" | sums_entry "$remote") || { rm -f "$partial"; die "no pinned checksum for $remote"; }
+      got=$(file_sha256 "$partial") || { rm -f "$partial"; die "could not hash $remote"; }
+      [ "$got" = "$want" ] || { rm -f "$partial"; die "$remote from $houston_version failed its checksum"; }
+    fi
+    chmod 755 "$partial"
+    mv -f "$partial" "$dest"
+  fi
+  ln -sfn "$kept" "$cache/houston"
+fi
+
+export PATH="$cache:$PATH"
+exec "$GANTRY_BIN" "$@"

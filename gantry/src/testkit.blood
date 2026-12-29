@@ -1,0 +1,435 @@
+namespace gantry.testkit
+
+@derive(Eq, Show)
+pub enum Error {
+    InvalidYaml { detail: str }
+    InvalidFeature { detail: str }
+    MigrationFailed(gantry.db.Error)
+    Io(std.sys.IoError)
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Role {
+    Public
+    SignedIn
+    Admin
+}
+
+pub fn Role.rank(r: Role) -> u8 {
+    match r {
+        .Public => 0u8,
+        .SignedIn => 1u8,
+        .Admin => 2u8,
+    }
+}
+
+pub fn Role.label(r: Role) -> str {
+    match r {
+        .Public => "public",
+        .SignedIn => "signed-in",
+        .Admin => "admin",
+    }
+}
+
+pub fn parse_role(s: str) -> Option<Role> {
+    match std.text.ascii_lower_str(s.trim()) {
+        "public" => .Some(Role.Public),
+        "signed-in" => .Some(Role.SignedIn),
+        "admin" => .Some(Role.Admin),
+        _ => .None,
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Visit {
+    pub path: str
+    pub status: u16 = 200u16
+    pub selector: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Feature {
+    pub name: str
+    pub routes: Vec<str>
+    pub role: Role
+    pub cacheable: bool = false
+    pub visit: Vec<Visit> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct VisitResult {
+    pub path: str
+    pub role: str
+    pub status: u16
+    pub allowed: bool
+    pub passed: bool
+    pub error: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct FeatureResult {
+    pub name: str
+    pub role: str
+    pub cacheable: bool
+    pub passed: bool
+    pub visits: Vec<VisitResult>
+    pub errors: Vec<str>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct VerifyReport {
+    pub passed: bool
+    pub failures: u64
+    pub routes: u64
+    pub unmapped_routes: Vec<str>
+    pub features: Vec<FeatureResult>
+}
+
+pub fn test_migrations(sources: [gantry.db.MigrationSource], table: str = "app_migrations") needs { sql.Db } fails { Error } {
+    let applied = try {
+        gantry.db.migrate(sources, table)?
+    } catch {
+        e => fail Error.MigrationFailed(e),
+    }
+    let undone = try {
+        gantry.db.rollback(sources, table, applied)?
+    } catch {
+        e => fail Error.MigrationFailed(e),
+    }
+    if undone.len() != applied {
+        fail Error.InvalidFeature { detail: "rollback count ${undone.len()} != applied count $applied" }
+    }
+    let reapplied = try {
+        gantry.db.migrate(sources, table)?
+    } catch {
+        e => fail Error.MigrationFailed(e),
+    }
+    if reapplied != applied {
+        fail Error.InvalidFeature { detail: "re-migrate count $reapplied != initial count $applied" }
+    }
+}
+
+pub fn parse_features_yaml(input: str) -> Vec<Feature> fails { Error } {
+    let doc = try {
+        yaml.parse(input)?
+    } catch {
+        yaml.Error { msg, line, .. } => fail Error.InvalidYaml { detail: "line $line: $msg" },
+    }
+    let .Some(root) = doc.root_id() else {
+        fail Error.InvalidYaml { detail: "empty YAML document" }
+    }
+    let .Some(feat_seq) = doc.get(root, "features") else {
+        fail Error.InvalidFeature { detail: "missing top-level 'features' list" }
+    }
+    if !(doc.kind(feat_seq) is .Seq) {
+        fail Error.InvalidFeature { detail: "'features' must be a sequence" }
+    }
+    let seen = Set.new<str>()
+    let out: Vec<Feature> = []
+    let count = doc.child_count(feat_seq)
+    for i in 0..count {
+        let .Some(item) = doc.at(feat_seq, i) else { continue }
+        let name = match doc.get(item, "name") {
+            .Some(n) => (doc.as_str(n) ?? "").trim(),
+            .None => "",
+        }
+        if name.is_empty() {
+            fail Error.InvalidFeature { detail: "feature #$i has no name" }
+        }
+        if !seen.insert(name.clone()) {
+            fail Error.InvalidFeature { detail: "duplicate feature name '$name'" }
+        }
+        let role_str = match doc.get(item, "role") {
+            .Some(r) => doc.as_str(r) ?? "",
+            .None => "public",
+        }
+        let .Some(role) = parse_role(role_str) else {
+            fail Error.InvalidFeature { detail: "feature '$name' has invalid role '$role_str' (expected public, signed-in, or admin)" }
+        }
+        let cacheable = match doc.get(item, "cacheable") {
+            .Some(c) => doc.as_bool(c) ?? false,
+            .None => false,
+        }
+        let routes: Vec<str> = []
+        if doc.get(item, "routes") is .Some(rseq) {
+            for ri in 0..doc.child_count(rseq) {
+                if doc.at(rseq, ri) is .Some(rn) {
+                    let rv = (doc.as_str(rn) ?? "").trim()
+                    if !rv.is_empty() {
+                        routes.push(move rv)
+                    }
+                }
+            }
+        }
+        if routes.is_empty() {
+            fail Error.InvalidFeature { detail: "feature '$name' has no routes" }
+        }
+        let visits: Vec<Visit> = []
+        if doc.get(item, "visit") is .Some(vseq) {
+            for vi in 0..doc.child_count(vseq) {
+                let .Some(vn) = doc.at(vseq, vi) else { continue }
+                let vpath = match doc.get(vn, "path") {
+                    .Some(p) => (doc.as_str(p) ?? "").trim(),
+                    .None => "",
+                }
+                if !vpath.starts_with("/") {
+                    fail Error.InvalidFeature { detail: "feature '$name' visit '$vpath' must start with /" }
+                }
+                let vstatus = match doc.get(vn, "status") {
+                    .Some(st) => (doc.as_u64(st) ?? 200u64).to_u16(),
+                    .None => 200u16,
+                }
+                let vsel = match doc.get(vn, "selector") {
+                    .Some(sel) => (doc.as_str(sel) ?? "").trim(),
+                    .None => "",
+                }
+                visits.push(Visit { path: vpath, status: vstatus, selector: vsel })
+            }
+        }
+        out.push(Feature { name, routes: move routes, role, cacheable, visit: move visits })
+    }
+    out
+}
+
+pub fn load_features(path: str) -> Vec<Feature> needs { std.sys.Fs } fails { Error } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { path, kind } => fail Error.Io(std.sys.IoError { path, kind }),
+        Malformed { .. } => fail Error.InvalidYaml { detail: "file is not valid UTF-8" },
+    }
+    parse_features_yaml(text)?
+}
+
+pub fn route_covered(pattern: str, method: str, path: str) -> bool {
+    let p = pattern.trim()
+    let space_opt: Option<u64> = try { .Some(p.find(" ")?) } catch { NotFound { .. } => .None }
+    let (pat_method, pat_path) = if space_opt is .Some(idx) {
+        (std.text.ascii_upper_str(p[0..idx].trim().clone()), p[(idx + 1)..p.len()].trim().clone())
+    } else {
+        ("", p)
+    }
+    if !pat_method.is_empty() && pat_method != std.text.ascii_upper_str(method) {
+        return false
+    }
+    if pat_path == path {
+        return true
+    }
+    if pat_path.ends_with("/") && pat_path.len() > 1 {
+        let base = pat_path[0..(pat_path.len() - 1)].clone()
+        return path == base || path.starts_with(pat_path)
+    }
+    false
+}
+
+pub fn unmapped_routes(routes: [gantry.web.RouteInfo], features: [Feature]) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in routes {
+        if r.path == "/up" || r.path.starts_with("/_gantry/") {
+            continue
+        }
+        let covered = false
+        for f in features {
+            for pat in f.routes {
+                if route_covered(pat, r.method, r.path) {
+                    covered = true
+                    break
+                }
+            }
+            if covered {
+                break
+            }
+        }
+        if !covered {
+            out.push("${r.method} ${r.path}")
+        }
+    }
+    out
+}
+
+pub fn has_selector(html_body: str, selector: str) -> bool {
+    let sel = selector.trim()
+    if sel.is_empty() {
+        return true
+    }
+    // Support: tag ("h1"), #id ("#posts"), tag#id ("form#new_post"), .class (".flash"), tag.class ("div.flash")
+    let hash_opt: Option<u64> = try { .Some(sel.find("#")?) } catch { NotFound { .. } => .None }
+    if hash_opt is .Some(idx) {
+        let tag = sel[0..idx].clone()
+        let id = sel[(idx + 1)..sel.len()].clone()
+        let id_match = html_body.contains("id=\"$id\"") || html_body.contains("id='$id'")
+        if tag.is_empty() {
+            return id_match
+        }
+        return id_match && (html_body.contains("<$tag ") || html_body.contains("<$tag>"))
+    }
+    let dot_opt: Option<u64> = try { .Some(sel.find(".")?) } catch { NotFound { .. } => .None }
+    if dot_opt is .Some(idx) {
+        let tag = sel[0..idx].clone()
+        let cls = sel[(idx + 1)..sel.len()].clone()
+        let cls_match = html_body.contains("class=\"$cls\"") || html_body.contains("class=\"$cls ") || html_body.contains(" $cls\"") || html_body.contains(" $cls ")
+        if tag.is_empty() {
+            return cls_match
+        }
+        return cls_match && (html_body.contains("<$tag ") || html_body.contains("<$tag>"))
+    }
+    html_body.contains("<$sel>") || html_body.contains("<$sel ")
+}
+
+pub fn verify_features(
+    routes: [gantry.web.RouteInfo],
+    features: [Feature],
+    visit_as: (Role, str, Option<str>) -> http.Response from { visit_as },
+) -> VerifyReport {
+    let unmapped = unmapped_routes(routes, features)
+    let failures: u64 = unmapped.len()
+    let results: Vec<FeatureResult> = []
+
+    for f in features {
+        let visits_out: Vec<VisitResult> = []
+        let errs: Vec<str> = []
+        for v in f.visit {
+            let roles: Vec<Role> = [Role.Public, Role.SignedIn]
+            for r in roles {
+                let allowed = r.rank() >= f.role.rank()
+                let resp = visit_as(r, v.path, .None)
+                let body = std.text.from_utf8_slice(resp.body.as_bytes()) ?? ""
+                let ok = true
+                let err_msg = ""
+                if allowed {
+                    if resp.status != v.status {
+                        ok = false
+                        err_msg = "expected status ${v.status}, got ${resp.status}"
+                    } else if !v.selector.is_empty() && !has_selector(body, v.selector) {
+                        ok = false
+                        err_msg = "missing selector '${v.selector}'"
+                    }
+                    if ok && f.cacheable && r is .Public {
+                        let etag = resp.header("ETag") ?? ""
+                        if etag.is_empty() {
+                            ok = false
+                            err_msg = "cacheable feature missing ETag header"
+                        } else {
+                            let cond = visit_as(r, v.path, .Some(etag))
+                            if cond.status != 304u16 {
+                                ok = false
+                                err_msg = "expected 304 for If-None-Match, got ${cond.status}"
+                            }
+                        }
+                    }
+                } else {
+                    if resp.status == 200u16 {
+                        ok = false
+                        err_msg = "disallowed role ${r.label()} received 200 OK"
+                    }
+                }
+                if !ok {
+                    failures += 1
+                    errs.push("${v.path} (${r.label()}): $err_msg")
+                }
+                visits_out.push(VisitResult {
+                    path: v.path.clone(),
+                    role: r.label(),
+                    status: resp.status,
+                    allowed,
+                    passed: ok,
+                    error: err_msg,
+                })
+            }
+        }
+        let passed = errs.is_empty()
+        results.push(FeatureResult {
+            name: f.name.clone(),
+            role: f.role.label(),
+            cacheable: f.cacheable,
+            passed,
+            visits: move visits_out,
+            errors: move errs,
+        })
+    }
+
+    VerifyReport {
+        passed: failures == 0u64,
+        failures,
+        routes: routes.len(),
+        unmapped_routes: move unmapped,
+        features: move results,
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct BrokenLink {
+    pub from_path: str
+    pub target: str
+    pub status: u16
+}
+
+pub fn extract_local_refs(html_body: str) -> Vec<str> {
+    let out: Vec<str> = []
+    extract_attr_refs(html_body, "href=\"", mut out)
+    extract_attr_refs(html_body, "src=\"", mut out)
+    out
+}
+
+priv fn extract_attr_refs(html_body: str, needle: str, mut out: Vec<str>) {
+    let pos: u64 = 0u64
+    while pos < html_body.len() {
+        let found: Option<u64> = try { .Some(html_body.find_from(needle, pos)?) } catch { NotFound { .. } => .None }
+        let .Some(start) = found else { break }
+        let val_start = start + needle.len()
+        let end_opt: Option<u64> = try { .Some(html_body.find_from("\"", val_start)?) } catch { NotFound { .. } => .None }
+        let .Some(val_end) = end_opt else { break }
+        let val = html_body[val_start..val_end].clone()
+        if val.starts_with("/") && !val.starts_with("//") && !val.starts_with("/live") && !val.starts_with("/_gantry/") {
+            if !out.contains(val) {
+                out.push(move val)
+            }
+        }
+        pos = val_end + 1
+    }
+}
+
+pub fn crawl(
+    start_paths: [str],
+    fetch: str -> http.Response from { fetch },
+) -> Vec<BrokenLink> {
+    let visited = Set.new<str>()
+    let queue: Vec<str> = []
+    for p in start_paths {
+        queue.push(p.clone())
+    }
+    let broken: Vec<BrokenLink> = []
+    let idx: u64 = 0u64
+    while idx < queue.len() {
+        let cur = queue[idx].clone()
+        idx += 1
+        if !visited.insert(cur.clone()) {
+            continue
+        }
+        let resp = fetch(cur)
+        if resp.status >= 400u16 {
+            broken.push(BrokenLink { from_path: cur.clone(), target: cur.clone(), status: resp.status })
+            continue
+        }
+        let ct = std.text.ascii_lower_str(resp.content_type)
+        if !ct.contains("text/html") {
+            continue
+        }
+        let body = std.text.from_utf8_slice(resp.body.as_bytes()) ?? ""
+        for target in extract_local_refs(body) {
+            if visited.contains(target) {
+                continue
+            }
+            let r = fetch(target)
+            if r.status >= 400u16 {
+                broken.push(BrokenLink { from_path: cur.clone(), target: target.clone(), status: r.status })
+                let _ = visited.insert(target.clone())
+            } else if std.text.ascii_lower_str(r.content_type).contains("text/html") {
+                queue.push(target.clone())
+            } else {
+                let _ = visited.insert(target.clone())
+            }
+        }
+    }
+    broken
+}

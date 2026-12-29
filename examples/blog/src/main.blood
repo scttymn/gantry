@@ -1,0 +1,663 @@
+namespace blog
+
+pub const ROUTE_HOME: u32 = 1u32
+pub const ROUTE_POSTS_INDEX: u32 = 2u32
+pub const ROUTE_POSTS_NEW: u32 = 3u32
+pub const ROUTE_POSTS_CREATE: u32 = 4u32
+pub const ROUTE_POSTS_SHOW: u32 = 5u32
+pub const ROUTE_POSTS_DELETE: u32 = 6u32
+pub const ROUTE_SIGNUP: u32 = 7u32
+pub const ROUTE_LOGIN: u32 = 8u32
+pub const ROUTE_LOGOUT: u32 = 9u32
+pub const ROUTE_ASSET: u32 = 10u32
+pub const ROUTE_INBOX: u32 = 11u32
+pub const ROUTE_ROUTES_JSON: u32 = 12u32
+pub const ROUTE_LIVE: u32 = 13u32
+
+priv const LIVE_CLIENT_JS: str = """
+(function () {
+  "use strict";
+  document.querySelectorAll("turbo-stream-source[src]").forEach(function (el) {
+    var src = el.getAttribute("src");
+    if (!src) return;
+    var es = new EventSource(src);
+    es.onmessage = function (ev) {
+      var doc = new DOMParser().parseFromString(ev.data, "text/html");
+      doc.querySelectorAll("turbo-stream").forEach(function (stream) {
+        var action = stream.getAttribute("action");
+        var target = stream.getAttribute("target");
+        var tpl = stream.querySelector("template");
+        if (action === "refresh") { location.reload(); return; }
+        var dest = target ? document.getElementById(target) : null;
+        if (!dest) return;
+        if (action === "remove") { dest.remove(); return; }
+        if (!tpl) return;
+        var frag = document.importNode(tpl.content, true);
+        if (action === "prepend") dest.prepend(frag);
+        else if (action === "append") dest.append(frag);
+        else if (action === "replace") dest.replaceWith(frag);
+        else if (action === "update") dest.replaceChildren(frag);
+      });
+    };
+  });
+})();
+"""
+
+@derive(Eq, Show, std.Json)
+pub struct Post {
+    pub id: i64
+    pub title: str
+    pub body: str
+    pub author_email: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct NotifyArgs {
+    pub post_id: i64
+    pub title: str
+    pub author_email: str
+}
+
+pub struct App {
+    pub router: gantry.web.Router
+    pub signer: gantry.sign.Signer
+    pub assets: gantry.assets.Assets
+    pub live: gantry.live.Hub
+    pub site: gantry.meta.Site
+    pub hash_cfg: gantry.auth.HashConfig
+}
+
+pub fn post_migrations() -> Vec<gantry.db.MigrationSource> {
+    [
+        gantry.db.MigrationSource {
+            name: "00001_create_posts.sql",
+            sql: """
+-- migrate:up
+CREATE TABLE IF NOT EXISTS posts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    author_email TEXT NOT NULL,
+    created_at BIGINT NOT NULL
+);
+-- migrate:down
+DROP TABLE IF EXISTS posts;
+""",
+        },
+    ]
+}
+
+pub fn migrate_all() needs { sql.Db } fails { gantry.db.Error } {
+    let _ = gantry.db.migrate(gantry.auth.migrations(), "gantry_auth_migrations")?
+    let _ = gantry.db.migrate(gantry.jobs.migrations(), "gantry_jobs_migrations")?
+    let _ = gantry.db.migrate(gantry.storage.migrations(), "gantry_storage_migrations")?
+    let _ = gantry.db.migrate(post_migrations(), "app_migrations")?
+    gantry.db.ensure_version_table()?
+}
+
+pub fn build_app(
+    secret: str,
+    fast_hash: bool = false,
+    dev_mode: bool = false,
+    dev_reload: bool = false,
+    dev_panel_html: str = "",
+) -> App needs { std.sys.Random } fails { gantry.sign.Error } {
+    let signer = gantry.sign.Signer.from_str(secret)?
+    let assets = gantry.assets.Assets.new("/assets/")
+    assets.register_text("site.css", "body{font-family:system-ui,sans-serif;max-width:44rem;margin:2rem auto;padding:0 1rem;line-height:1.6}h1{margin-bottom:.5rem}.flash{padding:.75rem;background:#eef;border-radius:6px}")
+    assets.register_text("live.js", LIVE_CLIENT_JS.clone())
+
+    let css_hash = assets.csp_hash("site.css") ?? ""
+    let rt = gantry.web.Router.new()
+    rt.security = gantry.web.Security {
+        hsts_seconds: 31_536_000u64,
+        csp: gantry.web.content_security_policy("", css_hash),
+    }
+    if dev_mode {
+        rt.dev_timing = true
+        if dev_reload {
+            rt.dev_reload = .Some(gantry.web.ReloadState.new())
+        }
+        rt.dev_panel_html = dev_panel_html.clone()
+    }
+
+    rt.cached_get("/", ROUTE_HOME)
+    rt.resources("/posts", gantry.web.ResourceIds {
+        index: .Some(ROUTE_POSTS_INDEX),
+        new_form: .Some(ROUTE_POSTS_NEW),
+        create: .Some(ROUTE_POSTS_CREATE),
+        show: .Some(ROUTE_POSTS_SHOW),
+        delete: .Some(ROUTE_POSTS_DELETE),
+    })
+    rt.post("/signup", ROUTE_SIGNUP)
+    rt.post("/login", ROUTE_LOGIN)
+    rt.post("/logout", ROUTE_LOGOUT)
+    rt.get("/assets/{file}", ROUTE_ASSET)
+    rt.get("/live", ROUTE_LIVE)
+    rt.get("/dev/inbox", ROUTE_INBOX)
+    rt.get("/routes.json", ROUTE_ROUTES_JSON)
+
+    let live = gantry.live.Hub.new(signer)
+    let site = gantry.meta.Site {
+        name: "Gantry Blood Blog",
+        url: "https://blog.example.com",
+    }
+    let hash_cfg = if fast_hash { gantry.auth.HashConfig.fast_test() } else { gantry.auth.HashConfig {} }
+    App { router: move rt, signer, assets: move assets, live: move live, site, hash_cfg }
+}
+
+priv fn list_posts() -> Vec<Post> needs { sql.Db } fails { gantry.web.Error } {
+    let rows = try {
+        gantry.db.query_rows("SELECT id, title, body, author_email FROM posts ORDER BY id DESC", [])?
+    } catch {
+        _ => fail gantry.web.Error.Internal { message: "failed to list posts" },
+    }
+    let out: Vec<Post> = []
+    for rec in rows.items {
+        out.push(Post {
+            id: rec.vals[0].as_i64() ?? 0,
+            title: gantry.db.val_str(rec.vals[1]),
+            body: gantry.db.val_str(rec.vals[2]),
+            author_email: gantry.db.val_str(rec.vals[3]),
+        })
+    }
+    out
+}
+
+priv fn find_post(id: i64) -> Post needs { sql.Db } fails { gantry.web.Error } {
+    let rows = try {
+        gantry.db.query_rows("SELECT id, title, body, author_email FROM posts WHERE id = $1", [sql.Val.Int(id)])?
+    } catch {
+        _ => fail gantry.web.Error.Internal { message: "failed to load post" },
+    }
+    if rows.items.is_empty() {
+        fail gantry.web.Error.NotFound
+    }
+    let rec = rows.items[0]
+    Post {
+        id: rec.vals[0].as_i64() ?? 0,
+        title: gantry.db.val_str(rec.vals[1]),
+        body: gantry.db.val_str(rec.vals[2]),
+        author_email: gantry.db.val_str(rec.vals[3]),
+    }
+}
+
+priv fn current_user(ctx: gantry.web.Context) -> Option<gantry.auth.User> needs { sql.Db, std.sys.Clock, gantry.native.Native } {
+    let .Some(raw_tok) = ctx.cookie("session") else { return .None }
+    let pair = try {
+        gantry.auth.authenticate(raw_tok)?
+    } catch {
+        _ => .None,
+    }
+    match pair {
+        .Some(p) => .Some(p.0),
+        .None => .None,
+    }
+}
+
+priv fn render_post_item(p: Post) -> html.Html {
+    html.build { mut b =>
+        b.open("li", [("id", "post_${p.id}")])
+        b.element("a", [("href", "/posts/${p.id}")], p.title)
+        b.text(" — by ${p.author_email}")
+        b.close("li")
+    }
+}
+
+pub fn handle_request(
+    app: App,
+    move req: http.Request,
+    peer_ip: str,
+    mut page_cache: gantry.web.PageCache,
+) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, http.SseHub, gantry.native.Native } {
+    let ver: Option<i64> = try {
+        .Some(gantry.db.data_version()?)
+    } catch {
+        _ => .None,
+    }
+    app.router.dispatch(move req, peer_ip, ver, mut page_cache) { route_id, mut ctx =>
+        try {
+            dispatch_route(app, route_id, mut ctx)?
+        }
+    }
+}
+
+priv fn dispatch_route(
+    app: App,
+    route_id: u32,
+    mut ctx: gantry.web.Context,
+) -> http.Response needs { sql.Db, std.sys.Clock, std.sys.Random, http.SseHub, gantry.native.Native } fails { gantry.web.Error } {
+    match route_id {
+        ROUTE_HOME | ROUTE_POSTS_INDEX => {
+            let posts = list_posts()?
+            let count_label = gantry.text.count(posts.len().to_i64(), "post")
+            let content = html.build { mut b =>
+                b.element("h1", [], "Gantry Blood Blog")
+                b.element("p", [], count_label)
+                b.open("ul", [("id", "posts")])
+                for p in posts {
+                    b.html(render_post_item(p))
+                }
+                b.close("ul")
+            }
+            let flash: Option<gantry.web.FlashMessage> = if route_id == ROUTE_POSTS_INDEX {
+                ctx.take_flash(app.signer)
+            } else {
+                .None
+            }
+            ctx.html(200u16, render_layout(app, "Posts", ctx.path, flash, move content))
+        }
+        ROUTE_POSTS_NEW => {
+            let .Some(_) = current_user(ctx) else { fail gantry.web.Error.Unauthorized }
+            let content = html.build { mut b =>
+                b.element("h1", [], "New Post")
+                b.open("form", [("method", "POST"), ("action", "/posts")])
+                b.void_element("input", [("name", "title"), ("required", "required")])
+                b.element("textarea", [("name", "body")], "")
+                b.element("button", [("type", "submit")], "Publish")
+                b.close("form")
+            }
+            ctx.html(200u16, render_layout(app, "New Post", "/posts/new", .None, move content))
+        }
+        ROUTE_POSTS_CREATE => {
+            let .Some(user) = current_user(ctx) else { fail gantry.web.Error.Unauthorized }
+            let title = ctx.form_value("title").trim()
+            let body = ctx.form_value("body").trim()
+            if title.is_empty() {
+                fail gantry.web.Error.Invalid {
+                    fields: [gantry.web.FieldError { field: "title", message: "can't be blank" }],
+                }
+            }
+            let now_s = std.sys.Clock.wall().ns / 1_000_000_000
+            let post_id = try {
+                gantry.db.tx_write<i64> { tx_id =>
+                    let _ = gantry.db.tx_exec_id(
+                        tx_id,
+                        "INSERT INTO posts (title, body, author_email, created_at) VALUES ($1, $2, $3, $4)",
+                        [sql.Val.Text(title.clone()), sql.Val.Text(body.clone()), sql.Val.Text(user.email_address.clone()), sql.Val.Int(now_s)],
+                    )?
+                    let rows = gantry.db.tx_query_rows_id(tx_id, "SELECT MAX(id) FROM posts", [])?
+                    if !rows.items.is_empty() { rows.items[0].vals[0].as_i64() ?? 0 } else { 0 }
+                }?
+            } catch {
+                _ => fail gantry.web.Error.Internal { message: "failed to create post" },
+            }
+            let _ = try { gantry.db.bump_version()? } catch { _ => 0 }
+            let args_json = std.json.encode<NotifyArgs>(NotifyArgs {
+                post_id,
+                title: title.clone(),
+                author_email: user.email_address.clone(),
+            })
+            let _ = try { gantry.jobs.enqueue("notify_post_published", args_json)? } catch { _ => 0 }
+
+            let created = Post { id: post_id, title, body, author_email: user.email_address }
+            let action = gantry.turbo.prepend("posts", render_post_item(created))
+            let _ = app.live.publish("posts", [action.clone()])
+            if gantry.turbo.accepts(ctx.req) {
+                return gantry.turbo.stream_response([action])
+            }
+            ctx.flash_redirect(app.signer, "/posts", "notice", "Post published!")
+        }
+        ROUTE_POSTS_SHOW => {
+            let pid = ctx.param_i64("id")?
+            let post = find_post(pid)?
+            let content = html.build { mut b =>
+                b.element("h1", [], post.title)
+                b.element("p", [], post.body)
+                b.element("small", [], "By ${post.author_email}")
+            }
+            ctx.html(200u16, render_layout(app, post.title, "/posts/$pid", .None, move content))
+        }
+        ROUTE_POSTS_DELETE => {
+            let .Some(_) = current_user(ctx) else { fail gantry.web.Error.Unauthorized }
+            let pid = ctx.param_i64("id")?
+            let _ = try {
+                gantry.db.exec("DELETE FROM posts WHERE id = $1", [sql.Val.Int(pid)])?
+            } catch {
+                _ => fail gantry.web.Error.Internal { message: "failed to delete post" },
+            }
+            let _ = try { gantry.db.bump_version()? } catch { _ => 0 }
+            let action = gantry.turbo.remove("post_$pid")
+            let _ = app.live.publish("posts", [action.clone()])
+            if gantry.turbo.accepts(ctx.req) {
+                return gantry.turbo.stream_response([action])
+            }
+            ctx.flash_redirect(app.signer, "/posts", "notice", "Post deleted.")
+        }
+        ROUTE_SIGNUP => {
+            let email = ctx.form_value("email")
+            let password = ctx.form_value("password")
+            let confirm = ctx.form_value("password_confirmation")
+            let user = try {
+                gantry.auth.create_user(email, password, confirm, app.hash_cfg)?
+            } catch {
+                gantry.auth.Error.WeakPassword { .. } => fail gantry.web.Error.Invalid {
+                    fields: [gantry.web.FieldError { field: "password", message: "too short or does not match" }],
+                },
+                gantry.auth.Error.EmailAlreadyTaken => fail gantry.web.Error.Invalid {
+                    fields: [gantry.web.FieldError { field: "email", message: "already registered" }],
+                },
+                _ => fail gantry.web.Error.Internal { message: "signup failed" },
+            }
+            let (_, tok) = try {
+                gantry.auth.create_session(user.id, ctx.client_ip)?
+            } catch {
+                _ => fail gantry.web.Error.Internal { message: "session failed" },
+            }
+            ctx.set_cookie("session", tok, .Some(gantry.auth.DEFAULT_IDLE_SECS.to_u64()))
+            ctx.flash_redirect(app.signer, "/posts", "notice", "Welcome, ${user.email_address}!")
+        }
+        ROUTE_LOGIN => {
+            let email = ctx.form_value("email")
+            let password = ctx.form_value("password")
+            let signed = try {
+                gantry.auth.sign_in_with_password(email, password, ctx.client_ip, "", "", app.hash_cfg)?
+            } catch {
+                gantry.auth.Error.InvalidCredentials => fail gantry.web.Error.Unauthorized,
+                _ => fail gantry.web.Error.Internal { message: "login failed" },
+            }
+            ctx.set_cookie("session", signed.token, .Some(gantry.auth.DEFAULT_IDLE_SECS.to_u64()))
+            ctx.flash_redirect(app.signer, "/posts", "notice", "Signed in.")
+        }
+        ROUTE_LOGOUT => {
+            if ctx.cookie("session") is .Some(tok) {
+                let _ = try { gantry.auth.sign_out(tok)? } catch { _ => () }
+            }
+            ctx.clear_cookie("session")
+            ctx.redirect("/")
+        }
+        ROUTE_ASSET => {
+            let .Some(resp) = app.assets.serve(ctx.req, ctx.path) else {
+                fail gantry.web.Error.NotFound
+            }
+            resp
+        }
+        ROUTE_LIVE => {
+            let signed = ctx.query_value("s") ?? ""
+            let ok = try {
+                let _ = app.live.verify_streams(signed)?
+                true
+            } catch {
+                _ => false,
+            }
+            if !ok {
+                fail gantry.web.Error.Forbidden
+            }
+            http.Response.text(200u16, "")
+                .with_content_type("text/event-stream; charset=utf-8")
+                .with_header("Cache-Control", "no-cache")
+                .with_header("X-Accel-Buffering", "no")
+        }
+        ROUTE_INBOX => {
+            let msgs = try {
+                gantry.mail.inbox_messages()?
+            } catch {
+                _ => fail gantry.web.Error.Internal { message: "inbox error" },
+            }
+            ctx.html(200u16, gantry.mail.inbox_html(msgs))
+        }
+        ROUTE_ROUTES_JSON => {
+            http.Response.text(200u16, app.router.routes_json()).with_content_type("application/json; charset=utf-8")
+        }
+        _ => fail gantry.web.Error.NotFound,
+    }
+}
+
+pub fn process_next_job(worker_id: str) -> bool needs { sql.Db, std.sys.Clock, gantry.mail.Mailer } fails { gantry.jobs.Error } {
+    let .Some(job) = gantry.jobs.claim_next(worker_id)? else { return false }
+    if job.name == "notify_post_published" {
+        let args_opt: Option<NotifyArgs> = try {
+            .Some(std.json.decode<NotifyArgs>(job.args)?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        if args_opt is .Some(args) {
+            let sent = try {
+                gantry.mail.Mailer.send(gantry.mail.Message {
+                    from: "noreply@blog.example.com",
+                    to: args.author_email,
+                    subject: "Published: ${args.title}",
+                    text: "Your post #${args.post_id} (${args.title}) is now live!",
+                })?
+                true
+            } catch {
+                _ => false,
+            }
+            if sent {
+                gantry.jobs.complete(job.id, worker_id)?
+            } else {
+                let _ = gantry.jobs.fail_job(job.id, worker_id, "mail send failed", 3)?
+            }
+        } else {
+            let _ = gantry.jobs.fail_job(job.id, worker_id, "bad args json", 1)?
+        }
+    } else {
+        gantry.jobs.complete(job.id, worker_id)?
+    }
+    true
+}
+
+priv fn new_cache_lock() -> std.sync.Mutex<gantry.web.PageCache> {
+    std.sync.Mutex.new(gantry.web.PageCache.new())
+}
+
+priv fn drop_cache_lock(move m: std.sync.Mutex<gantry.web.PageCache>) {
+    let _ = std.sync.Mutex.into_inner(move m)
+}
+
+pub const STREAM_ROUTE_LIVE: u32 = 100u32
+
+pub layer BlogExchange(app: App): http.Exchange needs { sql.Db, std.sys.Clock, std.sys.Random, http.SseHub, gantry.native.Native } {
+    let cache_lock: std.sync.Mutex<gantry.web.PageCache> = new_cache_lock()
+    defer drop_cache_lock(move cache_lock)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        app.router.register_exchange_routes(mut b, [app.live.path.clone()])?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == STREAM_ROUTE_LIVE {
+            return app.live.open_stream(meta.conn_id, req)
+        }
+        if meta.route_id == gantry.web.ROUTE_DEV_RELOAD {
+            if app.router.dev_reload is .Some(rel) {
+                return rel.open_stream(meta.conn_id)
+            }
+        }
+        let rx_copy = std.bytes.Bytes.new()
+        rx_copy.push_bytes(req.rx.view_of())
+        let owned_req = http.Request.from_wire(req.wire(), move rx_copy)
+        if owned_req.method() is .Get | .Head {
+            let resp = cache_lock.with { mut cache =>
+                handle_request(app, move owned_req, "127.0.0.1", mut cache)
+            }
+            return http.Outcome.Reply(move resp)
+        }
+        let no_cache = gantry.web.PageCache.new()
+        http.Outcome.Reply(handle_request(app, move owned_req, "127.0.0.1", mut no_cache))
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        app.live.unsubscribe_conn(meta.conn_id)
+    }
+}
+
+priv fn run_db_command(sub: str) -> u8 needs { sql.Db, std.sys.Stdio } {
+    match sub {
+        "migrate" => {
+            try {
+                migrate_all()?
+                let _ = try { std.sys.Stdio.write_out("migrations up to date\n")?; true } catch { std.sys.IoError { .. } => false }
+                0u8
+            } catch {
+                _ => 1u8,
+            }
+        }
+        "rollback" => {
+            try {
+                let undone = gantry.db.rollback(post_migrations(), "app_migrations", 1u64)?
+                let _ = try { std.sys.Stdio.write_out("rolled back ${undone.len()} migration(s)\n")?; true } catch { std.sys.IoError { .. } => false }
+                0u8
+            } catch {
+                _ => 1u8,
+            }
+        }
+        _ => {
+            try {
+                let st = gantry.db.status(post_migrations(), "app_migrations")?
+                let b = std.bytes.Bytes.new()
+                for m in st {
+                    let state = if m.applied { "applied" } else { "pending" }
+                    b.push_str("${m.version} ${m.name}: $state\n")
+                }
+                let _ = try { std.sys.Stdio.write_out(b.to_str() ?? "")?; true } catch { std.sys.IoError { .. } => false }
+                0u8
+            } catch {
+                _ => 1u8,
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, gantry.native.Live } {
+        let args = std.os.args()
+        let gantry_env = std.sys.Env.var("GANTRY_ENV") ?? "production"
+        let dev_mode = gantry_env == "development"
+        let dev_reload = dev_mode && (std.sys.Env.var("GANTRY_DEV_RELOAD") ?? "true") != "false"
+        let dev_warnings = dev_mode && (std.sys.Env.var("GANTRY_DEV_WARNINGS") ?? "true") != "false"
+        let panel_html = if dev_warnings {
+            gantry.devcheck.panel_html(gantry.devcheck.check_dir("."))
+        } else {
+            ""
+        }
+        let raw_secret = std.sys.Env.var("SECRET_KEY") ?? ""
+        let secret = if raw_secret.is_empty() && dev_mode {
+            "dev-secret-key-0123456789abcdef0123456789"
+        } else {
+            raw_secret
+        }
+        let app = try {
+            build_app(secret, false, dev_mode, dev_reload, panel_html)?
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln("blog: SECRET_KEY must be at least 32 bytes")
+                return 1u8
+            }
+        }
+        if !args.is_empty() && args[0] == "--routes" {
+            let ok = try {
+                std.sys.Stdio.write_out("${app.router.routes_json()}\n")?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            return if ok { 0u8 } else { 1u8 }
+        }
+        let work_once = !args.is_empty() && args[0] == "--work-once"
+        let db_cmd = if args.len() >= 2 && args[0] == "--db" { args[1].clone() } else { "" }
+        let addr = if args.len() >= 2 && args[0] == "--port" {
+            "127.0.0.1:${args[1]}"
+        } else {
+            std.sys.Env.var("ADDR") ?? "127.0.0.1:3000"
+        }
+        let db_path = std.sys.Env.var("DATABASE_PATH") ?? "blog.sqlite3"
+        try {
+            provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}), gantry.mail.Mailer.DbInbox } {
+                if !db_cmd.is_empty() {
+                    return run_db_command(db_cmd)
+                }
+                try {
+                    migrate_all()?
+                } catch {
+                    _ => {
+                        std.sys.Stdio.eprintln("blog: failed to run migrations")
+                        return 1u8
+                    }
+                }
+                if dev_mode {
+                    let count: i64 = try {
+                        let existing = gantry.db.query_rows("SELECT COUNT(*) FROM posts", [])?
+                        if !existing.items.is_empty() { existing.items[0].vals[0].as_i64() ?? 0 } else { 0 }
+                    } catch {
+                        _ => 1
+                    }
+                    if count == 0 {
+                        let now_s = std.sys.Clock.wall().ns / 1_000_000_000
+                        let _ = try {
+                            let _ = gantry.db.exec(
+                                "INSERT INTO posts (title, body, author_email, created_at) VALUES ($1, $2, $3, $4)",
+                                [
+                                    sql.Val.Text("Welcome to Gantry in Blood"),
+                                    sql.Val.Text("This blog is running natively in Blood over SQLite, with PageCache, signed cookies, Turbo Streams, and live dev reload."),
+                                    sql.Val.Text("hello@blog.localhost"),
+                                    sql.Val.Int(now_s),
+                                ],
+                            )?
+                            let _ = gantry.db.bump_version()?
+                            true
+                        } catch {
+                            _ => false,
+                        }
+                    }
+                }
+                if work_once {
+                    let ran = try {
+                        process_next_job("cli-worker")?
+                    } catch {
+                        _ => {
+                            std.sys.Stdio.eprintln("blog: job worker error")
+                            return 1u8
+                        }
+                    }
+                    let msg = if ran { "processed 1 job\n" } else { "no jobs ready\n" }
+                    let wrote = try {
+                        std.sys.Stdio.write_out(msg)?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                    return if wrote { 0u8 } else { 1u8 }
+                }
+                let wrote = try {
+                    std.sys.Stdio.write_out("Gantry Blood Blog listening on http://$addr (env=$gantry_env, db=$db_path)\n")?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if !wrote {
+                    return 1u8
+                }
+                try {
+                    provide { http.SseHub.Memory(http.SseHubConfig {}) } {
+                        provide { BlogExchange(app) } {
+                            try {
+                                gantry.web.serve_exchange_addr(addr)?
+                            } catch {
+                                std.sys.IoError { .. } => {
+                                    std.sys.Stdio.eprintln("blog: server I/O error")
+                                    return 1u8
+                                }
+                                _ => {
+                                    std.sys.Stdio.eprintln("blog: route conflict")
+                                    return 1u8
+                                }
+                            }
+                        }
+                    }
+                } catch {
+                    std.sys.IoError { .. } => {
+                        std.sys.Stdio.eprintln("blog: failed to start SSE hub")
+                        return 1u8
+                    }
+                }
+            }
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln("blog: failed to open sqlite database at $db_path")
+                return 1u8
+            }
+        }
+        0u8
+    }
+}

@@ -1,0 +1,505 @@
+namespace gantry.devcheck
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Severity {
+    Violation
+    Advice
+}
+
+pub fn Severity.label(s: Severity) -> str {
+    match s {
+        .Violation => "violation",
+        .Advice => "advice",
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RuleInfo {
+    pub id: str
+    pub severity: str
+    pub extensions: Vec<str>
+    pub no_exceptions: bool
+    pub purpose: str
+    pub guidance: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Finding {
+    pub rule: str
+    pub severity: str
+    pub file: str
+    pub line: u64
+    pub message: str
+    pub guidance: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ExceptionEntry {
+    pub file: str
+    pub rule: str
+    pub reason: str
+}
+
+@derive(std.Json)
+priv struct CheckConfigFile {
+    exceptions: Vec<ExceptionEntry> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Report {
+    pub root: str
+    pub scanned_files: u64
+    pub violations: u64
+    pub advice: u64
+    pub findings: Vec<Finding>
+}
+
+pub fn Report.strict_failed(r: Report) -> bool {
+    r.violations > 0u64
+}
+
+pub fn default_rules() -> Vec<RuleInfo> {
+    [
+        RuleInfo {
+            id: "asset-url",
+            severity: "violation",
+            extensions: [".html", ".blood"],
+            no_exceptions: false,
+            purpose: "Use Gantry's asset pipeline for cache invalidation, compression and reusable assets",
+            guidance: "local script or stylesheet uses a literal /assets/ URL; use assets.path/style_tag/importmap",
+        },
+        RuleInfo {
+            id: "form-scope",
+            severity: "advice",
+            extensions: [".js"],
+            no_exceptions: false,
+            purpose: "Reuse form-scoped behavior safely as shared navigation evolves",
+            guidance: "document.querySelector('form') can select a navigation form; use a form ID or Stimulus controller",
+        },
+        RuleInfo {
+            id: "js-timer",
+            severity: "violation",
+            extensions: [".js"],
+            no_exceptions: false,
+            purpose: "Use Turbo Streams, live updates or Stimulus events instead of imperative timer workarounds",
+            guidance: "setTimeout, setInterval, requestAnimationFrame or requestIdleCallback in JS",
+        },
+        RuleInfo {
+            id: "raw-dom-html",
+            severity: "violation",
+            extensions: [".js"],
+            no_exceptions: false,
+            purpose: "Keep server-rendered escaping by avoiding raw HTML injection in JavaScript",
+            guidance: "innerHTML, outerHTML, insertAdjacentHTML or document.write bypasses escaping; use Turbo Streams or textContent",
+        },
+        RuleInfo {
+            id: "stimulus-listener",
+            severity: "violation",
+            extensions: [".js"],
+            no_exceptions: false,
+            purpose: "Clean up global event listeners when a Stimulus controller disconnects",
+            guidance: "document/window.addEventListener in a Stimulus controller without removeEventListener or AbortController in disconnect()",
+        },
+        RuleInfo {
+            id: "shared-layout",
+            severity: "advice",
+            extensions: [".html", ".blood"],
+            no_exceptions: false,
+            purpose: "Keep asset loading and page enhancements in the shared layout",
+            guidance: "standalone HTML document outside shared/layout; render through the app's shared layout",
+        },
+        RuleInfo {
+            id: "raw-html",
+            severity: "violation",
+            extensions: [".blood"],
+            no_exceptions: false,
+            purpose: "Keep html.Buffer escaping so visitor text cannot run as HTML or script",
+            guidance: "raw_trusted skips escaping; use html.Buffer element/text helpers or document an exception",
+        },
+        RuleInfo {
+            id: "env-outside-config",
+            severity: "violation",
+            extensions: [".blood"],
+            no_exceptions: false,
+            purpose: "Read the environment once, in config, so it is checked at start and testable as values",
+            guidance: "std.sys.Env.var outside config/main; add a field to Config and pass it explicitly",
+        },
+        RuleInfo {
+            id: "development-guard",
+            severity: "violation",
+            extensions: [".blood"],
+            no_exceptions: false,
+            purpose: "Keep development-only diagnostics (dev_warnings, dev_reload, dev_timing) out of production",
+            guidance: "guard dev_warnings/dev_reload/dev_timing behind GANTRY_ENV=development",
+        },
+        RuleInfo {
+            id: "environment-default",
+            severity: "violation",
+            extensions: [".blood"],
+            no_exceptions: false,
+            purpose: "Use Gantry's production defaults unless development is explicitly selected",
+            guidance: "GANTRY_ENV must default to production, never development",
+        },
+        RuleInfo {
+            id: "cached-scope",
+            severity: "violation",
+            extensions: [".blood"],
+            no_exceptions: false,
+            purpose: "Cache only pages identical for every visitor",
+            guidance: "cached route reads cookie/session/flash; move personalized fragments to an uncached route",
+        },
+        RuleInfo {
+            id: "cache-set-cookie",
+            severity: "violation",
+            extensions: [".blood"],
+            no_exceptions: false,
+            purpose: "Set cookies and flashes only on uncached routes",
+            guidance: "cached route sets a cookie or flash message, which cached copies never send",
+        },
+        RuleInfo {
+            id: "cross-origin-bypass",
+            severity: "violation",
+            extensions: [".blood"],
+            no_exceptions: false,
+            purpose: "Keep cross-site request protection on every state-changing route except proven callbacks",
+            guidance: "cross_origin_bypass is only permitted on exact POST callback paths",
+        },
+        RuleInfo {
+            id: "migration-down",
+            severity: "violation",
+            extensions: [".sql"],
+            no_exceptions: false,
+            purpose: "Keep rollback and testkit.test_migrations verifying every migration's undo",
+            guidance: "migration has no -- migrate:down section; add one (empty is allowed for explicit irreversible migrations)",
+        },
+        RuleInfo {
+            id: "migration-markers",
+            severity: "advice",
+            extensions: [".sql"],
+            no_exceptions: false,
+            purpose: "Prefer Gantry's -- migrate:up / -- migrate:down markers over legacy goose markers",
+            guidance: "replace -- +goose Up / -- +goose Down with -- migrate:up / -- migrate:down",
+        },
+        RuleInfo {
+            id: "comments",
+            severity: "violation",
+            extensions: [".blood", ".sql", ".js", ".css", ".html", ".yml", ".yaml", ".sh"],
+            no_exceptions: true,
+            purpose: "Put intent in names, types, and tests rather than comments",
+            guidance: "remove non-directive comments (only migration directives like -- migrate:up / -- migrate:down are allowed)",
+        },
+    ]
+}
+
+priv fn load_exceptions(root: str) -> Vec<ExceptionEntry> needs { std.sys.Fs } {
+    let cfg_path = std.path.join(root, ".gantry-check.json")
+    let exists = try { std.sys.Fs.exists(cfg_path)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return []
+    }
+    let raw = try {
+        std.sys.Fs.read_text(cfg_path)?
+    } catch {
+        std.sys.IoError { .. } | Malformed { .. } => return [],
+    }
+    let parsed = try {
+        std.json.decode<CheckConfigFile>(raw)?
+    } catch {
+        std.json.Bad { .. } => return [],
+    }
+    let valid: Vec<ExceptionEntry> = []
+    for e in parsed.exceptions {
+        if !e.file.trim().is_empty() && !e.rule.trim().is_empty() && !e.reason.trim().is_empty() {
+            valid.push(e.clone())
+        }
+    }
+    valid
+}
+
+priv fn is_excepted(exceptions: [ExceptionEntry], file: str, rule_id: str) -> bool {
+    if rule_id == "comments" {
+        return false
+    }
+    for e in exceptions {
+        if e.file == file && e.rule == rule_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn should_skip_dir(name: str) -> bool {
+    name == ".git"
+        || name == ".blood"
+        || name == ".gantry"
+        || name == "bin"
+        || name == "node_modules"
+        || name == "vendor"
+        || name == "target"
+        || name == "built"
+}
+
+priv fn walk_files(root: str, rel: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let dir = if rel.is_empty() { root.clone() } else { std.path.join(root, rel) }
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+    for entry in entries {
+        if entry.name.starts_with(".") && entry.name != ".githooks" {
+            continue
+        }
+        let child_rel = if rel.is_empty() { entry.name.clone() } else { "$rel/${entry.name}" }
+        match entry.kind {
+            .Dir => {
+                if !should_skip_dir(entry.name) {
+                    walk_files(root, child_rel, mut out)
+                }
+            }
+            .File => {
+                out.push(move child_rel)
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn push_finding(
+    mut findings: Vec<Finding>,
+    exceptions: [ExceptionEntry],
+    rule: str,
+    severity: str,
+    file: str,
+    line: u64,
+    message: str,
+    guidance: str,
+) {
+    if is_excepted(exceptions, file, rule) {
+        return
+    }
+    findings.push(Finding {
+        rule: rule.clone(),
+        severity: severity.clone(),
+        file: file.clone(),
+        line,
+        message: message.clone(),
+        guidance: guidance.clone(),
+    })
+}
+
+priv fn has_html_prop_write(line: str, prop: str) -> bool {
+    let pos_opt: Option<u64> = try { .Some(line.find(prop)?) } catch { NotFound { .. } => .None }
+    let .Some(pos) = pos_opt else { return false }
+    let i = pos + prop.len()
+    while i < line.len() && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1 }
+    if i < line.len() && line.byte(i) == '+' { i += 1 }
+    i < line.len() && line.byte(i) == '=' && (i + 1 >= line.len() || line.byte(i + 1) != '=')
+}
+
+priv fn check_js_file(file: str, text: str, exceptions: [ExceptionEntry], mut findings: Vec<Finding>) {
+    let line_no: u64 = 0
+    let has_add_listener = false
+    let add_listener_line: u64 = 0
+    let has_disconnect_cleanup = false
+    let is_stimulus = text.contains("extends Controller")
+    for line in text.lines() {
+        line_no += 1
+        let t = line.trim()
+        if t.starts_with("//") || t.starts_with("/*") {
+            push_finding(mut findings, exceptions, "comments", "violation", file, line_no, "comment in JS file", "put intent in names, types, and tests")
+            continue
+        }
+        if line.contains("document.querySelector(\"form\")") || line.contains("document.querySelector('form')") {
+            push_finding(mut findings, exceptions, "form-scope", "advice", file, line_no, "unscoped document.querySelector('form')", "scope to a form ID or Stimulus controller")
+        }
+        if line.contains("setTimeout(") || line.contains("setInterval(") || line.contains("requestAnimationFrame(") || line.contains("requestIdleCallback(") {
+            push_finding(mut findings, exceptions, "js-timer", "violation", file, line_no, "imperative JS timer", "use Turbo Streams, live updates, or Stimulus events")
+        }
+        if has_html_prop_write(line, ".innerHTML") || has_html_prop_write(line, ".outerHTML") || line.contains("insertAdjacentHTML(") || line.contains("document.write(") {
+            push_finding(mut findings, exceptions, "raw-dom-html", "violation", file, line_no, "raw DOM HTML injection", "render a Turbo Stream or set textContent")
+        }
+        if is_stimulus && (line.contains("document.addEventListener(") || line.contains("window.addEventListener(")) {
+            has_add_listener = true
+            if add_listener_line == 0 {
+                add_listener_line = line_no
+            }
+        }
+        if is_stimulus && (line.contains("removeEventListener(") || line.contains(".abort(")) {
+            has_disconnect_cleanup = true
+        }
+    }
+    if is_stimulus && has_add_listener && !has_disconnect_cleanup {
+        push_finding(mut findings, exceptions, "stimulus-listener", "violation", file, add_listener_line, "global listener without disconnect cleanup", "call removeEventListener or AbortController.abort() in disconnect()")
+    }
+}
+
+priv fn check_sql_file(file: str, text: str, exceptions: [ExceptionEntry], mut findings: Vec<Finding>) {
+    let has_up = false
+    let has_down = false
+    let line_no: u64 = 0
+    for line in text.lines() {
+        line_no += 1
+        let t = line.trim()
+        if t == "-- migrate:up" {
+            has_up = true
+        } else if t == "-- migrate:down" {
+            has_down = true
+        } else if t == "-- +goose Up" {
+            has_up = true
+            push_finding(mut findings, exceptions, "migration-markers", "advice", file, line_no, "legacy -- +goose Up marker", "replace with -- migrate:up")
+        } else if t == "-- +goose Down" {
+            has_down = true
+            push_finding(mut findings, exceptions, "migration-markers", "advice", file, line_no, "legacy -- +goose Down marker", "replace with -- migrate:down")
+        } else if t.starts_with("--") && !t.starts_with("-- name:") {
+            push_finding(mut findings, exceptions, "comments", "violation", file, line_no, "comment in SQL file", "only -- migrate:up, -- migrate:down, and -- name: directives are permitted")
+        }
+    }
+    if has_up && !has_down {
+        push_finding(mut findings, exceptions, "migration-down", "violation", file, 1u64, "migration has no -- migrate:down section", "add -- migrate:down (empty for explicitly irreversible migrations)")
+    }
+}
+
+priv fn check_blood_file(file: str, text: str, exceptions: [ExceptionEntry], mut findings: Vec<Finding>) {
+    let is_test = file.ends_with("_tests.blood") || file.ends_with("_spec.blood")
+    let is_config_or_main = file.ends_with("config.blood") || file.ends_with("main.blood")
+    let is_layout = file.contains("layout") || file.contains("shared")
+    let line_no: u64 = 0
+    for line in text.lines() {
+        line_no += 1
+        let t = line.trim()
+        if t.starts_with("//") {
+            push_finding(mut findings, exceptions, "comments", "violation", file, line_no, "comment in Blood file", "put intent in names, types, and tests")
+            continue
+        }
+        if is_test {
+            continue
+        }
+        if line.contains("raw_trusted(") {
+            push_finding(mut findings, exceptions, "raw-html", "violation", file, line_no, "raw_trusted bypasses HTML escaping", "use html.Buffer element/text helpers or document an exception")
+        }
+        if !is_config_or_main && line.contains("std.sys.Env.var(") {
+            push_finding(mut findings, exceptions, "env-outside-config", "violation", file, line_no, "environment variable read outside config/main", "read env vars once in config.blood and pass Config explicitly")
+        }
+        if line.contains("GANTRY_ENV") && line.contains("?? \"development\"") {
+            push_finding(mut findings, exceptions, "environment-default", "violation", file, line_no, "GANTRY_ENV defaults to development", "default GANTRY_ENV to \"production\" and opt into development explicitly")
+        }
+        if (line.contains("src=\"/assets/") || line.contains("href=\"/assets/")) && !line.contains("assets.path") {
+            push_finding(mut findings, exceptions, "asset-url", "violation", file, line_no, "literal /assets/ URL", "use assets.path or assets.style_tag for fingerprinted URLs")
+        }
+        if !is_layout && line.contains("b.doctype()") {
+            push_finding(mut findings, exceptions, "shared-layout", "advice", file, line_no, "standalone HTML document outside shared/layout", "render through the app's shared layout")
+        }
+        if line.contains("cross_origin_bypass: true") && (line.contains("\"GET\"") || line.contains("{")) {
+            push_finding(mut findings, exceptions, "cross-origin-bypass", "violation", file, line_no, "broad cross_origin_bypass", "restrict cross_origin_bypass to exact POST callback paths")
+        }
+    }
+}
+
+pub fn check_dir(root: str) -> Report needs { std.sys.Fs } {
+    let exceptions = load_exceptions(root)
+    let files: Vec<str> = []
+    walk_files(root, "", mut files)
+    files.sort()
+
+    let findings: Vec<Finding> = []
+    let scanned: u64 = 0u64
+    for rel in files {
+        let is_js = rel.ends_with(".js")
+        let is_sql = rel.ends_with(".sql")
+        let is_blood = rel.ends_with(".blood") && !rel.ends_with("package.blood") && !rel.ends_with("workspace.blood")
+        let is_html = rel.ends_with(".html")
+        if !is_js && !is_sql && !is_blood && !is_html {
+            continue
+        }
+        let full = std.path.join(root, rel)
+        let text = try {
+            std.sys.Fs.read_text(full)?
+        } catch {
+            std.sys.IoError { .. } | Malformed { .. } => continue,
+        }
+        scanned += 1
+        if is_js {
+            check_js_file(rel, text, exceptions, mut findings)
+        } else if is_sql {
+            check_sql_file(rel, text, exceptions, mut findings)
+        } else if is_blood {
+            check_blood_file(rel, text, exceptions, mut findings)
+        } else if is_html {
+            let line_no: u64 = 0
+            for line in text.lines() {
+                line_no += 1
+                if line.contains("src=\"/assets/") || line.contains("href=\"/assets/") {
+                    push_finding(mut findings, exceptions, "asset-url", "violation", rel, line_no, "literal /assets/ URL in HTML", "use assets.path/style_tag")
+                }
+            }
+        }
+    }
+
+    let violations: u64 = 0u64
+    let advice: u64 = 0u64
+    for f in findings {
+        if f.severity == "violation" {
+            violations += 1
+        } else {
+            advice += 1
+        }
+    }
+    Report {
+        root: root.clone(),
+        scanned_files: scanned,
+        violations,
+        advice,
+        findings: move findings,
+    }
+}
+
+pub fn Report.format_text(r: Report) -> str {
+    if r.findings.is_empty() {
+        return "gantry check: ok (${r.scanned_files} files scanned, 0 findings)\n"
+    }
+    let b = std.bytes.Bytes.new()
+    for f in r.findings {
+        b.push_str("${f.file}:${f.line}: [${f.severity}] ${f.rule}: ${f.message}\n  -> ${f.guidance}\n")
+    }
+    b.push_str("\ngantry check: ${r.violations} violation(s), ${r.advice} advice (${r.scanned_files} files scanned)\n")
+    b.to_str() ?? ""
+}
+
+pub fn Report.to_json(r: Report) -> str {
+    std.json.encode<Report>(r)
+}
+
+pub fn format_rules() -> str {
+    let b = std.bytes.Bytes.new()
+    for r in default_rules() {
+        let exts = std.text.join(r.extensions, ", ")
+        b.push_str("${r.id} (${r.severity}) [$exts]\n  purpose:  ${r.purpose}\n  guidance: ${r.guidance}\n")
+    }
+    b.to_str() ?? ""
+}
+
+pub const PANEL_CSS: str = """
+#gantry-dev-panel{position:fixed;left:0;right:0;bottom:0;z-index:2147483647;background:#111827;color:#f9fafb;font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;border-top:2px solid #f59e0b;margin:0;box-shadow:0 -4px 16px rgba(0,0,0,.35)}
+#gantry-dev-panel summary{cursor:pointer;padding:6px 12px;user-select:none;font-weight:600}
+#gantry-dev-panel ul{max-height:40vh;overflow:auto;margin:0;padding:8px 24px 12px;list-style:disc}
+#gantry-dev-panel li{margin:2px 0}
+"""
+
+pub fn panel_html(r: Report) -> str {
+    if r.findings.is_empty() {
+        return ""
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("<link rel=\"stylesheet\" href=\"/_gantry/panel.css\">")
+    b.push_str("<details id=\"gantry-dev-panel\">")
+    b.push_str("<summary>Gantry Strict: ${r.violations} violation(s), ${r.advice} advice</summary>")
+    b.push_str("<ul>")
+    for f in r.findings {
+        let esc_file = html.build { mut hb => hb.text("${f.file}:${f.line}") }.into_str()
+        let esc_msg = html.build { mut hb => hb.text("[${f.severity}] ${f.rule}: ${f.message}") }.into_str()
+        b.push_str("<li><strong>$esc_file</strong> $esc_msg</li>")
+    }
+    b.push_str("</ul></details>")
+    b.to_str() ?? ""
+}

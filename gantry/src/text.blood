@@ -1,0 +1,330 @@
+namespace gantry.text
+
+priv fn is_uncountable(word: str) -> bool {
+    let lower = std.text.ascii_lower_str(word)
+    let list: Vec<str> = [
+        "equipment", "information", "rice", "money", "species",
+        "series", "fish", "sheep", "jeans", "police",
+    ]
+    for u in list {
+        if lower == u {
+            return true
+        }
+        if lower.ends_with(u) && lower.len() > u.len() {
+            let prev = lower.byte(lower.len() - u.len() - 1)
+            let is_word = prev == '_' || (prev >= '0' && prev <= '9') || (prev >= 'a' && prev <= 'z')
+            if !is_word {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn ends_with_ci(word: str, suffix: str) -> bool {
+    std.text.ascii_lower_str(word).ends_with(suffix)
+}
+
+priv fn match_case(orig: str, lower_replacement: str) -> str {
+    if orig.is_empty() || lower_replacement.is_empty() {
+        return lower_replacement.clone()
+    }
+    let first = orig.byte(0)
+    if first >= 'A' && first <= 'Z' {
+        let b = std.bytes.Bytes.with_capacity(lower_replacement.len())
+        b.push_byte(std.text.ascii_upper(lower_replacement.byte(0)))
+        if lower_replacement.len() > 1 {
+            b.push_str(lower_replacement[1..lower_replacement.len()].clone())
+        }
+        return b.to_str() ?? lower_replacement.clone()
+    }
+    lower_replacement.clone()
+}
+
+priv fn replace_suffix(word: str, strip_len: u64, add: str) -> str {
+    let prefix = word[0..(word.len() - strip_len)].clone()
+    "$prefix$add"
+}
+
+priv fn is_vowel(b: u8) -> bool {
+    let c = std.text.ascii_lower(b)
+    c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' || c == 'y'
+}
+
+pub fn pluralize(word: str) -> str {
+    if word.is_empty() || is_uncountable(word) {
+        return word.clone()
+    }
+    let lower = std.text.ascii_lower_str(word)
+    if lower == "ox" || lower == "oxen" {
+        return match_case(word, "oxen")
+    }
+    if lower == "mouse" || lower == "mice" {
+        return match_case(word, "mice")
+    }
+    if lower == "louse" || lower == "lice" {
+        return match_case(word, "lice")
+    }
+    let irregulars: Vec<(str, str)> = [
+        ("person", "people"),
+        ("man", "men"),
+        ("child", "children"),
+        ("sex", "sexes"),
+        ("move", "moves"),
+        ("zombie", "zombies"),
+    ]
+    for pair in irregulars {
+        if lower == pair.0 || lower == pair.1 {
+            return match_case(word, pair.1)
+        }
+        if lower.ends_with(pair.0) {
+            return replace_suffix(word, pair.0.len(), pair.1)
+        }
+    }
+    if ends_with_ci(word, "quiz") {
+        return "${word}zes"
+    }
+    if ends_with_ci(word, "matrix") {
+        return replace_suffix(word, 2, "ces")
+    }
+    if ends_with_ci(word, "vertex") || ends_with_ci(word, "index") {
+        return replace_suffix(word, 2, "ices")
+    }
+    if ends_with_ci(word, "ch") || ends_with_ci(word, "sh") || ends_with_ci(word, "ss") || ends_with_ci(word, "x") {
+        return "${word}es"
+    }
+    if ends_with_ci(word, "y") && word.len() >= 2 {
+        let prev = word.byte(word.len() - 2)
+        let is_qu = word.len() >= 3 && std.text.ascii_lower(word.byte(word.len() - 3)) == 'q' && std.text.ascii_lower(prev) == 'u'
+        if !is_vowel(prev) || is_qu {
+            return replace_suffix(word, 1, "ies")
+        }
+    }
+    if ends_with_ci(word, "hive") {
+        return "${word}s"
+    }
+    if ends_with_ci(word, "fe") && word.len() >= 3 && std.text.ascii_lower(word.byte(word.len() - 3)) != 'f' {
+        return replace_suffix(word, 2, "ves")
+    }
+    if ends_with_ci(word, "lf") || ends_with_ci(word, "rf") {
+        return replace_suffix(word, 1, "ves")
+    }
+    if ends_with_ci(word, "sis") {
+        return replace_suffix(word, 3, "ses")
+    }
+    if ends_with_ci(word, "tum") || ends_with_ci(word, "ium") {
+        return replace_suffix(word, 2, "a")
+    }
+    if ends_with_ci(word, "buffalo") || ends_with_ci(word, "tomato") {
+        return "${word}es"
+    }
+    if ends_with_ci(word, "bus") {
+        return "${word}es"
+    }
+    if ends_with_ci(word, "alias") || ends_with_ci(word, "status") {
+        return "${word}es"
+    }
+    if ends_with_ci(word, "octopus") || ends_with_ci(word, "virus") {
+        return replace_suffix(word, 2, "i")
+    }
+    if lower == "axis" || lower == "testis" {
+        return replace_suffix(word, 2, "es")
+    }
+    if ends_with_ci(word, "s") {
+        return word.clone()
+    }
+    "${word}s"
+}
+
+pub fn singularize(word: str) -> str {
+    if word.is_empty() || is_uncountable(word) {
+        return word.clone()
+    }
+    let lower = std.text.ascii_lower_str(word)
+    if lower == "ox" || lower == "oxen" {
+        return match_case(word, "ox")
+    }
+    if lower == "mouse" || lower == "mice" {
+        return match_case(word, "mouse")
+    }
+    if lower == "louse" || lower == "lice" {
+        return match_case(word, "louse")
+    }
+    let irregulars: Vec<(str, str)> = [
+        ("person", "people"),
+        ("man", "men"),
+        ("child", "children"),
+        ("sex", "sexes"),
+        ("move", "moves"),
+        ("zombie", "zombies"),
+    ]
+    for pair in irregulars {
+        if lower == pair.1 || lower == pair.0 {
+            return match_case(word, pair.0)
+        }
+    }
+    if ends_with_ci(word, "databases") {
+        return replace_suffix(word, 1, "")
+    }
+    if ends_with_ci(word, "quizzes") {
+        return replace_suffix(word, 3, "")
+    }
+    if ends_with_ci(word, "matrices") {
+        return replace_suffix(word, 3, "x")
+    }
+    if ends_with_ci(word, "vertices") || ends_with_ci(word, "indices") {
+        return replace_suffix(word, 4, "ex")
+    }
+    if ends_with_ci(word, "aliases") || ends_with_ci(word, "statuses") {
+        return replace_suffix(word, 2, "")
+    }
+    if ends_with_ci(word, "octopi") || ends_with_ci(word, "viri") {
+        return replace_suffix(word, 1, "us")
+    }
+    if ends_with_ci(word, "crises") || ends_with_ci(word, "testes") {
+        return replace_suffix(word, 2, "is")
+    }
+    if ends_with_ci(word, "shoes") || ends_with_ci(word, "movies") {
+        return replace_suffix(word, 1, "")
+    }
+    if ends_with_ci(word, "buses") {
+        return replace_suffix(word, 2, "")
+    }
+    if ends_with_ci(word, "ches") || ends_with_ci(word, "shes") || ends_with_ci(word, "sses") || ends_with_ci(word, "xes") {
+        return replace_suffix(word, 2, "")
+    }
+    if ends_with_ci(word, "ies") && word.len() >= 4 {
+        let prev = word.byte(word.len() - 4)
+        let is_qu = word.len() >= 5 && std.text.ascii_lower(word.byte(word.len() - 5)) == 'q' && std.text.ascii_lower(prev) == 'u'
+        if !is_vowel(prev) || is_qu {
+            return replace_suffix(word, 3, "y")
+        }
+    }
+    if ends_with_ci(word, "lves") || ends_with_ci(word, "rves") {
+        return replace_suffix(word, 3, "f")
+    }
+    if ends_with_ci(word, "tives") || ends_with_ci(word, "hives") {
+        return replace_suffix(word, 1, "")
+    }
+    if ends_with_ci(word, "ves") && word.len() >= 4 && std.text.ascii_lower(word.byte(word.len() - 4)) != 'f' {
+        return replace_suffix(word, 3, "fe")
+    }
+    if ends_with_ci(word, "news") || ends_with_ci(word, "ss") || ends_with_ci(word, "status") || ends_with_ci(word, "alias") {
+        return word.clone()
+    }
+    if ends_with_ci(word, "s") && word.len() > 1 {
+        return replace_suffix(word, 1, "")
+    }
+    word.clone()
+}
+
+pub fn count(n: i64, word: str) -> str {
+    let w = if n == 1 { word.clone() } else { pluralize(word) }
+    "$n $w"
+}
+
+pub fn distance_of_time_in_words(from_secs: i64, to_secs: i64) -> str {
+    let diff = if to_secs >= from_secs { to_secs - from_secs } else { from_secs - to_secs }
+    let minutes = (diff + 30) / 60
+    if minutes == 0 {
+        return "less than a minute"
+    }
+    if minutes == 1 {
+        return "1 minute"
+    }
+    if minutes < 45 {
+        return count(minutes, "minute")
+    }
+    if minutes < 90 {
+        return "about 1 hour"
+    }
+    if minutes < 1440 {
+        let hours = (minutes + 30) / 60
+        return "about ${count(hours, "hour")}"
+    }
+    if minutes < 2520 {
+        return "1 day"
+    }
+    if minutes < 43200 {
+        let days = (minutes + 720) / 1440
+        return count(days, "day")
+    }
+    if minutes < 86400 {
+        let months = (minutes + 21600) / 43200
+        return "about ${count(months, "month")}"
+    }
+    if minutes < 525600 {
+        let months = (minutes + 21600) / 43200
+        return count(months, "month")
+    }
+    let years = minutes / 525600
+    let rest = minutes % 525600
+    if rest < 131400 {
+        return "about ${count(years, "year")}"
+    }
+    if rest < 394200 {
+        return "over ${count(years, "year")}"
+    }
+    "almost ${count(years + 1, "year")}"
+}
+
+pub fn time_ago(at: std.time.Timestamp, now: std.time.Timestamp) -> str {
+    distance_of_time_in_words(at.ns / 1_000_000_000, now.ns / 1_000_000_000)
+}
+
+priv fn format_sig3(val: f64) -> str {
+    // Format positive value >= 1.0 to 3 significant figures, trimming trailing zeros
+    let (scale, decimals): (f64, u64) = if val >= 100.0 {
+        (1.0, 0u64)
+    } else if val >= 10.0 {
+        (10.0, 1u64)
+    } else {
+        (100.0, 2u64)
+    }
+    let rounded = (val * scale + 0.5).to_u64()
+    if decimals == 0 {
+        return "$rounded"
+    }
+    let div: u64 = if decimals == 1 { 10 } else { 100 }
+    let whole = rounded / div
+    let frac = rounded % div
+    if frac == 0 {
+        return "$whole"
+    }
+    if decimals == 1 {
+        return "$whole.$frac"
+    }
+    if frac % 10 == 0 {
+        let f1 = frac / 10
+        return "$whole.$f1"
+    }
+    if frac < 10 {
+        return "$whole.0$frac"
+    }
+    "$whole.$frac"
+}
+
+pub fn byte_size(n: i64) -> str {
+    if n < 1024 && n > -1024 {
+        if n == 1 || n == -1 {
+            return "$n Byte"
+        }
+        return "$n Bytes"
+    }
+    let neg = n < 0
+    let units: Vec<str> = ["KB", "MB", "GB", "TB", "PB", "EB"]
+    let val: f64 = if neg { (-n).to_f64() } else { n.to_f64() }
+    let idx: u64 = 0
+    let scaled = val / 1024.0
+    while scaled >= 1024.0 && idx + 1 < units.len() {
+        scaled = scaled / 1024.0
+        idx += 1
+    }
+    let formatted = format_sig3(scaled)
+    let unit = units[idx]
+    if neg {
+        "-$formatted $unit"
+    } else {
+        "$formatted $unit"
+    }
+}

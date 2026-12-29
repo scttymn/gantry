@@ -1,0 +1,33 @@
+namespace gantry.meta
+
+test "tags renders canonical, open graph, and twitter card tags with escaping" {
+    let site = Site {
+        name: "Gantry Blog",
+        url: "https://example.com/",
+        image: "/assets/social.png",
+        image_alt: "Logo",
+        twitter: "@gantry",
+    }
+    let page = Page {
+        title: "Hello <World>",
+        description: "A \"fast\" framework",
+        path: "/posts/1",
+        kind: "article",
+    }
+    let out = tags(site, page).into_str()
+    assert out.contains("rel=\"canonical\" href=\"https://example.com/posts/1\"")
+    assert out.contains("property=\"og:type\" content=\"article\"")
+    assert out.contains("property=\"og:title\" content=\"Hello &lt;World&gt;\"")
+    assert out.contains("property=\"og:image\" content=\"https://example.com/assets/social.png\"")
+    assert out.contains("name=\"twitter:card\" content=\"summary_large_image\"")
+    assert out.contains("name=\"twitter:site\" content=\"@gantry\"")
+}
+
+test "tags omits canonical and relative image when site url is blank" {
+    let site = Site { name: "Dev", image: "/assets/social.png" }
+    let page = Page { title: "Home", path: "/" }
+    let out = tags(site, page).into_str()
+    assert !out.contains("canonical")
+    assert !out.contains("og:image")
+    assert out.contains("name=\"twitter:card\" content=\"summary\"")
+}

@@ -1,0 +1,46 @@
+namespace gantry.web
+
+test "dev reload emits sse version, serves script, and injects reload + strict panel into html" {
+    provide { std.sys.Random.Fixed } {
+        let state = ReloadState.new()
+        let v0 = state.version()
+        assert v0.ends_with(".0")
+
+        let sse = state.event_response()
+        assert sse.status == 200u16
+        assert sse.content_type == "text/event-stream"
+        assert std.text.from_utf8_slice(sse.body.as_bytes())?.contains("data: $v0")
+
+        state.bump()
+        assert state.version().ends_with(".1")
+
+        let js = reload_script_response()
+        assert js.status == 200u16
+        assert js.content_type.contains("text/javascript")
+        assert std.text.from_utf8_slice(js.body.as_bytes())?.contains("EventSource(\"/_gantry/reload\")")
+
+        let page = http.Response.text(200u16, "<html><body><h1>Hi</h1></body></html>").with_content_type("text/html; charset=utf-8")
+        let injected = inject_dev_tools(move page, .Some(state.version()), "<details id=\"gantry-dev-panel\"></details>")
+        let out = std.text.from_utf8_slice(injected.body.as_bytes())?
+        assert out.contains("<details id=\"gantry-dev-panel\"></details><script src=\"/_gantry/reload.js\" data-version=\"${state.version()}\" defer></script></body>")
+    }
+}
+
+test "download_response, rate_limiter, and parse_listen_addr" {
+    provide { std.sys.Clock.Test } {
+        let dl = download_response("bad/\"name\".txt", "text/plain", std.bytes.of_str("hi"))
+        assert dl.header("Content-Disposition") == .Some("attachment; filename=\"bad__name_.txt\"")
+        assert dl.header("X-Content-Type-Options") == .Some("nosniff")
+
+        let rl = RateLimiter.new(2u64, 60u64)
+        assert rl.allow("ip:1")
+        assert rl.allow("ip:1")
+        assert !rl.allow("ip:1")
+        std.sys.Clock.Test.advance(std.time.seconds(61))
+        assert rl.allow("ip:1")
+
+        assert parse_listen_addr(":8080") == (0u32, 8080u16)
+        assert parse_listen_addr("0.0.0.0:9000") == (0u32, 9000u16)
+        assert parse_listen_addr("127.0.0.1:3000") == (2_130_706_433u32, 3000u16)
+    }
+}

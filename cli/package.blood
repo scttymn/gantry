@@ -1,0 +1,7 @@
+Package {
+    name: "gantry_cli"
+    entry: "gantry_cli.main"
+    deps: [
+        Dep { name: "gantry", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+    ]
+}

@@ -1,0 +1,254 @@
+namespace gantry.web
+
+pub const RELOAD_EVENTS_PATH: str = "/_gantry/reload"
+pub const RELOAD_SCRIPT_PATH: str = "/_gantry/reload.js"
+pub const PANEL_STYLE_PATH: str = "/_gantry/panel.css"
+
+pub const RELOAD_JS: str = """
+(function () {
+  "use strict";
+  if (window.gantryReload) return;
+  window.gantryReload = true;
+  var page = document.currentScript.getAttribute("data-version");
+  var source = null;
+  var retry = null;
+  var delay = 250;
+  function connect() {
+    if (source || document.hidden) return;
+    source = new EventSource("/_gantry/reload");
+    source.addEventListener("version", function (e) {
+      delay = 250;
+      if (e.data !== page) location.reload();
+    });
+    source.onerror = function () {
+      if (source.readyState === EventSource.CLOSED) {
+        disconnect();
+        retry = setTimeout(connect, delay);
+        delay = Math.min(delay * 2, 2000);
+      }
+    };
+  }
+  function disconnect() {
+    clearTimeout(retry);
+    if (source) source.close();
+    source = null;
+  }
+  document.addEventListener("visibilitychange", function () {
+    if (document.hidden) disconnect();
+    else connect();
+  });
+  window.addEventListener("pagehide", disconnect);
+  window.addEventListener("pageshow", connect);
+  connect();
+})();
+"""
+
+@derive(Eq, Show)
+pub struct ReloadState {
+    pub boot_id: str
+    pub revision: u64
+}
+
+pub fn ReloadState.new() -> ReloadState needs { std.sys.Random } {
+    let raw = try {
+        std.sys.Random.bytes(8u64)?
+    } catch {
+        std.os.Errno { .. } => std.bytes.of_str("gantry01"),
+    }
+    ReloadState {
+        boot_id: std.enc.hex_str(raw),
+        revision: 0u64,
+    }
+}
+
+pub fn ReloadState.version(s: ReloadState) -> str {
+    "${s.boot_id}.${s.revision}"
+}
+
+pub fn ReloadState.bump(mut s: ReloadState) {
+    s.revision += 1
+}
+
+pub fn ReloadState.event_response(s: ReloadState) -> http.Response {
+    let payload = "retry: 250\nevent: version\ndata: ${s.version()}\n\n"
+    http.Response.text(200u16, move payload)
+        .with_content_type("text/event-stream")
+        .with_header("Cache-Control", "no-store")
+        .with_header("X-Accel-Buffering", "no")
+}
+
+pub fn ReloadState.open_stream(s: ReloadState, conn: http.ConnId, heartbeat_ms: u64 = 25_000u64) -> http.Outcome needs { http.SseHub } {
+    let _ = http.SseHub.subscribe(conn, "_gantry_reload")
+    let _ = http.SseHub.push_to(conn, http.SseFrame { event: "version", id: "", data: s.version() })
+    http.Outcome.Sse {
+        head: http.ResponseHead.sse(),
+        config: http.SseConfig { heartbeat_ms },
+        flight: http.FlightId.new(2u64),
+    }
+}
+
+pub fn reload_script_response() -> http.Response {
+    http.Response.text(200u16, RELOAD_JS.clone())
+        .with_content_type("text/javascript; charset=utf-8")
+        .with_header("Cache-Control", "no-store")
+}
+
+pub fn panel_style_response() -> http.Response {
+    http.Response.text(200u16, gantry.devcheck.PANEL_CSS.clone())
+        .with_content_type("text/css; charset=utf-8")
+        .with_header("Cache-Control", "no-store")
+}
+
+pub fn inject_before_body_end(html_text: str, snippet: str) -> str {
+    if snippet.is_empty() {
+        return html_text.clone()
+    }
+    let lower = std.text.ascii_lower_str(html_text)
+    let pos_opt: Option<u64> = try { .Some(lower.find("</body>")?) } catch { NotFound { .. } => .None }
+    if pos_opt is .Some(pos) {
+        let head = html_text[0..pos].clone()
+        let tail = html_text[pos..html_text.len()].clone()
+        "$head$snippet$tail"
+    } else {
+        "$html_text$snippet"
+    }
+}
+
+pub fn inject_dev_tools(
+    move resp: http.Response,
+    reload_version: Option<str>,
+    panel_snippet: str = "",
+    csp_nonce: str = "",
+) -> http.Response {
+    let ct = std.text.ascii_lower_str(resp.content_type)
+    if !ct.contains("text/html") || resp.header("Content-Encoding").is_some() {
+        return resp
+    }
+    if resp.header("Content-Security-Policy") is .Some(csp) {
+        if csp.contains("sandbox") {
+            return resp
+        }
+    }
+    let body_str = std.text.from_utf8_slice(resp.body.as_bytes()) ?? ""
+    if body_str.is_empty() {
+        return resp
+    }
+    let inject = std.bytes.Bytes.new()
+    if !panel_snippet.is_empty() {
+        inject.push_str(panel_snippet)
+    }
+    if reload_version is .Some(ver) {
+        if !csp_nonce.is_empty() {
+            inject.push_str("<script src=\"$RELOAD_SCRIPT_PATH\" data-version=\"$ver\" nonce=\"$csp_nonce\" defer></script>")
+        } else {
+            inject.push_str("<script src=\"$RELOAD_SCRIPT_PATH\" data-version=\"$ver\" defer></script>")
+        }
+    }
+    let snippet = inject.to_str() ?? ""
+    if snippet.is_empty() {
+        return resp
+    }
+    let updated = inject_before_body_end(body_str, snippet)
+    http.Response {
+        status: resp.status,
+        content_type: resp.content_type,
+        headers: resp.headers,
+        body: http.Body.Text(move updated),
+    }
+}
+
+pub fn download_response(filename: str, content_type: str, move bytes: Vec<u8>) -> http.Response {
+    let b = std.bytes.Bytes.with_capacity(filename.len())
+    for i in 0..filename.len() {
+        let c = filename.byte(i)
+        if c == '"' || c == '\\' || c == '/' || c == '\r' || c == '\n' {
+            b.push_byte('_')
+        } else {
+            b.push_byte(c)
+        }
+    }
+    let safe = b.to_str() ?? "download"
+    let clean = if safe.is_empty() { "download" } else { safe }
+    http.Response.bytes(200u16, move bytes)
+        .with_content_type(content_type)
+        .with_header("Content-Disposition", "attachment; filename=\"$clean\"")
+        .with_header("X-Content-Type-Options", "nosniff")
+}
+
+pub fn bearer_token(req: http.Request) -> Option<str> {
+    req.bearer()
+}
+
+pub struct RateLimiter {
+    pub limit: u64
+    pub window_ns: u64
+    priv hits: std.OrderedMap<str, Vec<u64>>
+}
+
+pub fn RateLimiter.new(limit: u64, window_secs: u64) -> RateLimiter {
+    RateLimiter {
+        limit,
+        window_ns: window_secs * 1_000_000_000u64,
+        hits: std.OrderedMap.new<str, Vec<u64>>(),
+    }
+}
+
+pub fn RateLimiter.allow(mut rl: RateLimiter, key: str) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let kept: Vec<u64> = []
+    if rl.hits.remove(key) is .Some(prev) {
+        for ts in prev {
+            if now >= ts && now - ts < rl.window_ns {
+                kept.push(ts)
+            }
+        }
+    }
+    if kept.len() >= rl.limit {
+        rl.hits.insert(key.clone(), move kept)
+        return false
+    }
+    kept.push(now)
+    rl.hits.insert(key.clone(), move kept)
+    true
+}
+
+pub fn parse_listen_addr(addr: str) -> (u32, u16) {
+    let trimmed = addr.trim()
+    if trimmed.is_empty() {
+        return (0u32, 8080u16)
+    }
+    let colon_opt: Option<u64> = try { .Some(trimmed.find(":")?) } catch { NotFound { .. } => .None }
+    let .Some(idx) = colon_opt else {
+        let p = (std.num.parse_u64(trimmed) ?? 8080u64).to_u16()
+        return (0u32, p)
+    }
+    let host = trimmed[0..idx].trim().clone()
+    let port_str = trimmed[(idx + 1)..trimmed.len()].trim().clone()
+    let port = (std.num.parse_u64(port_str) ?? 8080u64).to_u16()
+    if host.is_empty() || host == "0.0.0.0" || host == "*" {
+        return (0u32, port)
+    }
+    if host == "localhost" || host == "127.0.0.1" {
+        return (2_130_706_433u32, port)
+    }
+    if parse_ipv4(host) is .Some(ip) {
+        return (ip, port)
+    }
+    (0u32, port)
+}
+
+pub fn serve_addr(addr: str) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict } {
+    let (ip, port) = parse_listen_addr(addr)
+    let fd = http.listen_on(ip, port)?
+    defer std.sys.Net.close_quiet(move fd)
+    http.serve_on(fd, http.ServeOptions {}, { _ms: u64 => http.TickAction.Continue })?
+}
+
+pub fn serve_exchange_addr(addr: str, reuseport: bool = false) needs { http.Exchange, http.SseHub, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict } {
+    let (ip, port) = parse_listen_addr(addr)
+    let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: ip, port, reuseport, drain_ms: 2_000u64 })?
+    defer handle.release()
+    provide { http.Ticker.None, http.WorkerLane.None, http.PipeLane.None } {
+        srv.run()?
+    }
+}

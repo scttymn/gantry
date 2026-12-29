@@ -1,0 +1,60 @@
+namespace gantry.mail
+
+test "mailer db inbox captures, validates, lists newest first, and renders full inbox ui" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory, Mailer.DbInbox } {
+        Mailer.send(Message {
+            from: "noreply@example.com",
+            to: "alice@example.com",
+            subject: "Welcome",
+            text: "Hello Alice!",
+        })?
+        std.sys.Clock.Test.advance(std.time.seconds(5))
+        Mailer.send(Message {
+            from: "noreply@example.com",
+            to: "bob@example.com",
+            subject: "Login code",
+            text: "Your code is 123456",
+            html: "<p>Your code is <b>123456</b></p><script>alert(1)</script>",
+        })?
+
+        let msgs = inbox_messages()?
+        assert msgs.len() == 2
+        assert msgs[0].message.subject == "Login code"
+        assert msgs[1].message.subject == "Welcome"
+
+        let page = inbox_html(msgs).into_str()
+        assert page.contains("Gantry Mail")
+        assert page.contains("2 messages")
+        assert page.contains("123456")
+        assert page.contains("HTML preview")
+
+        let clean = sanitize_email_html(msgs[0].message.html)
+        assert clean.contains("<b>123456</b>")
+        assert !clean.contains("<script>")
+
+        let raw = format_raw(msgs[0].message, std.time.Timestamp { ns: 0 })
+        assert raw.contains("multipart/alternative")
+        assert raw.contains("Subject: Login code")
+
+        inbox_clear()?
+        assert inbox_messages()?.is_empty()
+    }
+}
+
+test "mailer rejects invalid addresses" {
+    provide { Mailer.Discard } {
+        let bad = try {
+            Mailer.send(Message {
+                from: "not-an-email",
+                to: "bob@example.com",
+                subject: "Hi",
+                text: "body",
+            })?
+            false
+        } catch {
+            Error.InvalidAddress { field, .. } => field == "from",
+            _ => false,
+        }
+        assert bad
+    }
+}

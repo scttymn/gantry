@@ -1,0 +1,483 @@
+namespace gantry.storage
+
+@derive(Eq, Show)
+pub enum Error {
+    NotFound
+    TooManyPixels { pixels: u64, max: u64 }
+    RandomFailed
+    Image(gantry.images.Error)
+    Db(gantry.db.Error)
+    Io(std.sys.IoError)
+}
+
+@derive(Eq, Show)
+pub struct Ref {
+    pub record_type: str
+    pub record_id: i64
+    pub name: str
+}
+
+pub struct UploadFile {
+    pub filename: str
+    pub data: Vec<u8>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Blob {
+    pub id: i64
+    pub key: str
+    pub filename: str
+    pub content_type: str
+    pub byte_size: i64
+    pub checksum: str
+    pub width: u32
+    pub height: u32
+}
+
+pub fn Blob.is_image(b: Blob) -> bool {
+    b.width > 0u32 && b.height > 0u32 && b.content_type.starts_with("image/")
+}
+
+pub fn migrations() -> Vec<gantry.db.MigrationSource> {
+    [
+        gantry.db.MigrationSource {
+            name: "00001_create_active_storage_tables.sql",
+            sql: """
+-- migrate:up
+CREATE TABLE IF NOT EXISTS active_storage_blobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+    key TEXT NOT NULL UNIQUE,
+    filename TEXT NOT NULL,
+    content_type TEXT NOT NULL,
+    metadata TEXT NOT NULL DEFAULT '{}',
+    service_name TEXT NOT NULL DEFAULT 'local',
+    byte_size BIGINT NOT NULL,
+    checksum TEXT NOT NULL,
+    created_at BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS active_storage_attachments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+    name TEXT NOT NULL,
+    record_type TEXT NOT NULL,
+    record_id BIGINT NOT NULL,
+    blob_id BIGINT NOT NULL,
+    created_at BIGINT NOT NULL,
+    UNIQUE (record_type, record_id, name, blob_id)
+);
+CREATE INDEX IF NOT EXISTS active_storage_attachments_lookup ON active_storage_attachments (record_type, record_id, name);
+-- migrate:down
+DROP TABLE IF EXISTS active_storage_attachments;
+DROP TABLE IF EXISTS active_storage_blobs;
+""",
+        },
+    ]
+}
+
+pub struct Store {
+    pub root: str
+    pub prefix: str = "/storage/"
+    pub images: gantry.images.Pipeline
+}
+
+pub fn Store.new(root: str, prefix: str = "/storage/") -> Store {
+    let variants = std.path.join(root, "variants")
+    Store {
+        root: root.clone(),
+        prefix: if prefix.is_empty() { "/storage/" } else { prefix.clone() },
+        images: gantry.images.Pipeline.new(variants),
+    }
+}
+
+pub fn Store.disk_path(s: Store, key: str) -> str {
+    if key.len() < 4 {
+        return std.path.join(s.root, key)
+    }
+    let a = std.path.join(s.root, key[0..2].clone())
+    let b = std.path.join(a, key[2..4].clone())
+    std.path.join(b, key)
+}
+
+priv fn new_blob_key(salt_hint: str) -> str needs { gantry.native.Native, std.sys.Clock } fails { Error } {
+    let raw = try {
+        gantry.native.Native.random_bytes(18u64)?
+    } catch {
+        _ => fail Error.RandomFailed,
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(raw)
+    buf.push_u64_le(std.sys.Clock.now())
+    buf.push_str(salt_hint)
+    let sum = gantry.native.Native.sha256(buf.view_of())
+    std.enc.hex_32(sum)[0..36].clone()
+}
+
+priv fn sniff_content_type(filename: str, data: [u8]) -> str {
+    let from_name = gantry.assets.content_type_for(filename)
+    if from_name != "application/octet-stream" {
+        return from_name
+    }
+    if data.len() >= 4 && data[0] == '%' && data[1] == 'P' && data[2] == 'D' && data[3] == 'F' {
+        return "application/pdf"
+    }
+    "application/octet-stream"
+}
+
+@derive(std.Json)
+priv struct BlobMeta {
+    identified: bool = true
+    analyzed: bool = false
+    width: u32 = 0u32
+    height: u32 = 0u32
+}
+
+pub fn Store.store(
+    s: Store,
+    file: UploadFile,
+) -> Blob needs { sql.Db, std.sys.Fs, std.sys.Clock, gantry.native.Native } fails { Error } {
+    s.store_internal(.None, file)?
+}
+
+pub fn Store.attach(
+    s: Store,
+    at: Ref,
+    file: UploadFile,
+) -> Blob needs { sql.Db, std.sys.Fs, std.sys.Clock, gantry.native.Native } fails { Error } {
+    s.store_internal(.Some(at.clone()), file)?
+}
+
+pub fn Store.attach_if_empty(
+    s: Store,
+    at: Ref,
+    file: UploadFile,
+) -> Blob needs { sql.Db, std.sys.Fs, std.sys.Clock, gantry.native.Native } fails { Error } {
+    if s.find(at)? is .Some(existing) {
+        return existing
+    }
+    s.attach(at, file)?
+}
+
+pub fn Store.list_attached(
+    s: Store,
+    record_type: str,
+    name: str,
+) -> Map<i64, Blob> needs { sql.Db } fails { Error } {
+    let _ = s
+    let rows = try {
+        gantry.db.query_rows(
+            "SELECT b.id, b.key, b.filename, b.content_type, b.metadata, b.byte_size, b.checksum, a.record_id FROM active_storage_blobs b INNER JOIN active_storage_attachments a ON a.blob_id = b.id WHERE a.record_type = $1 AND a.name = $2 ORDER BY a.id ASC",
+            [sql.Val.Text(record_type.clone()), sql.Val.Text(name.clone())],
+        )?
+    } catch {
+        e => fail Error.Db(e),
+    }
+    let out = Map.new<i64, Blob>()
+    for rec in rows.items {
+        let rid = rec.vals[7].as_i64() ?? 0
+        out.insert(rid, blob_from_row(rec))
+    }
+    out
+}
+
+pub fn Store.purge_slot(
+    s: Store,
+    at: Ref,
+) needs { sql.Db, std.sys.Fs } fails { Error } {
+    if s.find(at)? is .Some(b) {
+        s.purge(b.id)?
+    }
+}
+
+priv fn Store.store_internal(
+    s: Store,
+    at: Option<Ref>,
+    file: UploadFile,
+) -> Blob needs { sql.Db, std.sys.Fs, std.sys.Clock, gantry.native.Native } fails { Error } {
+    let key = new_blob_key(file.filename)?
+    let width: u32 = 0u32
+    let height: u32 = 0u32
+    let analyzed = false
+    let content_type = sniff_content_type(file.filename, file.data)
+
+    let probe_res: Result<gantry.images.Dimensions, gantry.images.Error> = try {
+        s.images.dimensions(file.data)?
+    }
+    match probe_res {
+        .Ok(dims) => {
+            width = dims.width
+            height = dims.height
+            content_type = dims.content_type()
+            analyzed = true
+        }
+        .Err(.TooManyPixels { pixels, max }) => fail Error.TooManyPixels { pixels, max },
+        .Err(_) => {}
+    }
+
+    let sum = gantry.native.Native.sha256(file.data)
+    let checksum = std.enc.base64_str(sum, std.enc.Base64.Standard)
+    let target = s.disk_path(key)
+    let parent = try {
+        std.path.parent(target)?
+    } catch {
+        NotFound { .. } => s.root.clone(),
+    }
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+        std.sys.Fs.write(target, file.data.clone())?
+    } catch {
+        e => fail Error.Io(e),
+    }
+
+    let meta_json = std.json.encode<BlobMeta>(BlobMeta { identified: true, analyzed, width, height })
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000
+    let byte_size = file.data.len().to_i64()
+
+    let (blob_id, old_blob_id) = try {
+        gantry.db.tx_write<(i64, i64)> { tx_id =>
+            let _ = gantry.db.tx_exec_id(
+                tx_id,
+                "INSERT INTO active_storage_blobs (key, filename, content_type, metadata, service_name, byte_size, checksum, created_at) VALUES ($1, $2, $3, $4, 'local', $5, $6, $7)",
+                [
+                    sql.Val.Text(key.clone()),
+                    sql.Val.Text(file.filename.clone()),
+                    sql.Val.Text(content_type.clone()),
+                    sql.Val.Text(meta_json.clone()),
+                    sql.Val.Int(byte_size),
+                    sql.Val.Text(checksum.clone()),
+                    sql.Val.Int(now_s),
+                ],
+            )?
+            let id_rows = gantry.db.tx_query_rows_id(tx_id, "SELECT id FROM active_storage_blobs WHERE key = $1", [sql.Val.Text(key.clone())])?
+            let bid = if !id_rows.items.is_empty() { id_rows.items[0].vals[0].as_i64() ?? 0 } else { 0 }
+            let prev_bid: i64 = 0
+            if at is .Some(r) {
+                let existing = gantry.db.tx_query_rows_id(
+                    tx_id,
+                    "SELECT blob_id FROM active_storage_attachments WHERE record_type = $1 AND record_id = $2 AND name = $3",
+                    [sql.Val.Text(r.record_type.clone()), sql.Val.Int(r.record_id), sql.Val.Text(r.name.clone())],
+                )?
+                if !existing.items.is_empty() {
+                    prev_bid = existing.items[0].vals[0].as_i64() ?? 0
+                    let _ = gantry.db.tx_exec_id(
+                        tx_id,
+                        "DELETE FROM active_storage_attachments WHERE record_type = $1 AND record_id = $2 AND name = $3",
+                        [sql.Val.Text(r.record_type.clone()), sql.Val.Int(r.record_id), sql.Val.Text(r.name.clone())],
+                    )?
+                }
+                let _ = gantry.db.tx_exec_id(
+                    tx_id,
+                    "INSERT INTO active_storage_attachments (name, record_type, record_id, blob_id, created_at) VALUES ($1, $2, $3, $4, $5)",
+                    [sql.Val.Text(r.name.clone()), sql.Val.Text(r.record_type.clone()), sql.Val.Int(r.record_id), sql.Val.Int(bid), sql.Val.Int(now_s)],
+                )?
+            }
+            (bid, prev_bid)
+        }?
+    } catch {
+        e => fail Error.Db(e),
+    }
+
+    if old_blob_id > 0 {
+        let _ = try { s.purge(old_blob_id)? } catch { _ => () }
+    }
+    if analyzed {
+        let _ = try { let _ = s.images.prepare(key, file.data)? } catch { _ => () }
+    }
+
+    Blob {
+        id: blob_id,
+        key,
+        filename: file.filename.clone(),
+        content_type,
+        byte_size,
+        checksum,
+        width,
+        height,
+    }
+}
+
+pub fn Store.find(s: Store, at: Ref) -> Option<Blob> needs { sql.Db } fails { Error } {
+    let _ = s
+    let rows = try {
+        gantry.db.query_rows(
+            "SELECT b.id, b.key, b.filename, b.content_type, b.metadata, b.byte_size, b.checksum FROM active_storage_blobs b INNER JOIN active_storage_attachments a ON a.blob_id = b.id WHERE a.record_type = $1 AND a.record_id = $2 AND a.name = $3 LIMIT 1",
+            [sql.Val.Text(at.record_type.clone()), sql.Val.Int(at.record_id), sql.Val.Text(at.name.clone())],
+        )?
+    } catch {
+        e => fail Error.Db(e),
+    }
+    if rows.items.is_empty() {
+        return .None
+    }
+    .Some(blob_from_row(rows.items[0]))
+}
+
+pub fn Store.find_by_key(s: Store, key: str) -> Option<Blob> needs { sql.Db } fails { Error } {
+    let _ = s
+    let rows = try {
+        gantry.db.query_rows(
+            "SELECT id, key, filename, content_type, metadata, byte_size, checksum FROM active_storage_blobs WHERE key = $1 LIMIT 1",
+            [sql.Val.Text(key.clone())],
+        )?
+    } catch {
+        e => fail Error.Db(e),
+    }
+    if rows.items.is_empty() {
+        return .None
+    }
+    .Some(blob_from_row(rows.items[0]))
+}
+
+pub fn Store.detach(s: Store, at: Ref) needs { sql.Db } fails { Error } {
+    let _ = s
+    try {
+        let _ = gantry.db.exec(
+            "DELETE FROM active_storage_attachments WHERE record_type = $1 AND record_id = $2 AND name = $3",
+            [sql.Val.Text(at.record_type.clone()), sql.Val.Int(at.record_id), sql.Val.Text(at.name.clone())],
+        )?
+    } catch {
+        e => fail Error.Db(e),
+    }
+}
+
+pub fn Store.purge(s: Store, blob_id: i64) needs { sql.Db, std.sys.Fs } fails { Error } {
+    let rows = try {
+        gantry.db.query_rows("SELECT key FROM active_storage_blobs WHERE id = $1", [sql.Val.Int(blob_id)])?
+    } catch {
+        e => fail Error.Db(e),
+    }
+    if rows.items.is_empty() {
+        return
+    }
+    let key = gantry.db.val_str(rows.items[0].vals[0])
+    try {
+        let _ = gantry.db.exec("DELETE FROM active_storage_attachments WHERE blob_id = $1", [sql.Val.Int(blob_id)])?
+        let _ = gantry.db.exec("DELETE FROM active_storage_blobs WHERE id = $1", [sql.Val.Int(blob_id)])?
+    } catch {
+        e => fail Error.Db(e),
+    }
+    let path = s.disk_path(key)
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
+    if exists {
+        let _ = try { std.sys.Fs.remove(path)? } catch { _ => () }
+    }
+    s.images.forget(key)
+}
+
+pub fn Store.read_bytes(s: Store, blob: Blob) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.read(s.disk_path(blob.key))?
+    } catch {
+        e => fail Error.Io(e),
+    }
+}
+
+pub fn Store.img(s: Store, blob: Blob, opts: gantry.images.ImgOptions = gantry.images.ImgOptions {}) -> html.Html {
+    if !blob.is_image() {
+        return html.Html.empty()
+    }
+    let effective = gantry.images.ImgOptions {
+        alt: opts.alt.clone(),
+        sizes: opts.sizes.clone(),
+        class_name: opts.class_name.clone(),
+        priority: opts.priority,
+        placeholder: opts.placeholder.clone(),
+        avif: opts.avif || s.images.avif_enabled,
+    }
+    gantry.images.img_tag(s.prefix, blob.key, blob.width, blob.height, s.images.widths, s.images.format, effective)
+}
+
+pub fn Store.serve(s: Store, req: http.Request, request_path: str) -> Option<http.Response> needs { sql.Db, std.sys.Fs, gantry.native.Native } {
+    let clean_pre = if s.prefix.ends_with("/") { s.prefix.clone() } else { "${s.prefix}/" }
+    if !request_path.starts_with(clean_pre) {
+        return .None
+    }
+    if gantry.images.parse_variant_request(request_path, clean_pre) is .Some(parsed) {
+        let key = parsed.0
+        let width = parsed.1
+        let fmt = parsed.2
+        let etag = "\"$key-w$width${fmt.ext()}\""
+        let cc = "public, max-age=${gantry.images.YEAR_SECS}, immutable"
+        if req.header("If-None-Match") is .Some(inm) {
+            let trimmed = inm.trim()
+            let clean_inm = if trimmed.starts_with("W/") { trimmed[2..trimmed.len()].trim().clone() } else { trimmed }
+            if clean_inm == etag || clean_inm == "*" {
+                return .Some(
+                    http.Response.empty(304u16)
+                        .with_header("ETag", etag)
+                        .with_header("Cache-Control", cc),
+                )
+            }
+        }
+        let cached_opt = s.images.read_cached_variant(key, width, .Some(fmt))
+        let bytes: Vec<u8> = match cached_opt {
+            .Some(b) => b,
+            .None => {
+                let blob_opt = try { s.find_by_key(key)? } catch { _ => .None }
+                let .Some(blob) = blob_opt else { return .None }
+                if !blob.is_image() {
+                    return .None
+                }
+                let src_opt: Option<Vec<u8>> = try { .Some(s.read_bytes(blob)?) } catch { _ => .None }
+                let .Some(src) = src_opt else { return .None }
+                let var_opt: Option<Vec<u8>> = try {
+                    .Some(s.images.get_or_make_variant(key, src, width, .Some(fmt))?)
+                } catch {
+                    _ => .None,
+                }
+                let .Some(made) = var_opt else { return .None }
+                made
+            }
+        }
+        return .Some(
+            http.Response.bytes(200u16, move bytes)
+                .with_content_type(fmt.content_type())
+                .with_header("ETag", etag)
+                .with_header("Cache-Control", cc),
+        )
+    }
+
+    // 2. Direct blob download: /storage/<key> -> Content-Disposition: attachment
+    let key = request_path[clean_pre.len()..request_path.len()].clone()
+    if key.is_empty() || key.contains("/") {
+        return .None
+    }
+    let blob_opt = try { s.find_by_key(key)? } catch { _ => .None }
+    let .Some(blob) = blob_opt else { return .None }
+    let raw_opt: Option<Vec<u8>> = try { .Some(s.read_bytes(blob)?) } catch { _ => .None }
+    let .Some(raw) = raw_opt else { return .None }
+    let safe_name = sanitize_filename(blob.filename)
+    .Some(
+        http.Response.bytes(200u16, move raw)
+            .with_content_type(blob.content_type)
+            .with_header("Content-Disposition", "attachment; filename=\"$safe_name\"")
+            .with_header("X-Content-Type-Options", "nosniff"),
+    )
+}
+
+priv fn sanitize_filename(name: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(name.len())
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c == '"' || c == '\\' || c == '/' || c == '\r' || c == '\n' {
+            b.push_byte('_')
+        } else {
+            b.push_byte(c)
+        }
+    }
+    let s = b.to_str() ?? "download"
+    if s.is_empty() { "download" } else { s }
+}
+
+priv fn blob_from_row(rec: sql.Record) -> Blob {
+    let meta_str = gantry.db.val_str(rec.vals[4])
+    let meta = try { std.json.decode<BlobMeta>(meta_str)? } catch { std.json.Bad { .. } => BlobMeta {} }
+    Blob {
+        id: rec.vals[0].as_i64() ?? 0,
+        key: gantry.db.val_str(rec.vals[1]),
+        filename: gantry.db.val_str(rec.vals[2]),
+        content_type: gantry.db.val_str(rec.vals[3]),
+        byte_size: rec.vals[5].as_i64() ?? 0,
+        checksum: gantry.db.val_str(rec.vals[6]),
+        width: meta.width,
+        height: meta.height,
+    }
+}

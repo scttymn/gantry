@@ -1,0 +1,975 @@
+namespace valleybuiltcrossfit
+
+pub const SCHEDULE_HORIZON_WEEKS: i64 = 8
+pub const SCHEDULE_NEAR_WEEKS: i64 = 3
+pub const SCHEDULE_MAX_OFFSET: i64 = 52
+pub const SCHEDULE_CACHE_TTL_SECS: i64 = 3_600
+pub const BTWB_DAYS: i64 = 28
+pub const INSTAGRAM_MAX_POSTS: u64 = 12u64
+pub const INSTAGRAM_RECORD_TYPE: str = "InstagramPost"
+
+@derive(Eq, Show)
+pub struct PhotoEntry {
+    pub blob: gantry.storage.Blob
+    pub placeholder: str
+}
+
+pub struct PagePhotos {
+    pub site_hero: Option<PhotoEntry>
+    pub services: Map<i64, PhotoEntry>
+    pub staff: Map<i64, PhotoEntry>
+    pub instagram: Map<i64, PhotoEntry>
+    pub quality: u32
+    pub prefix: str
+    pub widths: Vec<u32>
+}
+
+pub fn load_page_photos(
+    store: gantry.storage.Store,
+    site: Site,
+) -> PagePhotos needs { sql.Db, std.sys.Fs } {
+    let site_map = try { store.list_attached("Site", "hero_photo")? } catch { _ => Map.new<i64, gantry.storage.Blob>() }
+    let svc_map = try { store.list_attached("Service", "photo")? } catch { _ => Map.new<i64, gantry.storage.Blob>() }
+    let staff_map = try { store.list_attached("StaffMember", "photo")? } catch { _ => Map.new<i64, gantry.storage.Blob>() }
+    let ig_map = try { store.list_attached(INSTAGRAM_RECORD_TYPE, "photo")? } catch { _ => Map.new<i64, gantry.storage.Blob>() }
+
+    let hero: Option<PhotoEntry> = match site_map.lookup(site.id) {
+        .Some(b) => .Some(make_photo_entry(store, b)),
+        .None => .None,
+    }
+    PagePhotos {
+        site_hero: hero,
+        services: wrap_photo_map(store, svc_map),
+        staff: wrap_photo_map(store, staff_map),
+        instagram: wrap_photo_map(store, ig_map),
+        quality: site.quality(),
+        prefix: store.prefix.clone(),
+        widths: store.images.widths.clone(),
+    }
+}
+
+priv fn make_photo_entry(store: gantry.storage.Store, b: gantry.storage.Blob) -> PhotoEntry needs { std.sys.Fs } {
+    let placeholder = if b.is_image() {
+        let bytes_opt: Option<Vec<u8>> = try { .Some(store.read_bytes(b)?) } catch { _ => .None }
+        match bytes_opt {
+            .Some(raw) => try { store.images.placeholder_cached(b.key, raw)? } catch { _ => "" },
+            .None => "",
+        }
+    } else {
+        ""
+    }
+    PhotoEntry { blob: b.clone(), placeholder }
+}
+
+priv fn wrap_photo_map(
+    store: gantry.storage.Store,
+    raw: Map<i64, gantry.storage.Blob>,
+) -> Map<i64, PhotoEntry> needs { std.sys.Fs } {
+    let out = Map.new<i64, PhotoEntry>()
+    raw.for_each { k, b =>
+        out.insert(k, make_photo_entry(store, b))
+    }
+    out
+}
+
+pub fn PagePhotos.service_shape(p: PagePhotos) -> str {
+    let ratios: Vec<f64> = []
+    p.services.for_each { _, e =>
+        if e.blob.width > 0u32 && e.blob.height > 0u32 {
+            ratios.push(e.blob.width.to_f64() / e.blob.height.to_f64())
+        }
+    }
+    if ratios.is_empty() {
+        return "3 / 2"
+    }
+    let i: u64 = 1u64
+    while i < ratios.len() {
+        let j = i
+        while j > 0 && ratios[j] < ratios[j - 1] {
+            let tmp = ratios[j]
+            ratios[j] = ratios[j - 1]
+            ratios[j - 1] = tmp
+            j -= 1
+        }
+        i += 1
+    }
+    let mid = ratios[ratios.len() / 2]
+    if mid < 0.9 {
+        "4 / 5"
+    } else if mid > 1.2 {
+        "3 / 2"
+    } else {
+        "1 / 1"
+    }
+}
+
+pub fn service_photo_sizes(photo: Option<PhotoEntry>) -> str {
+    let .Some(pe) = photo else { return "(max-width: 1024px) 200px, 420px" }
+    if pe.blob.width == 0u32 || pe.blob.height == 0u32 {
+        return "(max-width: 1024px) 200px, 420px"
+    }
+    let aspect = pe.blob.width.to_f64() / pe.blob.height.to_f64()
+    let phone = std.num.max<i64>(92, std.f64.round(165.0 * aspect).to_i64())
+    let tablet = std.num.max<i64>(180, std.f64.round(180.0 * aspect).to_i64())
+    "(max-width: 640px) ${phone}px, (max-width: 1024px) ${tablet}px, 420px"
+}
+
+pub fn photo_removed_in_form(ctx: gantry.web.Context, param: str, slot_name: str) -> bool {
+    if ctx.form_value("$param[remove_$slot_name]") != "1" {
+        return false
+    }
+    ctx.upload("$param[$slot_name]").is_none()
+}
+
+pub fn save_uploaded_photo(
+    store: gantry.storage.Store,
+    ctx: gantry.web.Context,
+    param: str,
+    slot_name: str,
+    record_type: str,
+    record_id: i64,
+) needs { sql.Db, std.sys.Fs, std.sys.Clock, gantry.native.Native } fails { gantry.web.Error } {
+    let slot = gantry.storage.Ref { record_type: record_type.clone(), record_id, name: slot_name.clone() }
+    let changed = false
+    if ctx.form_value("$param[remove_$slot_name]") == "1" {
+        try {
+            store.purge_slot(slot.clone())?
+        } catch {
+            _ => fail gantry.web.Error.Internal { message: "failed to remove photo" },
+        }
+        changed = true
+    }
+    if ctx.upload("$param[$slot_name]") is .Some(up) {
+        try {
+            let _ = store.attach(slot, gantry.storage.UploadFile { filename: up.filename, data: up.data })?
+        } catch {
+            _ => fail gantry.web.Error.Internal { message: "failed to save photo" },
+        }
+        changed = true
+    }
+    if changed {
+        let _ = try { gantry.db.bump_version()? } catch { _ => 0 }
+    }
+}
+
+@derive(Eq, Show)
+pub struct ScheduleSettings {
+    pub capacity: Option<i64>
+    pub uncapped: str
+    pub subdomain: str
+}
+
+pub fn schedule_settings_of(s: Site) -> ScheduleSettings {
+    ScheduleSettings {
+        capacity: s.class_capacity,
+        uncapped: s.uncapped_class_types.clone(),
+        subdomain: s.pushpress_subdomain.clone(),
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Slot {
+    pub id: str = ""
+    pub name: str = ""
+    pub starts_at: i64 = 0
+    pub ends_at: i64 = 0
+    pub coach: str = ""
+    pub reserved: i64 = 0
+    pub count_unknown: bool = false
+    pub capacity: Option<i64> = .None
+    pub register_url: str = ""
+}
+
+pub fn Slot.open_spots(s: Slot) -> Option<i64> {
+    if s.count_unknown {
+        return .None
+    }
+    let .Some(cap) = s.capacity else { return .None }
+    .Some(std.num.max<i64>(cap - s.reserved, 0))
+}
+
+pub fn Slot.bookable(s: Slot, now_secs: i64) -> bool {
+    s.ends_at > now_secs
+}
+
+pub fn Slot.is_full(s: Slot) -> bool {
+    match s.open_spots() {
+        .Some(0) => true,
+        _ => false,
+    }
+}
+
+pub struct ScheduleDay {
+    pub date: std.time.Date
+    pub classes: Vec<Slot>
+    pub wods: Vec<Wod>
+}
+
+pub fn ScheduleDay.is_rest(d: ScheduleDay) -> bool {
+    d.classes.is_empty()
+}
+
+pub struct ScheduleWeek {
+    pub start: std.time.Date
+    pub days: Vec<ScheduleDay>
+    pub error: str
+}
+
+pub fn week_start_date(now_secs: i64, offset: i64) -> std.time.Date {
+    let today = chicago_today(now_secs)
+    let wd = weekday_sunday_index(std.time.weekday(today))
+    let sunday = std.time.add_days(today, -wd)
+    let clamped = std.num.clamp<i64>(offset, 0, SCHEDULE_MAX_OFFSET)
+    std.time.add_days(sunday, 7 * clamped)
+}
+
+pub fn schedule_week_key(start: std.time.Date, set: ScheduleSettings) -> str {
+    let cap_str = match set.capacity {
+        .Some(n) => "$n",
+        .None => "nil",
+    }
+    "${std.time.format_date(start)}|$cap_str|${set.uncapped}|${set.subdomain}"
+}
+
+pub fn active_reservation_status(status: str) -> bool {
+    match std.text.ascii_lower_str(status.trim()) {
+        "reserved" | "checked-in" | "checked_in" | "attended" => true,
+        _ => false,
+    }
+}
+
+@derive(std.Json)
+priv struct PpClass {
+    id: str = ""
+    title: str = ""
+    classTypeName: str = ""
+    coachUuid: Option<str> = .None
+    start: i64 = 0
+    end: i64 = 0
+}
+
+@derive(std.Json)
+priv struct PpClassData {
+    resultArray: Vec<PpClass> = []
+}
+
+@derive(std.Json)
+priv struct PpClassPage {
+    data: PpClassData = PpClassData {}
+}
+
+@derive(std.Json)
+priv struct PpReservation {
+    status: str = ""
+}
+
+@derive(std.Json)
+priv struct PpResData {
+    resultArray: Vec<PpReservation> = []
+}
+
+@derive(std.Json)
+priv struct PpResPage {
+    data: PpResData = PpResData {}
+}
+
+@derive(std.Json)
+priv struct PpCustomerName {
+    first: str = ""
+    last: str = ""
+    nickname: str = ""
+}
+
+@derive(std.Json)
+priv struct PpCustomer {
+    name: PpCustomerName = PpCustomerName {}
+}
+
+@derive(Eq, Show)
+pub struct ServiceError {
+    pub message: str
+}
+
+priv fn svc_err(message: str) -> ServiceError {
+    ServiceError { message: message.clone() }
+}
+
+pub struct PushPressConfig {
+    pub api_key: str
+    pub base_url: str = "https://api.pushpress.com/v3"
+}
+
+priv fn pushpress_get(cfg: PushPressConfig, path: str) -> str needs { http.Client } fails { ServiceError } {
+    if cfg.api_key.is_empty() {
+        fail svc_err("PushPress API key is not configured")
+    }
+    let base = if cfg.base_url.is_empty() { "https://api.pushpress.com/v3" } else { cfg.base_url.clone() }
+    let req = try {
+        http.ClientRequest.get("$base$path")
+            .with_header("API-KEY", cfg.api_key)?
+            .with_header("Accept", "application/json")?
+    } catch {
+        _ => fail svc_err("PushPress invalid header"),
+    }
+    let resp = try {
+        http.Client.execute(req)?
+    } catch {
+        e => fail svc_err("PushPress $path: ${e.describe()}"),
+    }
+    if resp.status == 429u16 {
+        fail svc_err("PushPress $path rate limited (429)")
+    }
+    if resp.status < 200u16 || resp.status > 299u16 {
+        fail svc_err("PushPress $path returned ${resp.status}")
+    }
+    try {
+        resp.text()?
+    } catch {
+        e => fail svc_err("PushPress $path: ${e.describe()}"),
+    }
+}
+
+priv fn is_uncapped(uncapped_csv: str, class_type: str) -> bool {
+    let want = std.text.ascii_lower_str(class_type.trim())
+    if want.is_empty() {
+        return false
+    }
+    for part in uncapped_csv.split(",") {
+        if std.text.ascii_lower_str(part.trim()) == want {
+            return true
+        }
+    }
+    false
+}
+
+priv fn format_coach_name(c: PpCustomer) -> str {
+    let first = if !c.name.nickname.trim().is_empty() { c.name.nickname.trim() } else { c.name.first.trim() }
+    let last = c.name.last.trim()
+    if first.is_empty() {
+        last
+    } else if last.is_empty() {
+        first
+    } else {
+        "$first $last"
+    }
+}
+
+pub fn refresh_schedule_weeks(
+    pp: PushPressConfig,
+    now_secs: i64,
+    starting: i64,
+    weeks: i64,
+    set: ScheduleSettings,
+) needs { sql.Db, http.Client } fails { ServiceError } {
+    let first_date = week_start_date(now_secs, starting)
+    let end_date = std.time.add_days(first_date, 7 * weeks)
+    let from_unix = chicago_midnight_unix(first_date)
+    let to_unix = chicago_midnight_unix(end_date)
+
+    let all_classes: Vec<PpClass> = []
+    let page: i64 = 1
+    while true {
+        let body = pushpress_get(pp, "/classes?startsAfter=${from_unix - 1}&order=ascending&limit=100&page=$page")?
+        let parsed = try { std.json.decode<PpClassPage>(body)? } catch { _ => fail svc_err("PushPress /classes: invalid JSON") }
+        let batch = parsed.data.resultArray
+        for c in batch {
+            if c.start >= from_unix && c.start < to_unix {
+                all_classes.push(c.clone())
+            }
+        }
+        if batch.len() < 100 || batch[batch.len() - 1].start >= to_unix {
+            break
+        }
+        page += 1
+    }
+
+    let coach_cache = Map.new<str, str>()
+    let by_week = Map.new<str, Vec<Slot>>()
+    for c in all_classes {
+        let coach_name = ""
+        if c.coachUuid is .Some(cid) {
+            if !cid.trim().is_empty() {
+                if coach_cache.lookup(cid) is .Some(cached) {
+                    coach_name = cached
+                } else {
+                    let cname = try {
+                        let cbody = pushpress_get(pp, "/customers/${url_encode_component(cid)}")?
+                        let cust = try { std.json.decode<PpCustomer>(cbody)? } catch { _ => PpCustomer {} }
+                        format_coach_name(cust)
+                    } catch {
+                        _ => "",
+                    }
+                    coach_cache.insert(cid.clone(), cname.clone())
+                    coach_name = cname
+                }
+            }
+        }
+        let reserved: i64 = 0
+        let count_unknown = false
+        let res_ok: Result<i64, ServiceError> = try {
+            let rbody = pushpress_get(pp, "/reservations?calendarItemId=${url_encode_component(c.id)}&limit=100&page=1")?
+            let rparsed = try { std.json.decode<PpResPage>(rbody)? } catch { _ => fail svc_err("bad reservations JSON") }
+            let active: i64 = 0
+            for r in rparsed.data.resultArray {
+                if active_reservation_status(r.status) {
+                    active += 1
+                }
+            }
+            active
+        }
+        match res_ok {
+            .Ok(n) => reserved = n,
+            .Err(_) => count_unknown = true,
+        }
+        let name = if !c.title.trim().is_empty() { c.title.trim() } else { c.classTypeName.trim() }
+        let cap: Option<i64> = if is_uncapped(set.uncapped, c.classTypeName) { .None } else { set.capacity }
+        let slot = Slot {
+            id: c.id.clone(),
+            name,
+            starts_at: c.start,
+            ends_at: c.end,
+            coach: coach_name,
+            reserved,
+            count_unknown,
+            capacity: cap,
+            register_url: "https://${set.subdomain}.pushpress.com/landing/events/${c.id}",
+        }
+        let sdt = chicago_datetime(c.start).date
+        let wd = weekday_sunday_index(std.time.weekday(sdt))
+        let wsun = std.time.format_date(std.time.add_days(sdt, -wd))
+        let cur = by_week.lookup(wsun) ?? []
+        cur.push(move slot)
+        by_week.insert(move wsun, move cur)
+    }
+
+    for i in 0..weeks {
+        let start = std.time.add_days(first_date, 7 * i)
+        let start_str = std.time.format_date(start)
+        let slots = by_week.lookup(start_str) ?? []
+        sort_slots(mut slots)
+        let k = schedule_week_key(start, set)
+        save_cached_week(k, start_str, slots, now_secs)
+    }
+    let this_sun = std.time.format_date(week_start_date(now_secs, 0))
+    let _ = try { gantry.db.exec("DELETE FROM cached_schedule_weeks WHERE week_start < $1", [sql.Val.Text(this_sun)])? } catch { _ => 0 }
+    let _ = try { gantry.db.bump_version()? } catch { _ => 0 }
+}
+
+priv fn sort_slots(mut slots: Vec<Slot>) {
+    let i: u64 = 1u64
+    while i < slots.len() {
+        let j = i
+        while j > 0 && slots[j].starts_at < slots[j - 1].starts_at {
+            let tmp = slots[j].clone()
+            slots[j] = slots[j - 1].clone()
+            slots[j - 1] = move tmp
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+pub fn save_cached_week(key: str, week_start: str, slots: Vec<Slot>, fetched_at: i64) needs { sql.Db } {
+    let json = std.json.encode<Vec<Slot>>(slots)
+    let _ = try {
+        gantry.db.exec(
+            "INSERT INTO cached_schedule_weeks (key, week_start, slots, fetched_at) VALUES ($1, $2, $3, $4) ON CONFLICT(key) DO UPDATE SET week_start = excluded.week_start, slots = excluded.slots, fetched_at = excluded.fetched_at",
+            [sql.Val.Text(key.clone()), sql.Val.Text(week_start.clone()), sql.Val.Text(json), sql.Val.Int(fetched_at)],
+        )?
+    } catch {
+        _ => 0,
+    }
+}
+
+@derive(std.Json)
+priv struct GoSlot {
+    ID: str = ""
+    Name: str = ""
+    StartsAt: str = ""
+    EndsAt: str = ""
+    Coach: str = ""
+    Reserved: i64 = 0
+    CountUnknown: bool = false
+    Capacity: Option<i64> = .None
+    RegisterURL: str = ""
+}
+
+pub fn decode_cached_slots(raw: str) -> Option<Vec<Slot>> {
+    if raw.contains("\"StartsAt\"") {
+        let go_opt: Option<Vec<GoSlot>> = try { .Some(std.json.decode<Vec<GoSlot>>(raw)?) } catch { _ => .None }
+        let .Some(go_slots) = go_opt else { return .None }
+        let out: Vec<Slot> = []
+        for g in go_slots {
+            let s_ts = try { std.time.parse_rfc3339(g.StartsAt)?.ns / 1_000_000_000 } catch { _ => 0 }
+            let e_ts = try { std.time.parse_rfc3339(g.EndsAt)?.ns / 1_000_000_000 } catch { _ => 0 }
+            out.push(Slot {
+                id: g.ID.clone(),
+                name: g.Name.clone(),
+                starts_at: s_ts,
+                ends_at: e_ts,
+                coach: g.Coach.clone(),
+                reserved: g.Reserved,
+                count_unknown: g.CountUnknown,
+                capacity: g.Capacity,
+                register_url: g.RegisterURL.clone(),
+            })
+        }
+        return .Some(move out)
+    }
+    try { .Some(std.json.decode<Vec<Slot>>(raw)?) } catch { _ => .None }
+}
+
+pub fn load_schedule_week(
+    pp: PushPressConfig,
+    now_secs: i64,
+    offset: i64,
+    set: ScheduleSettings,
+    allow_fetch: bool = true,
+) -> ScheduleWeek needs { sql.Db, http.Client } {
+    let start = week_start_date(now_secs, offset)
+    let k = schedule_week_key(start, set)
+    let slots: Vec<Slot> = []
+    let fetch_err = ""
+    let has_cached = false
+
+    let rows_opt: Option<sql.Rows> = try {
+        .Some(gantry.db.query_rows("SELECT slots, fetched_at FROM cached_schedule_weeks WHERE key = $1 LIMIT 1", [sql.Val.Text(k.clone())])?)
+    } catch {
+        _ => .None,
+    }
+    if rows_opt is .Some(rows) {
+        if !rows.items.is_empty() {
+            let raw = gantry.db.val_str(rows.items[0].vals[0])
+            let fetched_at = parse_db_timestamp_secs(rows.items[0].vals[1]) ?? 0
+            if decode_cached_slots(raw) is .Some(decoded) {
+                slots = decoded
+                has_cached = true
+                let stale = now_secs - fetched_at >= SCHEDULE_CACHE_TTL_SECS
+                if stale && allow_fetch && !pp.api_key.is_empty() {
+                    let _ = try { refresh_schedule_weeks(pp, now_secs, offset, 1, set)? } catch { _ => () }
+                }
+            }
+        }
+    }
+
+    if !has_cached && allow_fetch && !pp.api_key.is_empty() {
+        let res: Result<(), ServiceError> = try { refresh_schedule_weeks(pp, now_secs, offset, 1, set)? }
+        match res {
+            .Ok(_) => {
+                let rows2_opt: Option<sql.Rows> = try {
+                    .Some(gantry.db.query_rows("SELECT slots FROM cached_schedule_weeks WHERE key = $1 LIMIT 1", [sql.Val.Text(k)])?)
+                } catch {
+                    _ => .None,
+                }
+                if rows2_opt is .Some(r2) {
+                    if !r2.items.is_empty() {
+                        let raw2 = gantry.db.val_str(r2.items[0].vals[0])
+                        slots = decode_cached_slots(raw2) ?? []
+                    }
+                }
+            }
+            .Err(err) => fetch_err = err.message,
+        }
+    }
+
+    let by_date = Map.new<str, Vec<Slot>>()
+    for sl in slots {
+        let d = std.time.format_date(chicago_datetime(sl.starts_at).date)
+        let cur = by_date.lookup(d) ?? []
+        cur.push(sl.clone())
+        by_date.insert(move d, move cur)
+    }
+    let last = std.time.add_days(start, 6)
+    let wods_map = try {
+        list_wods_between(std.time.format_date(start), std.time.format_date(last))?
+    } catch {
+        _ => Map.new<str, Vec<Wod>>(),
+    }
+    let days: Vec<ScheduleDay> = []
+    for i in 0..7 {
+        let date = std.time.add_days(start, i.to_i64())
+        let ds = std.time.format_date(date)
+        days.push(ScheduleDay {
+            date,
+            classes: by_date.lookup(ds) ?? [],
+            wods: wods_map.lookup(ds) ?? [],
+        })
+    }
+    ScheduleWeek { start, days, error: fetch_err }
+}
+
+@derive(std.Json)
+priv struct BtwbWorkout {
+    workout_name: str = ""
+    workout_description: str = ""
+}
+
+@derive(std.Json)
+priv struct BtwbEntry {
+    wod_section: str = ""
+    wod_title: str = ""
+    wod_instructions: str = ""
+    wod_links: Vec<WodLink> = []
+    workout: Option<BtwbWorkout> = .None
+}
+
+@derive(std.Json)
+priv struct BtwbDay {
+    track_name: str = ""
+    date: str = ""
+    entries: Vec<BtwbEntry> = []
+}
+
+@derive(std.Json)
+priv struct BtwbResponse {
+    wodsets: Vec<BtwbDay> = []
+}
+
+pub struct BtwbConfig {
+    pub api_key: str
+    pub tracks: str
+    pub base_url: str = "https://webwidgets.prod.btwb.com/webwidgets"
+}
+
+pub fn sync_btwb(cfg: BtwbConfig, now_secs: i64) -> u64 needs { sql.Db, http.Client } fails { ServiceError } {
+    if cfg.api_key.is_empty() || cfg.tracks.is_empty() {
+        fail svc_err("BTWB API key or tracks are not configured")
+    }
+    let today = chicago_today(now_secs)
+    let wd = weekday_sunday_index(std.time.weekday(today))
+    let sunday = std.time.add_days(today, -wd)
+    let last = std.time.add_days(sunday, BTWB_DAYS - 1)
+    let base = if cfg.base_url.is_empty() { "https://webwidgets.prod.btwb.com/webwidgets" } else { cfg.base_url.clone() }
+    let url = "$base/wods?track_ids=${url_encode_component(cfg.tracks)}&date=${std.time.format_date(last)}&days=$BTWB_DAYS&leaderboard_length=0&activity_length=0"
+    let req = try {
+        http.ClientRequest.get(url)
+            .with_bearer(cfg.api_key)?
+            .with_header("Accept", "application/vnd.btwb.v1.webwidgets+json")?
+    } catch {
+        _ => fail svc_err("BTWB invalid request header"),
+    }
+    let resp = try { http.Client.execute(req)? } catch { e => fail svc_err("BTWB request failed: ${e.describe()}") }
+    if resp.status != 200u16 {
+        fail svc_err("BTWB answered ${resp.status}")
+    }
+    let text = try { resp.text()? } catch { e => fail svc_err("BTWB read failed: ${e.describe()}") }
+    let parsed = try { std.json.decode<BtwbResponse>(text)? } catch { _ => fail svc_err("BTWB invalid JSON") }
+
+    let updated: u64 = 0u64
+    let seen_dates = Map.new<str, i64>()
+    for day in parsed.wodsets {
+        let d_ok = try { let _ = std.time.parse_date(day.date)?; true } catch { _ => false }
+        if !d_ok {
+            fail svc_err("BTWB listed an invalid date")
+        }
+        if !seen_dates.contains(day.date) {
+            let _ = try { gantry.db.exec("DELETE FROM wods WHERE date = $1", [sql.Val.Text(day.date.clone())])? } catch { _ => fail svc_err("failed to clear wods") }
+            seen_dates.insert(day.date.clone(), 0)
+        }
+        for e in day.entries {
+            let pos = seen_dates.lookup(day.date) ?? 0
+            seen_dates.insert(day.date.clone(), pos + 1)
+            let wname = match e.workout {
+                .Some(w) => w.workout_name.trim(),
+                .None => "",
+            }
+            let wdesc = match e.workout {
+                .Some(w) => w.workout_description.trim(),
+                .None => "",
+            }
+            let links_json = std.json.encode<Vec<WodLink>>(e.wod_links)
+            let _ = try {
+                gantry.db.exec(
+                    "INSERT INTO wods (date, position, track_name, wod_section, wod_title, wod_instructions, wod_links, workout_name, workout_description, fetched_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+                    [
+                        sql.Val.Text(day.date.clone()),
+                        sql.Val.Int(pos),
+                        sql.Val.Text(day.track_name.trim()),
+                        sql.Val.Text(e.wod_section.trim()),
+                        sql.Val.Text(e.wod_title.trim()),
+                        sql.Val.Text(e.wod_instructions.trim()),
+                        sql.Val.Text(links_json),
+                        sql.Val.Text(wname),
+                        sql.Val.Text(wdesc),
+                        sql.Val.Int(now_secs),
+                    ],
+                )?
+            } catch {
+                _ => fail svc_err("failed to insert wod"),
+            }
+            updated += 1
+        }
+    }
+    if updated > 0 {
+        let _ = try { gantry.db.bump_version()? } catch { _ => 0 }
+    }
+    updated
+}
+
+pub fn validate_behold_url(raw: str) -> Result<str, str> {
+    let t = raw.trim()
+    let prefix = "https://feeds.behold.so/"
+    if !t.starts_with(prefix) {
+        return .Err("that isn't a Behold feed URL; it looks like https://feeds.behold.so/ and the feed's ID")
+    }
+    let id = t[prefix.len()..t.len()].clone()
+    if id.len() < 8 || id.len() > 64 || !is_alnum_ascii_str(id) {
+        return .Err("that isn't a Behold feed URL; it looks like https://feeds.behold.so/ and the feed's ID")
+    }
+    .Ok("$prefix$id")
+}
+
+priv fn is_alnum_ascii_str(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        if !ok { return false }
+    }
+    true
+}
+
+@derive(std.Json)
+priv struct BeholdFullSize {
+    mediaUrl: str = ""
+}
+
+@derive(std.Json)
+priv struct BeholdSizes {
+    full: BeholdFullSize = BeholdFullSize {}
+}
+
+@derive(std.Json)
+priv struct BeholdPostJson {
+    id: str = ""
+    caption: str = ""
+    permalink: str = ""
+    timestamp: str = ""
+    mediaType: str = ""
+    visibility: str = ""
+    mediaUrl: str = ""
+    thumbnailUrl: str = ""
+    sizes: BeholdSizes = BeholdSizes {}
+}
+
+@derive(std.Json)
+priv struct BeholdFeedJson {
+    username: str = ""
+    posts: Vec<BeholdPostJson> = []
+}
+
+@derive(Eq, Show)
+pub struct BeholdPost {
+    pub id: str
+    pub permalink: str
+    pub caption: str
+    pub image_url: str
+    pub posted_at: i64
+}
+
+@derive(Eq, Show)
+pub struct BeholdFeed {
+    pub username: str
+    pub posts: Vec<BeholdPost>
+}
+
+pub fn fetch_behold_feed(address: str, feed_base: str = "") -> BeholdFeed needs { http.Client } fails { ServiceError } {
+    let target = if feed_base.is_empty() {
+        address.clone()
+    } else {
+        let prefix = "https://feeds.behold.so"
+        if address.starts_with(prefix) {
+            "$feed_base${address[prefix.len()..address.len()]}"
+        } else {
+            address.clone()
+        }
+    }
+    let resp = try { http.Client.execute(http.ClientRequest.get(target))? } catch { e => fail svc_err("Behold's feed: ${e.describe()}") }
+    if resp.status != 200u16 {
+        fail svc_err("Behold's feed answered ${resp.status}")
+    }
+    let text = try { resp.text()? } catch { e => fail svc_err("Behold's feed: ${e.describe()}") }
+    let parsed = try { std.json.decode<BeholdFeedJson>(text)? } catch { _ => fail svc_err("Behold's feed: invalid JSON") }
+    if parsed.username.trim().is_empty() {
+        fail svc_err("Behold's feed names no Instagram account")
+    }
+    let posts: Vec<BeholdPost> = []
+    for p in parsed.posts {
+        let img = if !p.sizes.full.mediaUrl.is_empty() {
+            p.sizes.full.mediaUrl.clone()
+        } else if p.mediaType == "VIDEO" {
+            p.thumbnailUrl.clone()
+        } else {
+            p.mediaUrl.clone()
+        }
+        let visible = p.visibility.is_empty() || p.visibility == "visible"
+        let valid_img = img.starts_with("https://") || img.starts_with("http://")
+        let valid_link = p.permalink.starts_with("https://")
+        if p.id.is_empty() || !visible || !valid_img || !valid_link {
+            continue
+        }
+        let ts = parse_behold_timestamp(p.timestamp)
+        posts.push(BeholdPost {
+            id: p.id.clone(),
+            permalink: p.permalink.clone(),
+            caption: p.caption.trim(),
+            image_url: img,
+            posted_at: ts,
+        })
+        if posts.len() >= INSTAGRAM_MAX_POSTS {
+            break
+        }
+    }
+    BeholdFeed { username: parsed.username.trim(), posts }
+}
+
+priv fn parse_behold_timestamp(ts: str) -> i64 {
+    let normalized = if ts.len() == 24 && (ts.byte(19) == '+' || ts.byte(19) == '-') {
+        "${ts[0..22]}:${ts[22..24]}"
+    } else {
+        ts.clone()
+    }
+    try { std.time.parse_rfc3339(normalized)?.ns / 1_000_000_000 } catch { _ => 0 }
+}
+
+pub fn connect_instagram_feed(
+    store: gantry.storage.Store,
+    address: str,
+    now_secs: i64,
+    feed_base: str = "",
+) -> BeholdFeed needs { sql.Db, std.sys.Fs, http.Client } fails { ServiceError } {
+    let feed = fetch_behold_feed(address, feed_base)?
+    let prev_opt = try { get_instagram_account()? } catch { _ => .None }
+    if prev_opt is .Some(prev) {
+        if prev.username != feed.username {
+            clear_instagram_posts(store)
+        }
+    }
+    let _ = try {
+        gantry.db.exec(
+            "INSERT INTO instagram_accounts (id, username, feed_url, error, created_at, updated_at) VALUES (1, $1, $2, '', $3, $3) ON CONFLICT(id) DO UPDATE SET username = excluded.username, feed_url = excluded.feed_url, error = '', updated_at = excluded.updated_at",
+            [sql.Val.Text(feed.username.clone()), sql.Val.Text(address.clone()), sql.Val.Int(now_secs)],
+        )?
+    } catch {
+        _ => fail svc_err("failed to save Instagram account"),
+    }
+    let _ = try { gantry.db.bump_version()? } catch { _ => 0 }
+    feed
+}
+
+pub fn disconnect_instagram(store: gantry.storage.Store) needs { sql.Db, std.sys.Fs } {
+    let _ = try { gantry.db.exec("DELETE FROM instagram_accounts WHERE id = 1", [])? } catch { _ => 0 }
+    clear_instagram_posts(store)
+    let _ = try { gantry.db.bump_version()? } catch { _ => 0 }
+}
+
+priv fn clear_instagram_posts(store: gantry.storage.Store) needs { sql.Db, std.sys.Fs } {
+    let posts = try { list_instagram_posts()? } catch { _ => [] }
+    for p in posts {
+        let _ = try { store.purge_slot(gantry.storage.Ref { record_type: INSTAGRAM_RECORD_TYPE, record_id: p.id, name: "photo" })? } catch { _ => () }
+        let _ = try { gantry.db.exec("DELETE FROM instagram_posts WHERE id = $1", [sql.Val.Int(p.id)])? } catch { _ => 0 }
+    }
+}
+
+pub fn sync_instagram(
+    store: gantry.storage.Store,
+    now_secs: i64,
+    feed_base: str = "",
+) -> u64 needs { sql.Db, std.sys.Fs, std.sys.Clock, gantry.native.Native, http.Client } fails { ServiceError } {
+    let acct_opt = try { get_instagram_account()? } catch { _ => fail svc_err("failed to read Instagram account") }
+    let .Some(acct) = acct_opt else { return 0u64 }
+    let feed = try {
+        fetch_behold_feed(acct.feed_url, feed_base)?
+    } catch {
+        err => {
+            let _ = try { gantry.db.exec("UPDATE instagram_accounts SET error = $1, updated_at = $2 WHERE id = 1", [sql.Val.Text("fetching the feed: ${err.message}"), sql.Val.Int(now_secs)])? } catch { _ => 0 }
+            fail svc_err("fetching the feed: ${err.message}")
+        }
+    }
+    let existing = try { list_instagram_posts()? } catch { _ => [] }
+    let by_media = Map.new<str, InstagramPost>()
+    for ex in existing {
+        by_media.insert(ex.media_id.clone(), ex.clone())
+    }
+    let attached = try { store.list_attached(INSTAGRAM_RECORD_TYPE, "photo")? } catch { _ => Map.new<i64, gantry.storage.Blob>() }
+    let listed = Set.new<str>()
+    let added: u64 = 0u64
+    let problems: Vec<str> = []
+
+    for p in feed.posts {
+        let _ = listed.insert(p.id.clone())
+        let rec_id: i64 = 0
+        if by_media.lookup(p.id) is .Some(h) {
+            rec_id = h.id
+            if h.permalink != p.permalink || h.caption != p.caption {
+                let _ = try {
+                    gantry.db.exec("UPDATE instagram_posts SET permalink = $1, caption = $2 WHERE id = $3", [sql.Val.Text(p.permalink.clone()), sql.Val.Text(p.caption.clone()), sql.Val.Int(h.id)])?
+                } catch {
+                    _ => 0,
+                }
+            }
+            if attached.contains(h.id) {
+                continue
+            }
+        }
+        let img_res: Result<Vec<u8>, ServiceError> = try {
+            let ir = try { http.Client.execute(http.ClientRequest.get(p.image_url))? } catch { e => fail svc_err(e.describe()) }
+            if ir.status != 200u16 { fail svc_err("image answered ${ir.status}") }
+            let out: Vec<u8> = []
+            for b in ir.bytes() { out.push(b) }
+            out
+        }
+        let .Ok(img_bytes) = img_res else {
+            problems.push("post ${p.id}: failed to download image")
+            continue
+        }
+        if rec_id == 0 {
+            let new_id_opt: Option<i64> = try {
+                let _ = gantry.db.exec(
+                    "INSERT INTO instagram_posts (media_id, permalink, caption, posted_at, created_at) VALUES ($1, $2, $3, $4, $5)",
+                    [sql.Val.Text(p.id.clone()), sql.Val.Text(p.permalink.clone()), sql.Val.Text(p.caption.clone()), sql.Val.Int(p.posted_at), sql.Val.Int(now_secs)],
+                )?
+                let id_rows = gantry.db.query_rows("SELECT id FROM instagram_posts WHERE media_id = $1", [sql.Val.Text(p.id.clone())])?
+                if !id_rows.items.is_empty() { .Some(id_rows.items[0].vals[0].as_i64() ?? 0) } else { .None }
+            } catch {
+                _ => .None,
+            }
+            rec_id = new_id_opt ?? 0
+        }
+        if rec_id > 0 {
+            let ok = try {
+                let _ = store.attach(
+                    gantry.storage.Ref { record_type: INSTAGRAM_RECORD_TYPE, record_id: rec_id, name: "photo" },
+                    gantry.storage.UploadFile { filename: "${p.id}.jpg", data: img_bytes },
+                )?
+                true
+            } catch {
+                _ => false,
+            }
+            if ok {
+                added += 1
+            } else {
+                let _ = try { gantry.db.exec("DELETE FROM instagram_posts WHERE id = $1", [sql.Val.Int(rec_id)])? } catch { _ => 0 }
+                problems.push("post ${p.id}: failed to attach photo")
+            }
+        }
+    }
+
+    for ex in existing {
+        if !listed.contains(ex.media_id) {
+            let _ = try { store.purge_slot(gantry.storage.Ref { record_type: INSTAGRAM_RECORD_TYPE, record_id: ex.id, name: "photo" })? } catch { _ => () }
+            let _ = try { gantry.db.exec("DELETE FROM instagram_posts WHERE id = $1", [sql.Val.Int(ex.id)])? } catch { _ => 0 }
+        }
+    }
+
+    let err_str = std.text.join(problems, "; ")
+    let _ = try {
+        gantry.db.exec("UPDATE instagram_accounts SET synced_at = $1, error = $2, updated_at = $1 WHERE id = 1", [sql.Val.Int(now_secs), sql.Val.Text(err_str.clone())])?
+    } catch {
+        _ => 0,
+    }
+    let _ = try { gantry.db.bump_version()? } catch { _ => 0 }
+    if !err_str.is_empty() {
+        fail svc_err(err_str)
+    }
+    added
+}

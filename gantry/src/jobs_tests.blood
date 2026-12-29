@@ -1,0 +1,71 @@
+namespace gantry.jobs
+
+test "enqueue, priority ordering, retry polynomial backoff, and stale fence" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory } {
+        let _ = gantry.db.migrate(migrations(), "gantry_jobs_migrations")?
+
+        assert polynomial_wait_secs(1u64) == 3u64
+        assert polynomial_wait_secs(2u64) == 18u64
+        assert polynomial_wait_secs(3u64) == 83u64
+
+        let low = enqueue("email", "{}", priority: 10)?
+        let high = enqueue("urgent", "{}", priority: 1)?
+
+        let c1 = claim_next("worker-1")?
+        let .Some(j1) = c1 else { assert false; return }
+        assert j1.id == high && j1.name == "urgent"
+
+        // Stale worker cannot complete another worker's claimed job
+        let stale = try {
+            complete(j1.id, "worker-2")?
+            false
+        } catch {
+            Error.StaleFence => true,
+            _ => false,
+        }
+        assert stale
+
+        complete(j1.id, "worker-1")?
+        let done_j1 = find_job(j1.id)?
+        assert done_j1 is .Some(r) && r.state == "done"
+
+        // Second job fails once, retries after polynomial backoff (3s), fails permanently on attempt 2
+        let .Some(j2) = claim_next("worker-1")? else { assert false; return }
+        assert j2.id == low
+        assert fail_job(j2.id, "worker-1", "boom 1", 2)?
+        // Not due yet
+        assert claim_next("worker-1")?.is_none()
+        std.sys.Clock.Test.advance(std.time.seconds(4))
+        let .Some(j2_retry) = claim_next("worker-1")? else { assert false; return }
+        assert j2_retry.attempts == 1
+        assert !fail_job(j2_retry.id, "worker-1", "boom 2", 2)?
+        let failed = find_job(low)?
+        assert failed is .Some(r) && r.state == "failed" && r.error == "boom 2"
+    }
+}
+
+test "crash recovery fails job after 3 dead processes and cron ticks deduplicate" {
+    provide { std.sys.Clock.Test, sql.sqlite.Memory } {
+        let _ = gantry.db.migrate(migrations(), "gantry_jobs_migrations")?
+        let jid = enqueue("oom_job", "{}")?
+
+        for round in 1..=3 {
+            let pid = "proc-$round"
+            heartbeat(pid)?
+            let .Some(claimed) = claim_next(pid)? else { assert false; return }
+            assert claimed.id == jid
+            std.sys.Clock.Test.advance(std.time.seconds(DEFAULT_DEAD_SECS + 5))
+            let n = recover_dead_processes()?
+            assert n == 1
+        }
+
+        let after = find_job(jid)?
+        assert after is .Some(r) && r.state == "failed" && r.crashes == 3 && r.attempts == 0 && r.error == "its process died 3 times"
+
+        // Recurring cron tick deduplicates within the same minute
+        let t1 = tick_recurring("cleanup", "* * * * *", "default", "cleanup", "{}")?
+        let t2 = tick_recurring("cleanup", "* * * * *", "default", "cleanup", "{}")?
+        assert t1.is_some()
+        assert t2.is_none()
+    }
+}

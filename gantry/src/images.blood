@@ -1,0 +1,448 @@
+namespace gantry.images
+
+pub const DEFAULT_QUALITY: u32 = 80u32
+pub const DEFAULT_AVIF_QUALITY: u32 = 50u32
+pub const DEFAULT_AVIF_SPEED: u32 = 8u32
+pub const DEFAULT_MAX_PIXELS: u64 = 50_000_000u64
+pub const DEFAULT_PLACEHOLDER_WIDTH: u32 = 20u32
+pub const YEAR_SECS: u64 = 31_556_952u64
+
+@derive(Copy, Eq, Show)
+pub enum Format {
+    WebP
+    Avif
+    Jpeg
+    Png
+}
+
+pub fn Format.content_type(f: Format) -> str {
+    match f {
+        .WebP => "image/webp",
+        .Avif => "image/avif",
+        .Jpeg => "image/jpeg",
+        .Png => "image/png",
+    }
+}
+
+pub fn Format.ext(f: Format) -> str {
+    match f {
+        .WebP => ".webp",
+        .Avif => ".avif",
+        .Jpeg => ".jpg",
+        .Png => ".png",
+    }
+}
+
+pub fn format_from_ext(path: str) -> Option<Format> {
+    let lower = std.text.ascii_lower_str(path)
+    if lower.ends_with(".webp") { return .Some(Format.WebP) }
+    if lower.ends_with(".avif") { return .Some(Format.Avif) }
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") { return .Some(Format.Jpeg) }
+    if lower.ends_with(".png") { return .Some(Format.Png) }
+    .None
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    TooManyPixels { pixels: u64, max: u64 }
+    UnsupportedImage
+    DecodeFailed
+    EncodeFailed
+    Io(std.sys.IoError)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Dimensions {
+    pub width: u32
+    pub height: u32
+    pub format: image.Format
+}
+
+pub fn Dimensions.content_type(d: Dimensions) -> str {
+    match d.format {
+        .Png => "image/png",
+        .Jpeg => "image/jpeg",
+        .Gif => "image/gif",
+        .Webp => "image/webp",
+        .Bmp => "image/bmp",
+        .Qoi => "image/qoi",
+        .Ppm => "image/x-portable-pixmap",
+        .Tga => "image/x-tga",
+        .Tiff => "image/tiff",
+    }
+}
+
+pub fn standard_widths() -> Vec<u32> {
+    [160u32, 240u32, 360u32, 540u32, 800u32, 1200u32, 1800u32, 2400u32]
+}
+
+pub fn widths_for(natural_width: u32, widths: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if natural_width == 0u32 {
+        return out
+    }
+    for w in widths {
+        if w <= natural_width {
+            out.push(w)
+        }
+    }
+    if out.is_empty() {
+        out.push(natural_width)
+    }
+    out
+}
+
+pub struct Pipeline {
+    pub dir: str = ""
+    pub format: Format = Format.WebP
+    pub quality: u32 = DEFAULT_QUALITY
+    pub avif_quality: u32 = DEFAULT_AVIF_QUALITY
+    pub avif_speed: u32 = DEFAULT_AVIF_SPEED
+    pub avif_enabled: bool = true
+    pub widths: Vec<u32> = [160u32, 240u32, 360u32, 540u32, 800u32, 1200u32, 1800u32, 2400u32]
+    pub max_pixels: u64 = DEFAULT_MAX_PIXELS
+    pub placeholder_width: u32 = DEFAULT_PLACEHOLDER_WIDTH
+}
+
+pub fn Pipeline.new(dir: str = "") -> Pipeline {
+    Pipeline { dir: dir.clone() }
+}
+
+pub fn Pipeline.dimensions(p: Pipeline, data: [u8]) -> Dimensions fails { Error } {
+    let caps = image.Caps { max_pixels: p.max_pixels }
+    let .Some(hdr) = image.probe(data, caps) else {
+        // Re-probe with huge cap to distinguish TooManyPixels from non-image
+        let huge = image.Caps { max_pixels: 1_000_000_000u64 }
+        if image.probe(data, huge) is .Some(big) {
+            let pixels = big.w.to_u64() * big.h.to_u64()
+            if pixels > p.max_pixels {
+                fail Error.TooManyPixels { pixels, max: p.max_pixels }
+            }
+        }
+        fail Error.UnsupportedImage
+    }
+    let pixels = hdr.w.to_u64() * hdr.h.to_u64()
+    if pixels > p.max_pixels {
+        fail Error.TooManyPixels { pixels, max: p.max_pixels }
+    }
+    Dimensions { width: hdr.w, height: hdr.h, format: hdr.format }
+}
+
+priv fn encode_image(
+    img: image.Image,
+    fmt: Format,
+    quality: u32,
+    avif_quality: u32,
+    avif_speed: u32,
+) -> Vec<u8> needs { gantry.native.Native } fails { Error } {
+    try {
+        match fmt {
+            .WebP => gantry.native.Native.webp_encode_rgba(img.pixels, img.w, img.h, quality)?,
+            .Avif => gantry.native.Native.avif_encode_rgba(img.pixels, img.w, img.h, avif_quality, avif_speed)?,
+            .Jpeg => image.jpeg_encode_420(img, quality)?,
+            .Png => image.png_encode(img)?,
+        }
+    } catch {
+        _ => fail Error.EncodeFailed,
+    }
+}
+
+pub fn Pipeline.resize_bytes(
+    p: Pipeline,
+    data: [u8],
+    target_width: u32,
+    fmt: Option<Format> = .None,
+) -> Vec<u8> needs { gantry.native.Native } fails { Error } {
+    let dims = p.dimensions(data)?
+    let caps = image.Caps { max_pixels: p.max_pixels }
+    let decoded = try {
+        image.decode(data, caps)?
+    } catch {
+        _ => fail Error.DecodeFailed,
+    }
+    let out_fmt = fmt ?? p.format
+    // Never enlarge beyond natural width
+    let w = if target_width == 0u32 || target_width >= dims.width {
+        dims.width
+    } else {
+        target_width
+    }
+    let h = if w == dims.width {
+        dims.height
+    } else {
+        let scaled = (dims.height.to_u64() * w.to_u64() + (dims.width.to_u64() / 2u64)) / dims.width.to_u64()
+        if scaled == 0u64 { 1u32 } else { scaled.to_u32() }
+    }
+    let final_img = if w == dims.width && h == dims.height {
+        decoded
+    } else {
+        try {
+            image.resize_with_cap(decoded, w, h, p.max_pixels)?
+        } catch {
+            _ => fail Error.EncodeFailed,
+        }
+    }
+    encode_image(final_img, out_fmt, p.quality, p.avif_quality, p.avif_speed)?
+}
+
+pub fn Pipeline.placeholder_data_uri(p: Pipeline, data: [u8]) -> str needs { gantry.native.Native } fails { Error } {
+    let pw = if p.placeholder_width == 0u32 { DEFAULT_PLACEHOLDER_WIDTH } else { p.placeholder_width }
+    let small = p.resize_bytes(data, pw, .Some(Format.WebP))?
+    let b64 = std.enc.base64_str(small, std.enc.Base64.Standard)
+    "data:image/webp;base64,$b64"
+}
+
+priv fn svg_uri_encode(raw: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(raw.len() * 2)
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        let keep = (c >= 'A' && c <= 'Z')
+            || (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9')
+            || c == '-' || c == '_' || c == '.' || c == ':' || c == '=' || c == ',' || c == '+'
+        if keep {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((c >> 4u8).to_u64()))
+            out.push_byte(hex.byte((c & 0x0Fu8).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn Pipeline.placeholder_svg_uri(p: Pipeline, data: [u8]) -> str fails { Error } {
+    let dims = p.dimensions(data)?
+    let pw = if p.placeholder_width == 0u32 { DEFAULT_PLACEHOLDER_WIDTH } else { p.placeholder_width }
+    let w = if pw >= dims.width { dims.width } else { pw }
+    let h_u64 = (dims.height.to_u64() * w.to_u64() + (dims.width.to_u64() / 2u64)) / dims.width.to_u64()
+    let h = if h_u64 == 0u64 { 1u32 } else { h_u64.to_u32() }
+    let caps = image.Caps { max_pixels: p.max_pixels }
+    let decoded = try { image.decode(data, caps)? } catch { _ => fail Error.DecodeFailed }
+    let resized = if w == dims.width && h == dims.height {
+        decoded
+    } else {
+        try { image.resize_with_cap(decoded, w, h, p.max_pixels)? } catch { _ => fail Error.EncodeFailed }
+    }
+    let small = try { image.jpeg_encode_420(resized, 55u32)? } catch { _ => fail Error.EncodeFailed }
+    let b64 = std.enc.base64_str(small, std.enc.Base64.Standard)
+    let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 $w $h\"><filter id=\"b\" color-interpolation-filters=\"sRGB\"><feGaussianBlur stdDeviation=\"1.2\"/><feComponentTransfer><feFuncA type=\"discrete\" tableValues=\"1 1\"/></feComponentTransfer></filter><image width=\"$w\" height=\"$h\" preserveAspectRatio=\"none\" filter=\"url(#b)\" href=\"data:image/jpeg;base64,$b64\"/></svg>"
+    "data:image/svg+xml,${svg_uri_encode(svg)}"
+}
+
+pub fn Pipeline.placeholder_cached(p: Pipeline, key: str, source_bytes: [u8]) -> str needs { std.sys.Fs } fails { Error } {
+    if !p.dir.is_empty() {
+        let dir = std.path.join(p.dir, key)
+        let path = std.path.join(dir, "placeholder-svg.uri")
+        let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
+        if exists {
+            let cached_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
+            if cached_opt is .Some(cached) {
+                return cached
+            }
+        }
+        let uri = p.placeholder_svg_uri(source_bytes)?
+        let _ = try { std.sys.Fs.make_dir_all(dir)?; std.sys.write_text(path, uri.clone())?; true } catch { _ => false }
+        return uri
+    }
+    p.placeholder_svg_uri(source_bytes)?
+}
+
+pub fn Pipeline.read_cached_variant(
+    p: Pipeline,
+    key: str,
+    width: u32,
+    fmt: Option<Format> = .None,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if p.dir.is_empty() {
+        return .None
+    }
+    let path = p.variant_path(key, width, fmt)
+    let exists = try { std.sys.Fs.exists(path)? } catch { _ => false }
+    if !exists {
+        return .None
+    }
+    try { .Some(std.sys.Fs.read(path)?) } catch { _ => .None }
+}
+
+pub fn Pipeline.variant_path(p: Pipeline, key: str, width: u32, fmt: Option<Format> = .None) -> str {
+    let f = fmt ?? p.format
+    let ext = f.ext()
+    let sub = std.path.join(p.dir, key)
+    std.path.join(sub, "w$width$ext")
+}
+
+pub fn Pipeline.forget(p: Pipeline, key: str) needs { std.sys.Fs } {
+    if p.dir.is_empty() {
+        return
+    }
+    let dir = std.path.join(p.dir, key)
+    let exists = try { std.sys.Fs.exists(dir)? } catch { _ => false }
+    if !exists {
+        return
+    }
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => [] }
+    for item in entries {
+        let _ = try { std.sys.Fs.remove(std.path.join(dir, item.name))?; true } catch { _ => false }
+    }
+    let _ = try { std.sys.Fs.remove(dir)?; true } catch { _ => false }
+}
+
+pub fn Pipeline.prepare(
+    p: Pipeline,
+    key: str,
+    data: [u8],
+) -> Vec<u32> needs { std.sys.Fs, gantry.native.Native } fails { Error } {
+    p.prepare_format(key, data, p.format)?
+}
+
+pub fn Pipeline.prepare_format(
+    p: Pipeline,
+    key: str,
+    data: [u8],
+    fmt: Format,
+) -> Vec<u32> needs { std.sys.Fs, gantry.native.Native } fails { Error } {
+    let dims = p.dimensions(data)?
+    let chosen = widths_for(dims.width, p.widths)
+    if p.dir.is_empty() {
+        return chosen
+    }
+    let dir = std.path.join(p.dir, key)
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        e => fail Error.Io(e),
+    }
+    for w in chosen {
+        let path = p.variant_path(key, w, .Some(fmt))
+        let already = try { std.sys.Fs.exists(path)? } catch { e => fail Error.Io(e) }
+        if already {
+            continue
+        }
+        let encoded = p.resize_bytes(data, w, .Some(fmt))?
+        try {
+            std.sys.Fs.write(path, encoded)?
+        } catch {
+            e => fail Error.Io(e),
+        }
+    }
+    chosen
+}
+
+pub fn Pipeline.get_or_make_variant(
+    p: Pipeline,
+    key: str,
+    source_bytes: [u8],
+    width: u32,
+    fmt: Option<Format> = .None,
+) -> Vec<u8> needs { std.sys.Fs, gantry.native.Native } fails { Error } {
+    let f = fmt ?? p.format
+    if !p.dir.is_empty() {
+        let path = p.variant_path(key, width, .Some(f))
+        let exists = try { std.sys.Fs.exists(path)? } catch { e => fail Error.Io(e) }
+        if exists {
+            return try { std.sys.Fs.read(path)? } catch { e => fail Error.Io(e) }
+        }
+        let encoded = p.resize_bytes(source_bytes, width, .Some(f))?
+        let dir = std.path.join(p.dir, key)
+        try {
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.Fs.write(path, encoded.clone())?
+        } catch {
+            e => fail Error.Io(e),
+        }
+        return encoded
+    }
+    p.resize_bytes(source_bytes, width, .Some(f))?
+}
+
+pub struct ImgOptions {
+    pub alt: str = ""
+    pub sizes: str = "100vw"
+    pub class_name: str = ""
+    pub priority: bool = false
+    pub placeholder: str = ""
+    pub avif: bool = false
+}
+
+pub fn img_tag(
+    prefix: str,
+    key: str,
+    natural_width: u32,
+    natural_height: u32,
+    widths: [u32],
+    fmt: Format,
+    opts: ImgOptions = ImgOptions {},
+) -> html.Html {
+    let chosen = widths_for(natural_width, widths)
+    let ext = fmt.ext()
+    let clean_pre = if prefix.ends_with("/") { prefix.clone() } else { "$prefix/" }
+    let srcset_parts: Vec<str> = []
+    let avif_parts: Vec<str> = []
+    for w in chosen {
+        srcset_parts.push("${clean_pre}$key/w$w$ext ${w}w")
+        if opts.avif && !(fmt is .Avif) {
+            avif_parts.push("${clean_pre}$key/w$w.avif ${w}w")
+        }
+    }
+    let srcset = std.text.join(srcset_parts, ", ")
+    let avif_srcset = std.text.join(avif_parts, ", ")
+    let fallback_w = chosen[chosen.len() - 1]
+    let src = "${clean_pre}$key/w$fallback_w$ext"
+
+    html.build { mut b =>
+        let attrs: Vec<(str, str)> = [
+            ("src", src.clone()),
+            ("alt", opts.alt.clone()),
+            ("width", "$natural_width"),
+            ("height", "$natural_height"),
+        ]
+        if !opts.class_name.is_empty() {
+            attrs.push(("class", opts.class_name.clone()))
+        }
+        if opts.priority {
+            attrs.push(("fetchpriority", "high"))
+        } else {
+            attrs.push(("loading", "lazy"))
+        }
+        b.open("picture", [])
+        if !avif_srcset.is_empty() {
+            b.raw_trusted("<source type=\"image/avif\" srcset=\"$avif_srcset\" sizes=\"")
+            b.text(opts.sizes)
+            b.raw_trusted("\">")
+        }
+        b.raw_trusted("<source type=\"${fmt.content_type()}\" srcset=\"$srcset\" sizes=\"")
+        b.text(opts.sizes)
+        b.raw_trusted("\">")
+        b.void_element("img", attrs)
+        b.close("picture")
+    }
+}
+
+pub fn parse_variant_request(path: str, prefix: str) -> Option<(str, u32, Format)> {
+    let clean_pre = if prefix.ends_with("/") { prefix.clone() } else { "$prefix/" }
+    if !path.starts_with(clean_pre) {
+        return .None
+    }
+    let rest = path[clean_pre.len()..path.len()].clone()
+    let slash: Option<u64> = try { .Some(rest.find("/")?) } catch { NotFound { .. } => .None }
+    let .Some(idx) = slash else { return .None }
+    let key = rest[0..idx].clone()
+    let file = rest[(idx + 1)..rest.len()].clone()
+    if key.is_empty() || !file.starts_with("w") {
+        return .None
+    }
+    let .Some(fmt) = format_from_ext(file) else { return .None }
+    let ext = fmt.ext()
+    let num_part = file[1..(file.len() - ext.len())].clone()
+    let w = try {
+        std.num.parse_u64(num_part)?
+    } catch {
+        Malformed { .. } | std.Overflow { .. } => return .None,
+    }
+    if w == 0u64 || w > 10_000u64 {
+        return .None
+    }
+    .Some((key, w.to_u32(), fmt))
+}

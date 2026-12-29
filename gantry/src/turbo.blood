@@ -1,0 +1,99 @@
+namespace gantry.turbo
+
+pub const CONTENT_TYPE: str = "text/vnd.turbo-stream.html"
+
+pub struct Action {
+    pub name: str
+    pub target: str = ""
+    pub targets: str = ""
+    pub method: str = ""
+    pub content: Option<html.Html> = .None
+    pub request_id: str = ""
+}
+
+pub fn append(target: str, move content: html.Html) -> Action {
+    Action { name: "append", target: target.clone(), content: .Some(move content) }
+}
+
+pub fn prepend(target: str, move content: html.Html) -> Action {
+    Action { name: "prepend", target: target.clone(), content: .Some(move content) }
+}
+
+pub fn replace(target: str, move content: html.Html) -> Action {
+    Action { name: "replace", target: target.clone(), content: .Some(move content) }
+}
+
+pub fn update(target: str, move content: html.Html) -> Action {
+    Action { name: "update", target: target.clone(), content: .Some(move content) }
+}
+
+pub fn before(target: str, move content: html.Html) -> Action {
+    Action { name: "before", target: target.clone(), content: .Some(move content) }
+}
+
+pub fn after(target: str, move content: html.Html) -> Action {
+    Action { name: "after", target: target.clone(), content: .Some(move content) }
+}
+
+pub fn remove(target: str) -> Action {
+    Action { name: "remove", target: target.clone() }
+}
+
+pub fn refresh(request_id: str = "") -> Action {
+    Action { name: "refresh", request_id: request_id.clone() }
+}
+
+pub fn Action.render_into(a: Action, mut b: html.Buffer) {
+    let attrs: Vec<(str, str)> = [("action", a.name.clone())]
+    if !a.target.is_empty() {
+        attrs.push(("target", a.target.clone()))
+    }
+    if !a.targets.is_empty() {
+        attrs.push(("targets", a.targets.clone()))
+    }
+    if !a.method.is_empty() {
+        attrs.push(("method", a.method.clone()))
+    }
+    if !a.request_id.is_empty() {
+        attrs.push(("request-id", a.request_id.clone()))
+    }
+    b.open("turbo-stream", attrs)
+    if a.content is .Some(ref_html) {
+        b.raw_trusted("<template>")
+        b.html(ref_html)
+        b.raw_trusted("</template>")
+    }
+    b.close("turbo-stream")
+}
+
+pub fn Action.to_html(a: Action) -> html.Html {
+    let b = html.Buffer.new()
+    a.render_into(mut b)
+    b.finish()
+}
+
+pub fn stream_html(actions: [Action]) -> html.Html {
+    let b = html.Buffer.new()
+    for a in actions {
+        a.render_into(mut b)
+    }
+    b.finish()
+}
+
+pub fn stream_response(actions: [Action]) -> http.Response {
+    let body = stream_html(actions).into_str()
+    http.Response.text(200u16, move body).with_content_type("$CONTENT_TYPE; charset=utf-8")
+}
+
+pub fn accepts(req: http.Request) -> bool {
+    let accept = req.header("Accept") ?? ""
+    accept.contains(CONTENT_TYPE)
+}
+
+pub fn request_id(req: http.Request) -> str {
+    req.header("X-Turbo-Request-Id") ?? ""
+}
+
+pub fn frame(req: http.Request) -> str {
+    req.header("Turbo-Frame") ?? ""
+}

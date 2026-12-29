@@ -1,0 +1,318 @@
+namespace gantry_cli
+
+@derive(Eq, Show)
+pub struct AppMeta {
+    pub name: str
+    pub entry: str
+}
+
+pub fn parse_package_meta(root: str) -> Option<AppMeta> needs { std.sys.Fs } {
+    let path = std.path.join(root, "package.blood")
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } | Malformed { .. } => return .None,
+    }
+    let name = extract_quoted_field(text, "name:") ?? ""
+    if name.is_empty() {
+        return .None
+    }
+    let entry = extract_quoted_field(text, "entry:") ?? "$name.main"
+    .Some(AppMeta { name, entry })
+}
+
+priv fn extract_quoted_field(text: str, key: str) -> Option<str> {
+    for line in text.lines() {
+        let t = line.trim()
+        if t.starts_with(key) {
+            let q1_opt: Option<u64> = try { .Some(t.find("\"")?) } catch { NotFound { .. } => .None }
+            let .Some(q1) = q1_opt else { continue }
+            let q2_opt: Option<u64> = try { .Some(t.find_from("\"", q1 + 1)?) } catch { NotFound { .. } => .None }
+            let .Some(q2) = q2_opt else { continue }
+            return .Some(t[(q1 + 1)..q2].clone())
+        }
+    }
+    .None
+}
+
+priv fn is_watched_file(name: str) -> bool {
+    name.ends_with(".blood")
+        || name.ends_with(".sql")
+        || name.ends_with(".css")
+        || name.ends_with(".js")
+        || name.ends_with(".html")
+        || name.ends_with(".yaml")
+        || name.ends_with(".yml")
+}
+
+priv fn should_skip_watch_dir(name: str) -> bool {
+    name == ".git"
+        || name == ".blood"
+        || name == ".gantry"
+        || name == "bin"
+        || name == "node_modules"
+        || name == "target"
+}
+
+priv fn collect_snapshot(root: str, rel: str, mut entries: Vec<str>) needs { std.sys.Fs } {
+    let dir = if rel.is_empty() { root.clone() } else { std.path.join(root, rel) }
+    let list = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+    for item in list {
+        let child = if rel.is_empty() { item.name.clone() } else { "$rel/${item.name}" }
+        match item.kind {
+            .Dir => {
+                if !should_skip_watch_dir(item.name) {
+                    collect_snapshot(root, child, mut entries)
+                }
+            }
+            .File => {
+                if is_watched_file(item.name) {
+                    let full = std.path.join(root, child)
+                    let st_opt: Option<std.sys.Stat> = try {
+                        .Some(std.sys.Fs.stat(full)?)
+                    } catch {
+                        std.sys.IoError { .. } => .None,
+                    }
+                    if st_opt is .Some(st) {
+                        entries.push("$child:${st.len}:${st.modified.ns}")
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn tree_fingerprint(root: str) -> str needs { std.sys.Fs } {
+    let entries: Vec<str> = []
+    collect_snapshot(root, "", mut entries)
+    let sibling_gantry = std.path.join(root, "../../gantry/src")
+    let has_gantry = try { std.sys.Fs.exists(sibling_gantry)? } catch { std.sys.IoError { .. } => false }
+    if has_gantry {
+        collect_snapshot(sibling_gantry, "gantry", mut entries)
+    }
+    entries.sort()
+    let joined = std.text.join(entries, "\n")
+    let sum = std.crypto.sha256(std.bytes.of_str(joined))
+    std.enc.hex_32(sum)
+}
+
+pub fn has_program(name: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    std.sys.which(name, std.sys.WhichMode.AllowScripts).is_some()
+}
+
+pub fn run_inherited(program: str, args: Vec<str>, cwd: str = "") -> u8 needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: args.clone(),
+        cwd: cwd.clone(),
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        timeout_ns: 0u64,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let child = try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        std.sys.IoError { .. } => return 127u8,
+    }
+    let exit = try {
+        child.wait()?
+    } catch {
+        std.sys.IoError { .. } => return 1u8,
+    }
+    match exit {
+        .Code { code } => code,
+        .Signal { .. } => 130u8,
+        .Unknown => 1u8,
+    }
+}
+
+priv fn build_dev_binary(root: str, entry: str, out_path: str) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let code = run_inherited("blood", ["build", "--dev", entry.clone(), "-o", out_path.clone()], root)
+    if code != 0u8 {
+        std.sys.Stdio.eprintln("[gantry dev] build failed (exit $code); waiting for next edit...")
+        return false
+    }
+    true
+}
+
+priv fn spawn_dev_server(root: str, bin_path: str, addr: str) -> Option<std.sys.IoChild> needs { std.sys.Process, std.sys.Env } {
+    // Wrap with `env` so GANTRY_ENV/ADDR/GANTRY_DEV_* are set while inheriting PATH and user env
+    let cmd = std.sys.Command {
+        program: "env",
+        args: [
+            "GANTRY_ENV=development",
+            "GANTRY_DEV_RELOAD=true",
+            "GANTRY_DEV_WARNINGS=true",
+            "ADDR=$addr",
+            bin_path.clone(),
+        ],
+        cwd: root.clone(),
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        timeout_ns: 0u64,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    try {
+        .Some(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+pub fn run_watch(
+    root: str,
+    addr: str,
+    entry_override: str = "",
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Signals } {
+    let entry = if !entry_override.is_empty() {
+        entry_override.clone()
+    } else {
+        match parse_package_meta(root) {
+            .Some(m) => m.entry,
+            .None => {
+                std.sys.Stdio.eprintln("gantry watch: no package.blood found in $root")
+                return 1u8
+            }
+        }
+    }
+    let app_name = match parse_package_meta(root) {
+        .Some(m) => m.name,
+        .None => "app",
+    }
+    let work_dir = "/tmp/gantry-dev-$app_name"
+    let _ = try { std.sys.Fs.make_dir_all(work_dir)?; true } catch { std.sys.IoError { .. } => false }
+    let bin_path = std.path.join(work_dir, "dev-app")
+    let next_bin = std.path.join(work_dir, "dev-app.next")
+
+    let _ = try {
+        std.sys.Stdio.write_out("[gantry dev] building $entry for $addr...\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let sigs = try {
+        std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("gantry watch: failed to install signal watcher")
+            return 1u8
+        }
+    }
+
+    let fp = tree_fingerprint(root)
+    let running: Option<std.sys.IoChild> = if build_dev_binary(root, entry, bin_path) {
+        spawn_dev_server(root, bin_path, addr)
+    } else {
+        .None
+    }
+
+    while true {
+        let got_sig: Option<std.sys.Signal> = try {
+            std.sys.Signals.wait(sigs, .Some(300_000_000u64))?
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if got_sig.is_some() {
+            break
+        }
+        let now_fp = tree_fingerprint(root)
+        if now_fp == fp {
+            continue
+        }
+        fp = now_fp
+        let _ = try {
+            std.sys.Stdio.write_out("[gantry dev] change detected; checking and rebuilding $entry...\n")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let rep = gantry.devcheck.check_dir(root)
+        if !rep.findings.is_empty() {
+            std.sys.Stdio.eprintln(rep.format_text())
+        }
+        if build_dev_binary(root, entry, next_bin) {
+            if std.mem.replace(mut running, .None) is .Some(child) {
+                child.abort()
+            }
+            let moved = try {
+                std.sys.Fs.rename(next_bin, bin_path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if moved {
+                let next_child = spawn_dev_server(root, bin_path, addr)
+                if std.mem.replace(mut running, move next_child) is .Some(prev) {
+                    prev.abort()
+                }
+            }
+        }
+    }
+    match running {
+        .Some(child) => child.abort(),
+        .None => {}
+    }
+    let _ = try { sigs.close()?; true } catch { std.sys.IoError { .. } => false }
+    0u8
+}
+
+pub fn run_dev(
+    root: str,
+    args: [str],
+) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Signals } {
+    let report = gantry.devcheck.check_dir(root)
+    if !report.findings.is_empty() {
+        std.sys.Stdio.eprintln(report.format_text())
+    }
+
+    let local = false
+    let addr = "127.0.0.1:3000"
+    let entry = ""
+    let pass_args: Vec<str> = ["dev"]
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--local" {
+            local = true
+        } else if a == "--port" && i + 1 < args.len() {
+            i += 1
+            addr = "127.0.0.1:${args[i]}"
+        } else if a == "--addr" && i + 1 < args.len() {
+            i += 1
+            addr = args[i].clone()
+        } else if a == "--entry" && i + 1 < args.len() {
+            i += 1
+            entry = args[i].clone()
+        } else {
+            pass_args.push(a.clone())
+        }
+        i += 1
+    }
+
+    let has_compose = try { std.sys.Fs.exists(std.path.join(root, "compose.yml"))? } catch { std.sys.IoError { .. } => false }
+    if !local && has_compose && has_program("houston") {
+        return run_inherited("houston", pass_args, root)
+    }
+    if !local && has_compose && !has_program("houston") {
+        std.sys.Stdio.eprintln("[gantry dev] houston is not on PATH; starting native Blood live-reload server on http://$addr")
+    }
+    run_watch(root, addr, entry)
+}

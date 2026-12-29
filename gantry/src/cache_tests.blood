@@ -1,0 +1,58 @@
+namespace gantry.cache
+
+@derive(Eq, std.Json)
+priv struct Stats {
+    visits: u64
+    label: str
+}
+
+test "cache read, write, ttl expiry, and lru eviction" {
+    provide { std.sys.Clock.Test } {
+        let c = Cache.new(60u64)
+        let s1 = Stats { visits: 10, label: "a" }
+        c.write("k1", s1, 5_000_000_000u64)?
+        assert c.read<Stats>("k1") == .Some(Stats { visits: 10, label: "a" })
+
+        // Advance clock past TTL -> expired
+        std.sys.Clock.Test.advance(std.time.seconds(6))
+        assert c.read<Stats>("k1") == .None
+        assert c.used_bytes() == 0
+
+        // LRU eviction when exceeding max_bytes
+        c.write("a", Stats { visits: 1, label: "1" }, 0u64)?
+        c.write("b", Stats { visits: 2, label: "2" }, 0u64)?
+        // Touch "a" so "b" becomes LRU
+        assert c.read<Stats>("a").is_some()
+        c.write("c", Stats { visits: 3, label: "3" }, 0u64)?
+        assert c.read<Stats>("b") == .None
+        assert c.read<Stats>("a").is_some()
+        assert c.read<Stats>("c").is_some()
+    }
+}
+
+test "cache fetch caches computed values and rejects oversized entries" {
+    provide { std.sys.Clock.Test } {
+        let c = Cache.new(256u64)
+        let runs: u64 = 0
+        let v1 = c.fetch<Stats>("day:1", 60_000_000_000u64) {
+            runs += 1
+            Stats { visits: 42, label: "today" }
+        }?
+        let v2 = c.fetch<Stats>("day:1", 60_000_000_000u64) {
+            runs += 1
+            Stats { visits: 99, label: "never" }
+        }?
+        assert runs == 1
+        assert v1 == v2
+
+        let tiny = Cache.new(8u64)
+        let too_big = try {
+            tiny.write("big", Stats { visits: 1, label: "too long for 8 bytes" }, 0u64)?
+            false
+        } catch {
+            Error.TooBig { .. } => true,
+            _ => false,
+        }
+        assert too_big
+    }
+}

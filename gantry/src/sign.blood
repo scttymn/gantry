@@ -1,0 +1,128 @@
+namespace gantry.sign
+
+pub const MIN_KEY_LEN: u64 = 32u64
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    ShortKey { len: u64 }
+    BlankSecretInProd
+    InvalidStoredKey
+    Sql(sql.Error)
+    RandomFailed
+}
+
+pub struct Signer {
+    priv key: Vec<u8>
+}
+
+pub fn Signer.new(key: [u8]) -> Signer fails { Error } {
+    if key.len() < MIN_KEY_LEN {
+        fail Error.ShortKey { len: key.len() }
+    }
+    let owned: Vec<u8> = []
+    for b in key {
+        owned.push(b)
+    }
+    Signer { key: move owned }
+}
+
+pub fn Signer.from_str(secret: str) -> Signer fails { Error } {
+    let raw = std.bytes.of_str(secret)
+    if raw.len() < MIN_KEY_LEN {
+        fail Error.ShortKey { len: raw.len() }
+    }
+    Signer { key: move raw }
+}
+
+priv fn Signer.mac(s: Signer, purpose: str, value: str) -> str needs { gantry.native.Native } {
+    let msg = std.bytes.Bytes.with_capacity(purpose.len() + 1 + value.len())
+    msg.push_str(purpose)
+    msg.push_byte(0u8)
+    msg.push_str(value)
+    let tag = gantry.native.Native.hmac_sha256(s.key, msg.view_of())
+    std.enc.base64_str(tag, std.enc.Base64.UrlNoPad)
+}
+
+pub fn Signer.sign(s: Signer, purpose: str, value: str) -> str needs { gantry.native.Native } {
+    let encoded = std.enc.base64_str(std.bytes.of_str(value), std.enc.Base64.UrlNoPad)
+    let sig = s.mac(purpose, value)
+    "$encoded--$sig"
+}
+
+priv const MAC_B64_LEN: u64 = 43u64
+
+pub fn Signer.verify(s: Signer, purpose: str, token: str) -> Option<str> needs { gantry.native.Native } {
+    if token.len() < MAC_B64_LEN + 2 {
+        return .None
+    }
+    let sep = token.len() - MAC_B64_LEN - 2
+    if !token.is_char_boundary(sep) || !token.is_char_boundary(sep + 2) {
+        return .None
+    }
+    if token[sep..(sep + 2)] != "--" {
+        return .None
+    }
+    let encoded = token[0..sep].clone()
+    let sig = token[(sep + 2)..token.len()].clone()
+    let raw = try {
+        std.enc.base64_decode_vec(std.bytes.of_str(encoded), std.enc.Base64.UrlNoPad)?
+    } catch {
+        Malformed { .. } => return .None,
+    }
+    let value = try {
+        std.text.from_utf8(raw)?
+    } catch {
+        Malformed { .. } => return .None,
+    }
+    let expected = s.mac(purpose, value)
+    if !gantry.native.Native.ct_eq(std.bytes.of_str(sig), std.bytes.of_str(expected)) {
+        return .None
+    }
+    .Some(move value)
+}
+
+pub fn key_from_db(secret: str, is_dev_or_test: bool) -> Vec<u8> needs { sql.Db, gantry.native.Native } fails { Error } {
+    if !secret.is_empty() {
+        let raw = std.bytes.of_str(secret)
+        if raw.len() < MIN_KEY_LEN {
+            fail Error.ShortKey { len: raw.len() }
+        }
+        return raw
+    }
+    if !is_dev_or_test {
+        fail Error.BlankSecretInProd
+    }
+    try {
+        let _ = sql.exec("CREATE TABLE IF NOT EXISTS gantry_settings (name TEXT PRIMARY KEY, value TEXT NOT NULL)", [])?
+    } catch {
+        e => fail Error.Sql(e),
+    }
+    let fresh = try {
+        gantry.native.Native.random_bytes(32u64)?
+    } catch {
+        _ => fail Error.RandomFailed,
+    }
+    let hex_key = std.enc.hex_str(fresh)
+    try {
+        let _ = sql.exec(
+            "INSERT INTO gantry_settings (name, value) VALUES ('signing_key', $1) ON CONFLICT (name) DO NOTHING",
+            [sql.Val.Text(hex_key)],
+        )?
+    } catch {
+        e => fail Error.Sql(e),
+    }
+    let stored: str = try {
+        sql.frag("SELECT value FROM gantry_settings WHERE name = 'signing_key'").scalar<str>()?
+    } catch {
+        e => fail Error.Sql(e),
+    }
+    let decoded = try {
+        std.enc.hex_decode_vec(stored)?
+    } catch {
+        Malformed { .. } => fail Error.InvalidStoredKey,
+    }
+    if decoded.len() < MIN_KEY_LEN {
+        fail Error.InvalidStoredKey
+    }
+    decoded
+}

@@ -1,0 +1,42 @@
+namespace gantry.live
+
+test "live hub signs streams, rejects unsigned requests, and broadcasts turbo sse frames" {
+    provide { gantry.native.Live } {
+        let signer = gantry.sign.Signer.from_str("0123456789abcdef0123456789abcdef")?
+        let hub = Hub.new(signer, "/live", 2u64)
+
+        let url = hub.url(["posts:1", "global"])
+        assert url.starts_with("/live?s=")
+        let signed = url[8..url.len()].clone()
+
+        let tag = hub.source(["posts:1"]).into_str()
+        assert tag.contains("<turbo-stream-source src=\"/live?s=")
+
+        let sub_id = hub.subscribe(signed)?
+        assert hub.subscriber_count() == 1
+
+        // Unsigned or tampered stream rejected
+        let bad = try {
+            let _ = hub.subscribe("tampered--sig")?
+            false
+        } catch {
+            Error.NotSigned => true,
+            _ => false,
+        }
+        assert bad
+
+        // Broadcast Turbo action and refresh
+        let item = html.build { mut b => b.element("div", [], "New post") }
+        assert hub.broadcast("posts:1", [gantry.turbo.append("posts", move item)]) == 1
+        assert hub.broadcast("other:9", [gantry.turbo.remove("x")]) == 0
+        assert hub.refresh("global", "req-7") == 1
+
+        let frames = hub.drain(sub_id)
+        assert frames.len() == 2
+        assert frames[0].starts_with("data: <turbo-stream action=\"append\"")
+        assert frames[1].contains("request-id=\"req-7\"")
+
+        hub.close()
+        assert hub.subscriber_count() == 0
+    }
+}

@@ -1,0 +1,55 @@
+namespace gantry.devcheck
+
+test "devcheck detects strict violations, respects exceptions, and refuses comment exceptions" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app/src")?
+        std.sys.Fs.make_dir_all("/app/migrations")?
+        std.sys.Fs.make_dir_all("/app/assets/js")?
+
+        std.sys.write_text("/app/src/posts.blood", "namespace app\npub fn bad() -> str { std.sys.Env.var(\"X\") ?? \"\" }\n")?
+        std.sys.write_text("/app/src/commented.blood", "namespace app\n// a comment\npub fn ok() -> u64 { 1 }\n")?
+        std.sys.write_text("/app/migrations/00001_init.sql", "-- migrate:up\nCREATE TABLE t (id INT);\n")?
+        std.sys.write_text("/app/assets/js/poll.js", "setInterval(() => {}, 1000)\n")?
+
+        let rep = check_dir("/app")
+        assert rep.strict_failed()
+        assert rep.violations >= 4u64
+        let txt = rep.format_text()
+        assert txt.contains("env-outside-config")
+        assert txt.contains("migration-down")
+        assert txt.contains("js-timer")
+        assert txt.contains("comments")
+
+        // Exception suppresses js-timer but NOT comments (no_exceptions: true)
+        std.sys.write_text("/app/.gantry-check.json", """
+{"exceptions":[
+  {"file":"assets/js/poll.js","rule":"js-timer","reason":"intentional heartbeat (#12)"},
+  {"file":"src/commented.blood","rule":"comments","reason":"trying to bypass"}
+]}
+""")?
+        let rep2 = check_dir("/app")
+        let txt2 = rep2.format_text()
+        assert !txt2.contains("js-timer")
+        assert txt2.contains("comments")
+
+        // Panel HTML renders cleanly when findings exist
+        let panel = panel_html(rep2)
+        assert panel.contains("gantry-dev-panel")
+        assert panel.contains("Gantry Strict:")
+    }
+}
+
+test "devcheck passes clean app and lists rule catalog" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/clean/src")?
+        std.sys.Fs.make_dir_all("/clean/migrations")?
+        std.sys.write_text("/clean/src/config.blood", "namespace clean\npub fn env() -> str needs { std.sys.Env } { std.sys.Env.var(\"GANTRY_ENV\") ?? \"production\" }\n")?
+        std.sys.write_text("/clean/migrations/00001_init.sql", "-- migrate:up\nCREATE TABLE posts (id INT);\n-- migrate:down\nDROP TABLE posts;\n")?
+
+        let rep = check_dir("/clean")
+        assert !rep.strict_failed()
+        assert rep.findings.is_empty()
+        assert panel_html(rep).is_empty()
+        assert format_rules().contains("migration-down")
+    }
+}

@@ -1,0 +1,36 @@
+namespace blog
+
+pub fn render_layout(
+    app: App,
+    title: str,
+    path: str,
+    flash: Option<gantry.web.FlashMessage>,
+    move body_html: html.Html,
+) -> html.Html needs { gantry.native.Native } {
+    let meta_tags = gantry.meta.tags(app.site, gantry.meta.Page {
+        title: title.clone(),
+        description: "Full Gantry rewrite in Blood",
+        path: path.clone(),
+    })
+    let style = app.assets.style_tag("site.css")
+    let live_script = app.assets.script_tag("live.js", true, false)
+    let live_src = app.live.source(["posts"])
+    html.build { mut b =>
+        b.doctype()
+        b.open("html", [("lang", "en")])
+        b.open("head", [])
+        b.element("title", [], "$title — ${app.site.name}")
+        b.html(meta_tags)
+        b.html(style)
+        b.html(live_script)
+        b.close("head")
+        b.open("body", [])
+        b.html(live_src)
+        if flash is .Some(fm) {
+            b.element("div", [("class", "flash")], "${fm.kind}: ${fm.message}")
+        }
+        b.html(body_html)
+        b.close("body")
+        b.close("html")
+    }
+}

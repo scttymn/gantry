@@ -1,0 +1,344 @@
+namespace gantry.web
+
+test "router matches resources, params, method override, and /up" {
+    provide { std.sys.Clock.Test, gantry.native.Live } {
+        let rt = Router.new()
+        rt.resources("/posts", ResourceIds {
+            index: .Some(1u32),
+            show: .Some(2u32),
+            update: .Some(3u32),
+            delete: .Some(4u32),
+        })
+        let cache = PageCache.new()
+
+        // Built-in /up health check
+        let up_req = test_request("GET", "/up")?
+        let up_resp = rt.dispatch(move up_req, "127.0.0.1", .None, mut cache) { _id, mut _ctx =>
+            .Ok(http.Response.text(500u16, "unreachable"))
+        }
+        assert up_resp.status == 200u16
+        assert up_resp.header("X-Frame-Options") == .Some("SAMEORIGIN")
+        assert up_resp.header("X-Content-Type-Options") == .Some("nosniff")
+
+        // Param extraction + typed Error -> 404 conversion
+        let show_req = test_request("GET", "/posts/42")?
+        let show_resp = rt.dispatch(move show_req, "127.0.0.1", .None, mut cache) { id, mut ctx =>
+            assert id == 2u32
+            try {
+                let pid = ctx.param_i64("id")?
+                ctx.text(200u16, "post:$pid")
+            }
+        }
+        assert show_resp.status == 200u16
+        assert std.text.from_utf8_slice(show_resp.body.as_bytes())? == "post:42"
+
+        let bad_id_req = test_request("GET", "/posts/not-a-number")?
+        let bad_id_resp = rt.dispatch(move bad_id_req, "127.0.0.1", .None, mut cache) { _id, mut ctx =>
+            try {
+                let pid = ctx.param_i64("id")?
+                ctx.text(200u16, "post:$pid")
+            }
+        }
+        assert bad_id_resp.status == 404u16
+
+        // HTML form _method=DELETE override
+        let del_req = test_request(
+            "POST",
+            "/posts/42",
+            [("Content-Type", "application/x-www-form-urlencoded")],
+            "_method=DELETE&confirm=yes",
+        )?
+        let del_resp = rt.dispatch(move del_req, "127.0.0.1", .None, mut cache) { id, mut ctx =>
+            assert id == 4u32
+            assert ctx.form_value("confirm") == "yes"
+            .Ok(ctx.redirect("/posts"))
+        }
+        assert del_resp.status == 303u16
+        assert del_resp.header("Location") == .Some("/posts")
+
+        // Route introspection JSON
+        let json = rt.routes_json()
+        assert json.contains("/posts/{id}")
+    }
+}
+
+test "security headers, hsts, csp, cross-origin protection, and trusted proxies" {
+    provide { std.sys.Clock.Test, gantry.native.Live } {
+        let rt = Router.new()
+        rt.security = Security {
+            hsts_seconds: 31_536_000u64,
+            csp: content_security_policy("", "'sha256-abc'"),
+        }
+        rt.hosts = ["example.com", ".app.test"]
+        rt.post("/submit", 10u32)
+        rt.get("/whoami", 11u32)
+        let cache = PageCache.new()
+
+        // Trusted proxy forwards IP and HTTPS -> HSTS enabled
+        let r1 = test_request("GET", "/whoami", [
+            ("Host", "example.com"),
+            ("X-Forwarded-For", "203.0.113.9, 10.0.0.5"),
+            ("X-Forwarded-Proto", "https"),
+        ])?
+        let resp1 = rt.dispatch(move r1, "10.0.0.1", .None, mut cache) { _id, mut ctx =>
+            .Ok(ctx.text(200u16, "${ctx.client_ip}|${ctx.scheme}"))
+        }
+        assert resp1.status == 200u16
+        assert std.text.from_utf8_slice(resp1.body.as_bytes())? == "203.0.113.9|https"
+        assert resp1.header("Strict-Transport-Security") == .Some("max-age=31536000")
+        assert (resp1.header("Content-Security-Policy") ?? "").contains(TURBO_PROGRESS_BAR_HASH)
+
+        // Untrusted peer cannot spoof X-Forwarded-For or X-Forwarded-Proto
+        let r2 = test_request("GET", "/whoami", [
+            ("Host", "example.com"),
+            ("X-Forwarded-For", "1.2.3.4"),
+            ("X-Forwarded-Proto", "https"),
+        ])?
+        let resp2 = rt.dispatch(move r2, "198.51.100.7", .None, mut cache) { _id, mut ctx =>
+            .Ok(ctx.text(200u16, "${ctx.client_ip}|${ctx.scheme}"))
+        }
+        assert std.text.from_utf8_slice(resp2.body.as_bytes())? == "198.51.100.7|http"
+        assert resp2.header("Strict-Transport-Security").is_none()
+
+        // Cross-site POST refused by Sec-Fetch-Site
+        let bad_post = test_request("POST", "/submit", [
+            ("Host", "example.com"),
+            ("Sec-Fetch-Site", "cross-site"),
+        ])?
+        let denied = rt.dispatch(move bad_post, "127.0.0.1", .None, mut cache) { _id, mut ctx =>
+            .Ok(ctx.text(200u16, "should not run"))
+        }
+        assert denied.status == 403u16
+
+        // Disallowed Host rejected (except /up)
+        let bad_host = test_request("GET", "/whoami", [("Host", "evil.org")])?
+        let host_denied = rt.dispatch(move bad_host, "127.0.0.1", .None, mut cache) { _id, mut ctx =>
+            .Ok(ctx.text(200u16, "no"))
+        }
+        assert host_denied.status == 403u16
+    }
+}
+
+test "page cache serves cached 200, 304 etag, invalidates on data version, and skips sessions" {
+    provide { std.sys.Clock.Test, gantry.native.Live } {
+        let rt = Router.new()
+        rt.cached_get("/home", 1u32)
+        let cache = PageCache.new(60u64, 100u64, "session")
+        let renders: u64 = 0u64
+
+        // First render populates cache
+        let req1 = test_request("GET", "/home")?
+        let r1 = rt.dispatch(move req1, "127.0.0.1", .Some(1), mut cache) { _id, mut ctx =>
+            renders += 1
+            .Ok(ctx.text(200u16, "hello v1 ($renders)"))
+        }
+        assert r1.status == 200u16
+        assert renders == 1
+        let etag = r1.header("ETag") ?? ""
+        assert !etag.is_empty()
+
+        // Second request hits cache (no re-render)
+        let req2 = test_request("GET", "/home")?
+        let r2 = rt.dispatch(move req2, "127.0.0.1", .Some(1), mut cache) { _id, mut ctx =>
+            renders += 1
+            .Ok(ctx.text(200u16, "should not render"))
+        }
+        assert r2.status == 200u16
+        assert renders == 1
+
+        // Conditional If-None-Match returns 304
+        let req3 = test_request("GET", "/home", [("If-None-Match", etag)])?
+        let r3 = rt.dispatch(move req3, "127.0.0.1", .Some(1), mut cache) { _id, mut ctx =>
+            renders += 1
+            .Ok(ctx.text(200u16, "nope"))
+        }
+        assert r3.status == 304u16
+        assert renders == 1
+
+        // Request with session cookie bypasses cache
+        let req_auth = test_request("GET", "/home", [("Cookie", "session=tok123")])?
+        let r_auth = rt.dispatch(move req_auth, "127.0.0.1", .Some(1), mut cache) { _id, mut ctx =>
+            renders += 1
+            .Ok(ctx.text(200u16, "personalized"))
+        }
+        assert r_auth.status == 200u16
+        assert renders == 2
+
+        // Data version bump invalidates cache
+        let req4 = test_request("GET", "/home")?
+        let r4 = rt.dispatch(move req4, "127.0.0.1", .Some(2), mut cache) { _id, mut ctx =>
+            renders += 1
+            .Ok(ctx.text(200u16, "hello v2"))
+        }
+        assert r4.status == 200u16
+        assert renders == 3
+        assert std.text.from_utf8_slice(r4.body.as_bytes())? == "hello v2"
+    }
+}
+
+test "signed cookies and flash messages round trip" {
+    provide { std.sys.Clock.Test, gantry.native.Live } {
+        let signer = gantry.sign.Signer.from_str("0123456789abcdef0123456789abcdef")?
+        let rt = Router.new()
+        rt.post("/create", 1u32)
+        rt.get("/next", 2u32)
+        let cache = PageCache.new()
+
+        let req1 = test_request("POST", "/create")?
+        let r1 = rt.dispatch(move req1, "127.0.0.1", .None, mut cache) { _id, mut ctx =>
+            .Ok(ctx.flash_redirect(signer, "/next", "notice", "Post created!"))
+        }
+        assert r1.status == 303u16
+        let sc = r1.header("Set-Cookie") ?? ""
+        assert sc.starts_with("flash=")
+        let semi: Option<u64> = try { .Some(sc.find(";")?) } catch { NotFound { .. } => .None }
+        let cookie_pair = if semi is .Some(i) { sc[0..i].clone() } else { sc }
+
+        let req2 = test_request("GET", "/next", [("Cookie", cookie_pair)])?
+        let r2 = rt.dispatch(move req2, "127.0.0.1", .None, mut cache) { _id, mut ctx =>
+            let msg = ctx.take_flash(signer)
+            assert msg == .Some(FlashMessage { kind: "notice", message: "Post created!" })
+            .Ok(ctx.text(200u16, "ok"))
+        }
+        assert r2.status == 200u16
+        assert (r2.header("Set-Cookie") ?? "").contains("Max-Age=0")
+    }
+}
+
+priv fn run_mp_dispatch(rt: Router, move req: http.Request, mut cache: PageCache) -> http.Response needs { std.sys.Clock, gantry.native.Native } {
+    rt.dispatch(move req, "127.0.0.1", .Some(1), mut cache) { id, mut ctx =>
+        match id {
+            1u32 => .Ok(ctx.text(200u16, "path=${ctx.param("path")}")),
+            2u32 => .Ok(ctx.html(200u16, html.build { mut b => b.element("div", [("id", "frag")], "htmx") })),
+            3u32 => .Ok(ctx.html(200u16, html.build { mut b => b.element("html", [], "full") })),
+            4u32 => {
+                let sent = ctx.sent("item")
+                let title = sent.lookup("title") ?? ""
+                let file_info = match ctx.upload("item[photo]") {
+                    .Some(u) => "${u.filename}:${u.data.len()}",
+                    .None => "none",
+                }
+                .Ok(ctx.text(200u16, "$title|$file_info"))
+            }
+            5u32 => .Ok(ctx.redirect_permanent("/new")),
+            ROUTE_ERROR => {
+                let code_str = ctx.get_value("_error_status") ?? "500"
+                let code = try { std.num.parse_u64(code_str)?.to_u16() } catch { _ => 500u16 }
+                .Ok(ctx.text(code, "custom-$code"))
+            }
+            _ => .Err(Error.NotFound),
+        }
+    }
+}
+
+test "multipart form uploads, sent prefix extraction, trailing wildcards, header constraints, and custom error pages" {
+    let rt = Router.new()
+    rt.custom_error_pages = true
+    rt.dev_panel_html = "<div>dev</div>"
+    rt.get("/files/{path...}", 1u32)
+    rt.add("GET", "/schedule", 2u32, RouteOpts {
+        cached: true,
+        constraints: [HeaderConstraint { name: "HX-Request", equals: .Some("true") }],
+        vary: ["HX-Request"],
+    })
+    rt.add("GET", "/schedule", 3u32, RouteOpts {
+        cached: true,
+        vary: ["HX-Request"],
+    })
+    rt.patch("/items/{id}", 4u32)
+    rt.get("/old", 5u32)
+
+    provide { std.sys.Clock.Test, gantry.native.Live } {
+        let cache = PageCache.new()
+
+        let r_wild = run_mp_dispatch(rt, test_request("GET", "/files/a/b/c.webp", [])?, mut cache)
+        assert r_wild.status == 200u16
+        assert std.text.from_utf8_slice(r_wild.body.as_bytes())? == "path=a/b/c.webp"
+
+        let r_full = run_mp_dispatch(rt, test_request("GET", "/schedule", [])?, mut cache)
+        assert r_full.status == 200u16
+        assert (std.text.from_utf8_slice(r_full.body.as_bytes())?).contains("full")
+        assert (r_full.header("Vary") ?? "").contains("HX-Request")
+
+        let r_htmx = run_mp_dispatch(rt, test_request("GET", "/schedule", [("HX-Request", "true")])?, mut cache)
+        assert r_htmx.status == 200u16
+        let htmx_s = std.text.from_utf8_slice(r_htmx.body.as_bytes())?
+        assert htmx_s.contains("htmx")
+        assert !htmx_s.contains("full")
+
+        let r_redir = run_mp_dispatch(rt, test_request("GET", "/old", [])?, mut cache)
+        assert r_redir.status == 301u16
+        assert r_redir.header("Location") == .Some("/new")
+
+        let r_404 = run_mp_dispatch(rt, test_request("GET", "/nope", [("Accept", "text/html")])?, mut cache)
+        assert r_404.status == 404u16
+        assert std.text.from_utf8_slice(r_404.body.as_bytes())? == "custom-404"
+
+        let boundary = "----GantryTestBoundary"
+        let mp_body = "--$boundary\r\nContent-Disposition: form-data; name=\"_method\"\r\n\r\npatch\r\n--$boundary\r\nContent-Disposition: form-data; name=\"item[title]\"\r\n\r\nKettlebell\r\n--$boundary\r\nContent-Disposition: form-data; name=\"item[photo]\"; filename=\"kb.png\"\r\nContent-Type: image/png\r\n\r\nPNGDATA\r\n--$boundary--\r\n"
+        let mp_bytes: Vec<u8> = []
+        for i in 0..mp_body.len() { mp_bytes.push(mp_body.byte(i)) }
+        let mp_req = test_request_bytes("POST", "/items/42", [("Content-Type", "multipart/form-data; boundary=$boundary")], mp_bytes)?
+        let r_mp = run_mp_dispatch(rt, move mp_req, mut cache)
+        assert r_mp.status == 200u16
+        assert std.text.from_utf8_slice(r_mp.body.as_bytes())? == "Kettlebell|kb.png:7"
+
+        let r_css = run_mp_dispatch(rt, test_request("GET", "/_gantry/panel.css", [])?, mut cache)
+        assert r_css.status == 200u16
+        assert (std.text.from_utf8_slice(r_css.body.as_bytes())?).contains("#gantry-dev-panel")
+    }
+}
+
+test "page cache enforces byte budget and per-worker sizing" {
+    provide { std.sys.Clock.Test, gantry.native.Live } {
+        let rt = Router.new()
+        rt.cached_get("/p/{id}", 1u32)
+        // Small 4 KB byte budget
+        let cache = PageCache.new(60u64, 100u64, "session", 4096u64)
+        let big_body = std.bytes.Bytes.with_capacity(1500u64)
+        for _ in 0..1500u64 { big_body.push_byte('x') }
+        let payload = big_body.to_str() ?? ""
+
+        for i in 0..10u64 {
+            let req = test_request("GET", "/p/$i")?
+            let resp = rt.dispatch(move req, "127.0.0.1", .Some(1), mut cache) { _id, mut ctx =>
+                .Ok(ctx.text(200u16, payload))
+            }
+            assert resp.status == 200u16
+            assert cache.used_bytes() <= 4096u64
+        }
+        assert cache.len() <= 2u64
+
+        // Per-worker helper divides budget cleanly across 8 workers
+        let wc = PageCache.for_workers(8u64, 32_000_000u64, 1000u64)
+        assert wc.max_bytes == 4_000_000u64
+        assert wc.max_entries == 125u64
+    }
+}
+
+test "strict csp generates unique per-request nonces and bypasses shared page cache" {
+    provide { std.sys.Clock.Test, gantry.native.Live } {
+        let rt = Router.new()
+        rt.security = Security {
+            csp_nonce: true,
+        }
+        rt.cached_get("/strict", 1u32)
+        let cache = PageCache.new()
+        let seen: Vec<str> = []
+
+        for _ in 0..2u64 {
+            let req = test_request("GET", "/strict")?
+            let resp = rt.dispatch(move req, "127.0.0.1", .Some(1), mut cache) { _id, mut ctx =>
+                assert !ctx.csp_nonce.is_empty()
+                seen.push(ctx.csp_nonce.clone())
+                .Ok(ctx.text(200u16, "nonce=${ctx.csp_nonce}"))
+            }
+            let csp = resp.header("Content-Security-Policy") ?? ""
+            assert csp.contains("'strict-dynamic'")
+            assert csp.contains("'nonce-${seen[seen.len() - 1]}'")
+        }
+        assert seen.len() == 2u64
+        assert seen[0] != seen[1]
+        assert cache.len() == 0u64
+    }
+}

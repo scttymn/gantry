@@ -1,0 +1,6 @@
+.git
+.gantry
+examples/blog/.gantry
+bin
+*.sqlite3*
+.env

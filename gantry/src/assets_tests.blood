@@ -1,0 +1,78 @@
+namespace gantry.assets
+
+test "assets fingerprints files, pre-gzips, serves immutable 200 and 304, and generates csp hashes" {
+    let a = Assets.new("/assets/")
+    a.register_text("site.css", "body { font-family: system-ui; margin: 0; padding: 1rem; }")
+    a.register_text("app.js", "console.log('gantry blood')")
+
+    let css_path = a.path("site.css") ?? ""
+    assert css_path.starts_with("/assets/site-") && css_path.ends_with(".css")
+    assert (a.csp_hash("site.css") ?? "").starts_with("'sha256-")
+
+    // Small stylesheet inlines, large stylesheet links
+    assert a.style_tag("site.css", 1024u64).into_str().starts_with("<style>")
+    assert a.style_tag("site.css", 4u64).into_str().contains("rel=\"stylesheet\"")
+
+    // Serve gzipped when Accept-Encoding includes gzip
+    let req = gantry.web.test_request("GET", css_path, [("Accept-Encoding", "gzip")])?
+    let .Some(resp) = a.serve(req, css_path) else { assert false; return }
+    assert resp.status == 200u16
+    assert resp.header("Content-Encoding") == .Some("gzip")
+    assert (resp.header("Cache-Control") ?? "").contains("immutable")
+    let etag = resp.header("ETag") ?? ""
+
+    // Conditional 304
+    let req304 = gantry.web.test_request("GET", css_path, [("If-None-Match", etag)])?
+    let .Some(resp304) = a.serve(req304, css_path) else { assert false; return }
+    assert resp304.status == 304u16
+
+    // ImportMap renders JSON and CSP hash
+    let im = ImportMap.new()
+    im.pin("app", a.path("app.js") ?? "")
+    assert im.tag().into_str().contains("type=\"importmap\"")
+    assert im.csp_hash().starts_with("'sha256-")
+}
+
+priv fn text_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..s.len() { out.push(s.byte(i)) }
+    out
+}
+
+test "assets loads directory, rewrites css url references, bundles css, serves public files, and emits script tags" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/web/css")?
+        std.sys.Fs.make_dir_all("/web/fonts")?
+        std.sys.Fs.make_dir_all("/web/js")?
+        std.sys.Fs.make_dir_all("/web/public")?
+        std.sys.Fs.write("/web/fonts/display.woff2", [1u8, 2u8, 3u8])?
+        std.sys.Fs.write("/web/css/a.css", text_bytes("@font-face { src: url(\"/assets/display.woff2\"); }\n"))?
+        std.sys.Fs.write("/web/css/b.css", text_bytes("body { color: #111; }\n"))?
+        std.sys.Fs.write("/web/js/app.js", text_bytes("console.log('hi')"))?
+        std.sys.Fs.write("/web/public/app-icon.png", [9u8, 8u8, 7u8])?
+
+        let a = Assets.new("/assets/")
+        a.load_dir("/web")?
+        a.bundle_css("site-bundle.css", ["a.css", "b.css"])
+
+        let font_path = a.path("display.woff2") ?? ""
+        assert font_path.starts_with("/assets/display-") && font_path.ends_with(".woff2")
+
+        let bundle_path = a.path("site-bundle.css") ?? ""
+        assert bundle_path.starts_with("/assets/site-bundle-")
+        let bundle_bytes = a.read_bytes("site-bundle.css") ?? []
+        let bundle_txt = std.text.from_utf8(bundle_bytes) ?? ""
+        assert bundle_txt.contains(font_path)
+        assert bundle_txt.contains("body { color: #111; }")
+
+        let stag = a.script_tag("app.js", true, false).into_str()
+        assert stag.contains("<script") && stag.contains("defer") && stag.contains("/assets/app-")
+
+        let pub_path = a.public_path("app-icon.png")
+        assert pub_path == "/app-icon.png"
+        let preq = gantry.web.test_request("GET", "/app-icon.png", [])?
+        let .Some(presp) = a.serve_public(preq, "/app-icon.png") else { assert false; return }
+        assert presp.status == 200u16
+        assert presp.body.as_bytes().len() == 3u64
+    }
+}

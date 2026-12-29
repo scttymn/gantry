@@ -1,0 +1,89 @@
+namespace gantry.meta
+
+pub struct Site {
+    pub name: str = ""
+    pub url: str = ""
+    pub image: str = ""
+    pub image_alt: str = ""
+    pub twitter: str = ""
+}
+
+pub struct Page {
+    pub title: str = ""
+    pub description: str = ""
+    pub path: str = ""
+    pub image: str = ""
+    pub image_alt: str = ""
+    pub kind: str = ""
+}
+
+priv fn absolute(base: str, ref_path: str) -> str {
+    if ref_path.is_empty() {
+        return ""
+    }
+    if ref_path.starts_with("https://") || ref_path.starts_with("http://") {
+        return ref_path.clone()
+    }
+    if base.is_empty() {
+        return ""
+    }
+    let clean_base = std.text.trim_matches(base, "/")
+    let b = if base.ends_with("/") {
+        let end = base.len()
+        while end > 0 && base.byte(end - 1) == '/' {
+            end -= 1
+        }
+        base[0..end].clone()
+    } else {
+        base.clone()
+    }
+    let start: u64 = 0
+    while start < ref_path.len() && ref_path.byte(start) == '/' {
+        start += 1
+    }
+    let tail = ref_path[start..ref_path.len()].clone()
+    let _ = clean_base
+    "$b/$tail"
+}
+
+priv fn push_meta(mut b: html.Buffer, attr: str, key: str, value: str) {
+    if value.is_empty() {
+        return
+    }
+    b.void_element("meta", [(attr.clone(), key.clone()), ("content", value.clone())])
+    b.raw_trusted("\n")
+}
+
+pub fn tags(s: Site, p: Page) -> html.Html {
+    let b = html.Buffer.new()
+    let page = if p.path.is_empty() { "" } else { absolute(s.url, p.path) }
+    let img_src = if p.image.is_empty() { s.image.clone() } else { p.image.clone() }
+    let img_alt = if p.image.is_empty() { s.image_alt.clone() } else { p.image_alt.clone() }
+    let image = absolute(s.url, img_src)
+    let kind = if p.kind.is_empty() { "website" } else { p.kind.clone() }
+    let card = if image.is_empty() { "summary" } else { "summary_large_image" }
+
+    push_meta(mut b, "name", "description", p.description)
+    if !page.is_empty() {
+        b.void_element("link", [("rel", "canonical"), ("href", page.clone())])
+        b.raw_trusted("\n")
+    }
+    push_meta(mut b, "property", "og:type", kind)
+    push_meta(mut b, "property", "og:site_name", s.name)
+    push_meta(mut b, "property", "og:title", p.title)
+    push_meta(mut b, "property", "og:description", p.description)
+    push_meta(mut b, "property", "og:url", page)
+    push_meta(mut b, "property", "og:image", image)
+    if !image.is_empty() {
+        push_meta(mut b, "property", "og:image:alt", img_alt)
+    }
+    push_meta(mut b, "name", "twitter:card", card)
+    push_meta(mut b, "name", "twitter:site", s.twitter)
+    push_meta(mut b, "name", "twitter:title", p.title)
+    push_meta(mut b, "name", "twitter:description", p.description)
+    push_meta(mut b, "name", "twitter:image", image)
+    if !image.is_empty() {
+        push_meta(mut b, "name", "twitter:image:alt", img_alt)
+    }
+    b.finish()
+}

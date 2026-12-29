@@ -1,0 +1,309 @@
+namespace gantry.verify_spec
+
+// Formal state-machine model checking mirroring Go Gantry's TLA+ specs
+// (spec/Jobs.tla, spec/Jobs.MutStaleFence.cfg, spec/PageCache.tla),
+// executed natively by Blood's first-party `verify` model checker inside `blood test`.
+
+@derive(Copy, Eq, Hash, Show)
+priv enum JobState {
+    Ready
+    Claimed
+    Done
+    Failed
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct JobModelState {
+    state: JobState
+    owner: u8          // 0 = none, 1 = worker 1, 2 = worker 2
+    stale_holder: u8   // previous owner that crashed/stalled and still thinks it holds the job
+    attempts: u8
+    crashes: u8
+    stale_settled: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum JobAction {
+    Claim(u8)
+    Complete(u8)
+    FailRetry(u8)
+    CrashRecover
+}
+
+@derive(Copy)
+priv struct JobsModel {
+    enforce_fence: bool
+    max_attempts: u8
+    max_crashes: u8
+}
+
+impl verify.Model<JobModelState, JobAction> for JobsModel {
+    fn init(_m: JobsModel, mut out: Vec<JobModelState>) {
+        out.push(JobModelState {
+            state: JobState.Ready,
+            owner: 0u8,
+            stale_holder: 0u8,
+            attempts: 0u8,
+            crashes: 0u8,
+            stale_settled: false,
+        })
+    }
+
+    fn actions(_m: JobsModel, s: JobModelState, mut out: Vec<JobAction>) {
+        match s.state {
+            .Ready => {
+                out.push(JobAction.Claim(1u8))
+                out.push(JobAction.Claim(2u8))
+            }
+            .Claimed => {
+                out.push(JobAction.Complete(s.owner))
+                out.push(JobAction.FailRetry(s.owner))
+                if s.stale_holder != 0u8 && s.stale_holder != s.owner {
+                    out.push(JobAction.Complete(s.stale_holder))
+                    out.push(JobAction.FailRetry(s.stale_holder))
+                }
+                out.push(JobAction.CrashRecover)
+            }
+            .Done | .Failed => {}
+        }
+    }
+
+    fn step(m: JobsModel, s: JobModelState, a: JobAction) -> Option<JobModelState> {
+        match a {
+            .Claim(worker) => {
+                if !(s.state is .Ready) {
+                    return .None
+                }
+                .Some(JobModelState {
+                    state: JobState.Claimed,
+                    owner: worker,
+                    ..s
+                })
+            }
+            .Complete(worker) => {
+                if !(s.state is .Claimed) {
+                    return .None
+                }
+                if worker != s.owner {
+                    if m.enforce_fence {
+                        // Fenced UPDATE rejects stale worker
+                        return .Some(s)
+                    }
+                    // Mutant without fence allows stale worker to settle job
+                    return .Some(JobModelState {
+                        state: JobState.Done,
+                        owner: 0u8,
+                        stale_settled: true,
+                        ..s
+                    })
+                }
+                .Some(JobModelState {
+                    state: JobState.Done,
+                    owner: 0u8,
+                    ..s
+                })
+            }
+            .FailRetry(worker) => {
+                if !(s.state is .Claimed) {
+                    return .None
+                }
+                if worker != s.owner {
+                    if m.enforce_fence {
+                        return .Some(s)
+                    }
+                    return .Some(JobModelState {
+                        state: JobState.Failed,
+                        owner: 0u8,
+                        stale_settled: true,
+                        ..s
+                    })
+                }
+                let next_att = s.attempts + 1u8
+                if next_att < m.max_attempts {
+                    .Some(JobModelState {
+                        state: JobState.Ready,
+                        owner: 0u8,
+                        attempts: next_att,
+                        ..s
+                    })
+                } else {
+                    .Some(JobModelState {
+                        state: JobState.Failed,
+                        owner: 0u8,
+                        attempts: next_att,
+                        ..s
+                    })
+                }
+            }
+            .CrashRecover => {
+                if !(s.state is .Claimed) {
+                    return .None
+                }
+                let next_crashes = s.crashes + 1u8
+                let next_state = if next_crashes >= m.max_crashes {
+                    JobState.Failed
+                } else {
+                    JobState.Ready
+                }
+                .Some(JobModelState {
+                    state: next_state,
+                    owner: 0u8,
+                    stale_holder: s.owner,
+                    crashes: next_crashes,
+                    ..s
+                })
+            }
+        }
+    }
+
+    fn check(m: JobsModel, s: JobModelState, mut broken: Vec<verify.FailureId>) {
+        if s.stale_settled {
+            broken.push(verify.FailureId.invariant("jobs", verify.FailureKind.Custom("stale_worker_settled_job")))
+        }
+        if s.crashes > m.max_crashes {
+            broken.push(verify.FailureId.invariant("jobs", verify.FailureKind.Custom("crashes_exceeded_max")))
+        }
+        if s.attempts > m.max_attempts {
+            broken.push(verify.FailureId.invariant("jobs", verify.FailureKind.Custom("attempts_exceeded_max")))
+        }
+        if s.crashes == m.max_crashes && !(s.state is .Failed) {
+            broken.push(verify.FailureId.invariant("jobs", verify.FailureKind.Custom("crash_limit_not_failed")))
+        }
+        if (s.state is .Done | .Failed) && s.owner != 0u8 {
+            broken.push(verify.FailureId.invariant("jobs", verify.FailureKind.Custom("terminal_job_still_owned")))
+        }
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv struct CacheModelState {
+    db_version: u8
+    cached: bool
+    cached_version: u8
+    leaked_private: bool
+    served_stale: bool
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum CacheAction {
+    DbWrite
+    PublicGet
+    AuthGet
+    PrivateResponseGet
+}
+
+@derive(Copy)
+priv struct PageCacheModel {
+    check_version: bool
+}
+
+impl verify.Model<CacheModelState, CacheAction> for PageCacheModel {
+    fn init(_m: PageCacheModel, mut out: Vec<CacheModelState>) {
+        out.push(CacheModelState {
+            db_version: 1u8,
+            cached: false,
+            cached_version: 0u8,
+            leaked_private: false,
+            served_stale: false,
+        })
+    }
+
+    fn actions(_m: PageCacheModel, s: CacheModelState, mut out: Vec<CacheAction>) {
+        if s.db_version < 3u8 {
+            out.push(CacheAction.DbWrite)
+        }
+        out.push(CacheAction.PublicGet)
+        out.push(CacheAction.AuthGet)
+        out.push(CacheAction.PrivateResponseGet)
+    }
+
+    fn step(m: PageCacheModel, s: CacheModelState, a: CacheAction) -> Option<CacheModelState> {
+        match a {
+            .DbWrite => {
+                if s.db_version >= 3u8 {
+                    return .None
+                }
+                .Some(CacheModelState { db_version: s.db_version + 1u8, ..s })
+            }
+            .PublicGet => {
+                if s.cached {
+                    if m.check_version && s.cached_version != s.db_version {
+                        return .Some(CacheModelState {
+                            cached: true,
+                            cached_version: s.db_version,
+                            ..s
+                        })
+                    }
+                    if s.cached_version != s.db_version {
+                        return .Some(CacheModelState { served_stale: true, ..s })
+                    }
+                    return .Some(s)
+                }
+                .Some(CacheModelState {
+                    cached: true,
+                    cached_version: s.db_version,
+                    ..s
+                })
+            }
+            .AuthGet => {
+                // Authenticated request bypasses cache completely
+                .Some(s)
+            }
+            .PrivateResponseGet => {
+                // Response with Set-Cookie or Cache-Control: private is never stored
+                .Some(s)
+            }
+        }
+    }
+
+    fn check(_m: PageCacheModel, s: CacheModelState, mut broken: Vec<verify.FailureId>) {
+        if s.served_stale {
+            broken.push(verify.FailureId.invariant("page_cache", verify.FailureKind.Custom("served_stale_version")))
+        }
+        if s.leaked_private {
+            broken.push(verify.FailureId.invariant("page_cache", verify.FailureKind.Custom("leaked_private_page")))
+        }
+    }
+}
+
+test "verify jobs state machine proves fencing and crash limits and catches unfenced mutant" {
+    let sp = verify.spec<JobsModel, JobModelState, JobAction>(JobsModel {
+        enforce_fence: true,
+        max_attempts: 2u8,
+        max_crashes: 3u8,
+    })
+    let space = sp.explore(verify.ExploreOptions { name: "gantry.jobs" })
+    assert space.is_exhausted()
+    assert space.states_len() > 10u64
+
+    // Mutation test mirroring spec/Jobs.MutStaleFence.cfg: dropping fence MUST violate invariant
+    let mut_sp = verify.spec<JobsModel, JobModelState, JobAction>(JobsModel {
+        enforce_fence: false,
+        max_attempts: 2u8,
+        max_crashes: 3u8,
+    })
+    let explored = mut_sp.try_explore(verify.ExploreOptions { name: "gantry.jobs.mut_stale_fence" })
+    verify.breaks("MutStaleFence", explored.verdict, verify.BreakOptions {}).assert_caught()
+}
+
+test "verify page cache model proves versioned freshness and catches unversioned mutant" {
+    let sp = verify.spec<PageCacheModel, CacheModelState, CacheAction>(PageCacheModel { check_version: true })
+    let space = sp.explore(verify.ExploreOptions { name: "gantry.page_cache" })
+    assert space.is_exhausted()
+
+    let mut_sp = verify.spec<PageCacheModel, CacheModelState, CacheAction>(PageCacheModel { check_version: false })
+    let explored = mut_sp.try_explore(verify.ExploreOptions { name: "gantry.page_cache.mut_stale" })
+    verify.breaks("MutNoVersionCheck", explored.verdict, verify.BreakOptions {}).assert_caught()
+}
+
+test "verify property signer round trips and rejects cross-purpose tokens" {
+    provide { gantry.native.Live } {
+        let signer = gantry.sign.Signer.from_str("0123456789abcdef0123456789abcdef")?
+        verify.property(verify.TrialOptions { seed: 42u64, trials: 100u64, name: "sign.roundtrip" }) { mut t =>
+            let n = t.draw<u64>()
+            let payload = "user:$n"
+            let tok = signer.sign("session", payload)
+            signer.verify("session", tok) == .Some(payload) && signer.verify("other", tok) == .None
+        }
+    }
+}

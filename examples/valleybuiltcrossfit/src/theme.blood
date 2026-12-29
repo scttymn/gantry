@@ -1,0 +1,537 @@
+namespace valleybuiltcrossfit
+
+pub const DEFAULT_BACKGROUND: str = "#000000"
+pub const DEFAULT_TEXT: str = "#d3c7b8"
+pub const DEFAULT_ACCENT: str = "#607248"
+pub const DEFAULT_DANGER: str = "#e0785a"
+pub const DEFAULT_BORDER_WIDTH: i64 = 2
+pub const DEFAULT_PHOTO_STYLE: str = "none"
+pub const MIN_BORDER_WIDTH: i64 = 1
+pub const MAX_BORDER_WIDTH: i64 = 4
+pub const TEXT_CONTRAST: f64 = 4.5
+
+@derive(Eq, Show)
+pub struct PhotoStyle {
+    pub key: str
+    pub label: str
+    pub filter: str
+    pub tint: str
+    pub blend: str
+    pub darken: str
+}
+
+pub fn photo_styles() -> Vec<PhotoStyle> {
+    [
+        PhotoStyle { key: "none", label: "None", filter: "none", tint: "0", blend: "normal", darken: "0" },
+        PhotoStyle { key: "darken", label: "Darken", filter: "none", tint: "0", blend: "normal", darken: "0.3" },
+        PhotoStyle { key: "tint", label: "Tint", filter: "none", tint: "0.45", blend: "color", darken: "0" },
+        PhotoStyle { key: "tint_darken", label: "Tint + darken", filter: "none", tint: "0.45", blend: "color", darken: "0.25" },
+        PhotoStyle { key: "duotone", label: "Duotone", filter: "grayscale(1) contrast(1.05)", tint: "0.8", blend: "color", darken: "0" },
+        PhotoStyle { key: "wash", label: "Soft wash", filter: "none", tint: "0.6", blend: "soft-light", darken: "0" },
+    ]
+}
+
+pub fn photo_style_named(key: str) -> Option<PhotoStyle> {
+    for s in photo_styles() {
+        if s.key == key {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+@derive(Eq, Show)
+pub struct ThemeVar {
+    pub name: str
+    pub value: str
+}
+
+@derive(Eq, Show)
+pub struct ThemePicks {
+    pub background: str
+    pub text: str
+    pub accent: str
+    pub danger: str
+    pub border_width: i64
+    pub photo_style: str
+}
+
+pub fn default_picks() -> ThemePicks {
+    ThemePicks {
+        background: DEFAULT_BACKGROUND,
+        text: DEFAULT_TEXT,
+        accent: DEFAULT_ACCENT,
+        danger: DEFAULT_DANGER,
+        border_width: DEFAULT_BORDER_WIDTH,
+        photo_style: DEFAULT_PHOTO_STYLE,
+    }
+}
+
+@derive(Eq, Show)
+pub struct PairingSpec {
+    pub label: str
+    pub foreground: str
+    pub background: str
+    pub minimum: f64
+}
+
+@derive(Eq, Show)
+pub struct PairingResult {
+    pub label: str
+    pub foreground: str
+    pub background: str
+    pub ratio: f64
+    pub minimum: f64
+}
+
+pub fn PairingResult.passes(r: PairingResult) -> bool {
+    r.ratio >= r.minimum
+}
+
+@derive(Eq, Show)
+pub struct ThemeWarning {
+    pub part: str
+    pub ratio: f64
+    pub minimum: f64
+    pub suggestion: str
+}
+
+@derive(Eq, Show)
+pub struct Theme {
+    pub background: str
+    pub text: str
+    pub accent: str
+    pub danger: str
+    pub border_width: i64
+    pub photo_style: str
+    pub vars: Vec<ThemeVar>
+    pub hardest: str
+}
+
+priv struct LabStep {
+    name: str
+    s: f64
+    u: f64
+}
+
+priv fn layer_steps() -> Vec<LabStep> {
+    [
+        LabStep { name: "surface", s: -0.049, u: 0.173 },
+        LabStep { name: "line", s: -0.011, u: 0.309 },
+        LabStep { name: "line-strong", s: -0.010, u: 0.552 },
+        LabStep { name: "accent-wash", s: -0.14, u: 0.49 },
+    ]
+}
+
+priv fn danger_steps() -> Vec<LabStep> {
+    [
+        LabStep { name: "danger-bg", s: -0.041, u: 0.224 },
+        LabStep { name: "danger-line", s: -0.125, u: 0.696 },
+        LabStep { name: "danger-ink", s: 0.788, u: 0.293 },
+    ]
+}
+
+pub fn theme_pairings() -> Vec<PairingSpec> {
+    [
+        PairingSpec { label: "Body text", foreground: "--ink", background: "--bg", minimum: 4.5 },
+        PairingSpec { label: "Body text on cards", foreground: "--ink", background: "--surface", minimum: 4.5 },
+        PairingSpec { label: "Class times on a schedule slot", foreground: "--ink", background: "--accent-wash", minimum: 4.5 },
+        PairingSpec { label: "Secondary text", foreground: "--ink-soft", background: "--bg", minimum: 4.5 },
+        PairingSpec { label: "Secondary text on cards", foreground: "--ink-soft", background: "--surface", minimum: 4.5 },
+        PairingSpec { label: "Class names on a slot", foreground: "--ink-soft", background: "--accent-wash", minimum: 4.5 },
+        PairingSpec { label: "Muted text", foreground: "--muted", background: "--bg", minimum: 4.5 },
+        PairingSpec { label: "Muted text on cards", foreground: "--muted", background: "--surface", minimum: 4.5 },
+        PairingSpec { label: "Coach names on a slot", foreground: "--muted", background: "--accent-wash", minimum: 4.5 },
+        PairingSpec { label: "Links and small green labels", foreground: "--accent-text", background: "--bg", minimum: 4.5 },
+        PairingSpec { label: "Small green text on cards", foreground: "--accent-text", background: "--surface", minimum: 4.5 },
+        PairingSpec { label: "Spots left on a slot", foreground: "--accent-text", background: "--accent-wash", minimum: 4.5 },
+        PairingSpec { label: "Headline accent (large text)", foreground: "--accent", background: "--bg", minimum: 3.0 },
+        PairingSpec { label: "Filled button text (large text)", foreground: "--on-accent", background: "--accent", minimum: 3.0 },
+        PairingSpec { label: "Filled button on hover (large text)", foreground: "--bg", background: "--ink", minimum: 3.0 },
+        PairingSpec { label: "Announcement bar", foreground: "--bg", background: "--ink", minimum: 4.5 },
+        PairingSpec { label: "Announcement bar link on hover", foreground: "--bg", background: "--ink-soft", minimum: 4.5 },
+        PairingSpec { label: "Outlined button border", foreground: "--accent", background: "--bg", minimum: 3.0 },
+        PairingSpec { label: "Scrollbar", foreground: "--accent", background: "--surface", minimum: 3.0 },
+        PairingSpec { label: "Text on small green buttons", foreground: "--bg", background: "--accent-text", minimum: 4.5 },
+        PairingSpec { label: "Selected text", foreground: "--bg", background: "--accent-text", minimum: 4.5 },
+        PairingSpec { label: "Delete links", foreground: "--danger", background: "--bg", minimum: 4.5 },
+        PairingSpec { label: "Delete links on panels", foreground: "--danger", background: "--surface", minimum: 4.5 },
+        PairingSpec { label: "Error messages", foreground: "--danger-ink", background: "--danger-bg", minimum: 4.5 },
+        PairingSpec { label: "Buttons in error messages", foreground: "--danger-bg", background: "--danger-ink", minimum: 4.5 },
+        PairingSpec { label: "Disabled and decorative text", foreground: "--line-strong", background: "--bg", minimum: 0.0 },
+    ]
+}
+
+pub fn is_hex_color(s: str) -> bool {
+    if s.len() != 7 || s.byte(0) != '#' {
+        return false
+    }
+    for i in 1..7 {
+        let c = s.byte(i)
+        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+pub fn normalize_color(value: str) -> (str, bool) {
+    let trimmed = value.trim()
+    if trimmed.is_empty() {
+        return ("", false)
+    }
+    let cand = if trimmed.starts_with("#") { trimmed.clone() } else { "#$trimmed" }
+    if is_hex_color(cand) {
+        return (std.text.ascii_lower_str(cand), true)
+    }
+    (trimmed, true)
+}
+
+priv fn hex_byte_at(hex: str, off: u64) -> f64 {
+    let hi = std.enc.hex_nibble(hex.byte(off)) ?? 0u8
+    let lo = std.enc.hex_nibble(hex.byte(off + 1)) ?? 0u8
+    ((hi.to_u64() * 16u64 + lo.to_u64()).to_f64()) / 255.0
+}
+
+priv fn srgb_linear(v: f64) -> f64 {
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        std.f64.pow((v + 0.055) / 1.055, 2.4)
+    }
+}
+
+priv fn srgb_gamma(v: f64) -> f64 {
+    if v <= 0.0031308 {
+        12.92 * v
+    } else {
+        1.055 * std.f64.pow(v, 1.0 / 2.4) - 0.055
+    }
+}
+
+priv fn lab_f(t: f64) -> f64 {
+    if t > 0.008856 {
+        std.f64.pow(t, 1.0 / 3.0)
+    } else {
+        7.787 * t + 16.0 / 116.0
+    }
+}
+
+priv fn lab_f_inv(t: f64) -> f64 {
+    let cube = t * t * t
+    if cube > 0.008856 {
+        cube
+    } else {
+        (t - 16.0 / 116.0) / 7.787
+    }
+}
+
+pub fn luminance(hex: str) -> f64 {
+    let r = srgb_linear(hex_byte_at(hex, 1))
+    let g = srgb_linear(hex_byte_at(hex, 3))
+    let b = srgb_linear(hex_byte_at(hex, 5))
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+pub fn contrast(a: str, b: str) -> f64 {
+    let la = luminance(a)
+    let lb = luminance(b)
+    let lighter = if lb > la { lb } else { la }
+    let darker = if lb > la { la } else { lb }
+    (lighter + 0.05) / (darker + 0.05)
+}
+
+pub fn rgb_to_lab(hex: str) -> (f64, f64, f64) {
+    let r = srgb_linear(hex_byte_at(hex, 1))
+    let g = srgb_linear(hex_byte_at(hex, 3))
+    let b = srgb_linear(hex_byte_at(hex, 5))
+    let x = (r * 0.4124 + g * 0.3576) + b * 0.1805
+    let y = (r * 0.2126 + g * 0.7152) + b * 0.0722
+    let z = (r * 0.0193 + g * 0.1192) + b * 0.9505
+    let fx = lab_f(x / 0.95047)
+    let fy = lab_f(y / 1.0)
+    let fz = lab_f(z / 1.08883)
+    (116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz))
+}
+
+priv fn hex2(v: i64) -> str {
+    let clamped = std.num.clamp<i64>(v, 0, 255)
+    let digits = "0123456789abcdef"
+    let hi = (clamped / 16).to_u64()
+    let lo = (clamped % 16).to_u64()
+    let b = std.bytes.Bytes.with_capacity(2)
+    b.push_byte(digits.byte(hi))
+    b.push_byte(digits.byte(lo))
+    b.to_str() ?? "00"
+}
+
+pub fn lab_to_hex(lab: (f64, f64, f64)) -> str {
+    let fy = (lab.0 + 16.0) / 116.0
+    let tx = fy + lab.1 / 500.0
+    let ty = fy
+    let tz = fy - lab.2 / 200.0
+    let x = lab_f_inv(tx) * 0.95047
+    let y = lab_f_inv(ty) * 1.0
+    let z = lab_f_inv(tz) * 1.08883
+    let r = 3.2406 * x - 1.5372 * y - 0.4986 * z
+    let g = -0.9689 * x + 1.8758 * y + 0.0415 * z
+    let b = 0.0557 * x - 0.2040 * y + 1.0570 * z
+    let rr = std.f64.round(srgb_gamma(std.f64.clamp(r, 0.0, 1.0)) * 255.0).to_i64()
+    let gg = std.f64.round(srgb_gamma(std.f64.clamp(g, 0.0, 1.0)) * 255.0).to_i64()
+    let bb = std.f64.round(srgb_gamma(std.f64.clamp(b, 0.0, 1.0)) * 255.0).to_i64()
+    "#${hex2(rr)}${hex2(gg)}${hex2(bb)}"
+}
+
+pub fn suggest_color(color: str, against: str, ratio: f64) -> Option<str> {
+    if contrast(color, against) >= ratio {
+        return .Some(color.clone())
+    }
+    let lab = rgb_to_lab(color)
+    let against_l = rgb_to_lab(against).0
+    let step_by = if against_l >= 50.0 { -0.5 } else { 0.5 }
+    let limit = if against_l >= 50.0 { 0.0 } else { 100.0 }
+    let n = (limit - lab.0) / step_by
+    if n < 0.0 {
+        return .None
+    }
+    let count = std.f64.floor(n + 0.0001).to_i64() + 1
+    for i in 0..count {
+        let l = std.f64.fma(i.to_f64(), step_by, lab.0)
+        let clamped_l = if step_by >= 0.0 && l > limit {
+            limit
+        } else if step_by < 0.0 && l < limit {
+            limit
+        } else {
+            l
+        }
+        let cand = lab_to_hex((clamped_l, lab.1, lab.2))
+        if contrast(cand, against) >= ratio {
+            return .Some(move cand)
+        }
+    }
+    .None
+}
+
+priv fn step_color(bg: str, text: str, toward: str, s: f64, u: f64) -> str {
+    let base = rgb_to_lab(bg)
+    let tt = rgb_to_lab(text)
+    let tc = rgb_to_lab(toward)
+    let l = base.0 + s * (tt.0 - base.0) + u * (tc.0 - base.0)
+    let a = base.1 + s * (tt.1 - base.1) + u * (tc.1 - base.1)
+    let b = base.2 + s * (tt.2 - base.2) + u * (tc.2 - base.2)
+    lab_to_hex((l, a, b))
+}
+
+priv fn reach_contrast(bg: str, text: str, ratio: f64, against: str) -> str {
+    let from = rgb_to_lab(bg)
+    let to = rgb_to_lab(text)
+    for i in 0..=200 {
+        let f = i.to_f64() / 200.0
+        let c = (
+            from.0 + f * (to.0 - from.0),
+            from.1 + f * (to.1 - from.1),
+            from.2 + f * (to.2 - from.2),
+        )
+        let cand = lab_to_hex(c)
+        if contrast(cand, against) >= ratio {
+            return cand
+        }
+    }
+    text.clone()
+}
+
+pub fn build_theme(p: ThemePicks) -> Theme {
+    let bg = if is_hex_color(p.background) { std.text.ascii_lower_str(p.background) } else { DEFAULT_BACKGROUND }
+    let txt = if is_hex_color(p.text) { std.text.ascii_lower_str(p.text) } else { DEFAULT_TEXT }
+    let acc = if is_hex_color(p.accent) { std.text.ascii_lower_str(p.accent) } else { DEFAULT_ACCENT }
+    let dng = if is_hex_color(p.danger) { std.text.ascii_lower_str(p.danger) } else { DEFAULT_DANGER }
+    let bw = if p.border_width >= MIN_BORDER_WIDTH && p.border_width <= MAX_BORDER_WIDTH {
+        p.border_width
+    } else {
+        DEFAULT_BORDER_WIDTH
+    }
+    let style = photo_style_named(p.photo_style) ?? photo_styles()[0].clone()
+
+    let layer_map = Map.new<str, str>()
+    for ls in layer_steps() {
+        layer_map.insert(ls.name.clone(), step_color(bg, txt, acc, ls.s, ls.u))
+    }
+    let surface = layer_map.lookup("surface") ?? bg.clone()
+    let accent_wash = layer_map.lookup("accent-wash") ?? bg.clone()
+
+    let hardest = bg.clone()
+    let hardest_c = contrast(txt, bg)
+    if contrast(txt, surface) < hardest_c {
+        hardest = surface.clone()
+        hardest_c = contrast(txt, surface)
+    }
+    if contrast(txt, accent_wash) < hardest_c {
+        hardest = accent_wash.clone()
+        hardest_c = contrast(txt, accent_wash)
+    }
+
+    let muted = reach_contrast(bg, txt, TEXT_CONTRAST, hardest)
+    let ink_soft = reach_contrast(bg, txt, std.f64.sqrt(TEXT_CONTRAST * contrast(txt, hardest)), hardest)
+    let accent_text = suggest_color(acc, hardest, TEXT_CONTRAST) ?? acc.clone()
+    let on_accent = if contrast(txt, acc) > contrast(bg, acc) { txt.clone() } else { bg.clone() }
+    let danger_out = suggest_color(dng, hardest, TEXT_CONTRAST) ?? dng.clone()
+
+    let box_map = Map.new<str, str>()
+    for ds in danger_steps() {
+        box_map.insert(ds.name.clone(), step_color(bg, txt, dng, ds.s, ds.u))
+    }
+    let danger_bg = box_map.lookup("danger-bg") ?? bg.clone()
+    let danger_ink_raw = box_map.lookup("danger-ink") ?? txt.clone()
+    let danger_ink = suggest_color(danger_ink_raw, danger_bg, TEXT_CONTRAST) ?? danger_ink_raw
+
+    let vars: Vec<ThemeVar> = [
+        ThemeVar { name: "--bg", value: bg.clone() },
+        ThemeVar { name: "--ink", value: txt.clone() },
+        ThemeVar { name: "--accent", value: acc.clone() },
+        ThemeVar { name: "--ink-soft", value: ink_soft },
+        ThemeVar { name: "--muted", value: muted },
+        ThemeVar { name: "--accent-text", value: accent_text },
+        ThemeVar { name: "--on-accent", value: on_accent },
+        ThemeVar { name: "--danger", value: danger_out },
+    ]
+    for ls in layer_steps() {
+        vars.push(ThemeVar { name: "--${ls.name}", value: layer_map.lookup(ls.name) ?? bg.clone() })
+    }
+    vars.push(ThemeVar { name: "--danger-bg", value: danger_bg })
+    vars.push(ThemeVar { name: "--danger-line", value: box_map.lookup("danger-line") ?? dng.clone() })
+    vars.push(ThemeVar { name: "--danger-ink", value: danger_ink })
+    vars.push(ThemeVar { name: "--border-width", value: "${bw}px" })
+    vars.push(ThemeVar { name: "--photo-filter", value: style.filter.clone() })
+    vars.push(ThemeVar { name: "--photo-tint", value: style.tint.clone() })
+    vars.push(ThemeVar { name: "--photo-blend", value: style.blend.clone() })
+    vars.push(ThemeVar { name: "--photo-darken", value: style.darken.clone() })
+
+    Theme {
+        background: bg,
+        text: txt,
+        accent: acc,
+        danger: dng,
+        border_width: bw,
+        photo_style: style.key,
+        vars,
+        hardest,
+    }
+}
+
+pub fn default_theme() -> Theme {
+    build_theme(default_picks())
+}
+
+pub fn Theme.var_value(t: Theme, name: str) -> str {
+    for v in t.vars {
+        if v.name == name {
+            return v.value.clone()
+        }
+    }
+    ""
+}
+
+pub fn Theme.crossfit_mark(t: Theme) -> str {
+    if contrast("#ffffff", t.background) > contrast("#000000", t.background) {
+        "#ffffff"
+    } else {
+        "#000000"
+    }
+}
+
+pub fn Theme.css(t: Theme) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(":root{")
+    for i in 0..t.vars.len() {
+        if i > 0 {
+            b.push_byte(';')
+        }
+        b.push_str("${t.vars[i].name}:${t.vars[i].value}")
+    }
+    b.push_byte('}')
+    b.to_str() ?? ""
+}
+
+pub fn Theme.pairings(t: Theme) -> Vec<PairingResult> {
+    let out: Vec<PairingResult> = []
+    for p in theme_pairings() {
+        let fg = t.var_value(p.foreground)
+        let bg = t.var_value(p.background)
+        out.push(PairingResult {
+            label: p.label.clone(),
+            foreground: fg.clone(),
+            background: bg.clone(),
+            ratio: contrast(fg, bg),
+            minimum: p.minimum,
+        })
+    }
+    out
+}
+
+pub fn Theme.warnings(t: Theme) -> Vec<ThemeWarning> {
+    let out: Vec<ThemeWarning> = []
+    let tr = contrast(t.text, t.background)
+    if tr < 4.5 {
+        out.push(ThemeWarning {
+            part: "text",
+            ratio: tr,
+            minimum: 4.5,
+            suggestion: suggest_color(t.text, t.background, 4.5) ?? "",
+        })
+    }
+    let ar = contrast(t.accent, t.background)
+    if ar < 3.0 {
+        out.push(ThemeWarning {
+            part: "accent",
+            ratio: ar,
+            minimum: 3.0,
+            suggestion: suggest_color(t.accent, t.background, 3.0) ?? "",
+        })
+    }
+    out
+}
+
+pub fn Theme.with_overrides(t: Theme, raw: Map<str, str>) -> Theme {
+    let p = ThemePicks {
+        background: t.background.clone(),
+        text: t.text.clone(),
+        accent: t.accent.clone(),
+        danger: t.danger.clone(),
+        border_width: t.border_width,
+        photo_style: t.photo_style.clone(),
+    }
+    if raw.lookup("background") is .Some(v) {
+        let (c, ok) = normalize_color(v)
+        if ok && is_hex_color(c) { p.background = c }
+    }
+    if raw.lookup("text") is .Some(v) {
+        let (c, ok) = normalize_color(v)
+        if ok && is_hex_color(c) { p.text = c }
+    }
+    if raw.lookup("accent") is .Some(v) {
+        let (c, ok) = normalize_color(v)
+        if ok && is_hex_color(c) { p.accent = c }
+    }
+    if raw.lookup("danger") is .Some(v) {
+        let (c, ok) = normalize_color(v)
+        if ok && is_hex_color(c) { p.danger = c }
+    }
+    if raw.lookup("border_width") is .Some(v) {
+        let w_opt: Option<i64> = try { .Some(std.num.parse_i64(v.trim())?) } catch { _ => .None }
+        if w_opt is .Some(w) {
+            if w >= MIN_BORDER_WIDTH && w <= MAX_BORDER_WIDTH { p.border_width = w }
+        }
+    }
+    if raw.lookup("photo_style") is .Some(v) {
+        if photo_style_named(v.trim()).is_some() { p.photo_style = v.trim() }
+    }
+    build_theme(p)
+}
+
+pub fn format_ratio_1dp(r: f64) -> str {
+    let tenths = std.f64.round(r * 10.0).to_i64()
+    let whole = tenths / 10
+    let frac = if tenths < 0 { -(tenths % 10) } else { tenths % 10 }
+    "$whole.$frac"
+}

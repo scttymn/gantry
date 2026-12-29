@@ -1,0 +1,245 @@
+namespace gantry.ws
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Closed
+    HubFull
+    IpFull
+    RoomFull
+}
+
+@derive(Copy, Eq, Show)
+pub struct Options {
+    pub max_clients: u64 = 100_000u64
+    pub max_clients_per_ip: u64 = 0u64
+    pub max_room_clients: u64 = 0u64
+    pub send_buffer: u64 = 16u64
+    pub drop_oldest: bool = false
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Stats {
+    pub clients: u64
+    pub rooms: u64
+    pub messages_out: u64
+    pub dropped_frames: u64
+    pub coalesced_updates: u64
+}
+
+priv struct ClientState {
+    id: str
+    room: str
+    ip: str
+    queue: Vec<Vec<u8>>
+}
+
+priv struct CoalescedSlot {
+    room: str
+    topic: str
+    interval_ns: u64
+    last_sent_ns: u64
+    pending: Option<Vec<u8>>
+}
+
+pub struct Hub {
+    pub opts: Options
+    priv closed: bool
+    priv clients: std.OrderedMap<str, ClientState>
+    priv coalesced: std.OrderedMap<str, CoalescedSlot>
+    priv messages_out: u64
+    priv dropped_frames: u64
+    priv coalesced_updates: u64
+}
+
+pub fn Hub.new(opts: Options = Options {}) -> Hub {
+    Hub {
+        opts: opts.clone(),
+        closed: false,
+        clients: std.OrderedMap.new<str, ClientState>(),
+        coalesced: std.OrderedMap.new<str, CoalescedSlot>(),
+        messages_out: 0u64,
+        dropped_frames: 0u64,
+        coalesced_updates: 0u64,
+    }
+}
+
+pub fn Hub.join(mut h: Hub, client_id: str, room: str, client_ip: str = "") fails { Error } {
+    if h.closed {
+        fail Error.Closed
+    }
+    if h.opts.max_clients > 0u64 && h.clients.len() >= h.opts.max_clients && !h.clients.contains(client_id) {
+        fail Error.HubFull
+    }
+    if h.opts.max_clients_per_ip > 0u64 && !client_ip.is_empty() {
+        let ip_count: u64 = 0u64
+        for entry in h.clients.values() {
+            if entry.ip == client_ip && entry.id != client_id {
+                ip_count += 1
+            }
+        }
+        if ip_count >= h.opts.max_clients_per_ip {
+            fail Error.IpFull
+        }
+    }
+    if h.opts.max_room_clients > 0u64 && !room.is_empty() {
+        let room_count: u64 = 0u64
+        for entry in h.clients.values() {
+            if entry.room == room && entry.id != client_id {
+                room_count += 1
+            }
+        }
+        if room_count >= h.opts.max_room_clients {
+            fail Error.RoomFull
+        }
+    }
+    h.clients.insert(client_id.clone(), ClientState {
+        id: client_id.clone(),
+        room: room.clone(),
+        ip: client_ip.clone(),
+        queue: [],
+    })
+}
+
+pub fn Hub.leave(mut h: Hub, client_id: str) {
+    let _ = h.clients.remove(client_id)
+}
+
+pub fn Hub.close(mut h: Hub) {
+    h.closed = true
+    h.clients = std.OrderedMap.new<str, ClientState>()
+    h.coalesced = std.OrderedMap.new<str, CoalescedSlot>()
+}
+
+pub fn Hub.broadcast(mut h: Hub, room: str, payload: [u8], exclude_id: str = "") -> u64 {
+    if h.closed || room.is_empty() {
+        return 0u64
+    }
+    // Compile the WebSocket text frame ONCE for every client in the room
+    let wire = http.ws_encode_frame(true, 1u8, payload, .None)
+    let frame = std.bytes.Bytes.into_vec(move wire)
+    let cap = if h.opts.send_buffer == 0u64 { 16u64 } else { h.opts.send_buffer }
+    let delivered: u64 = 0u64
+    let drop_clients: Vec<str> = []
+    let keys = h.clients.keys()
+    for cid in keys {
+        if cid == exclude_id {
+            continue
+        }
+        let .Some(client) = h.clients.remove(cid) else { continue }
+        if client.room != room {
+            h.clients.insert(cid.clone(), move client)
+            continue
+        }
+        if client.queue.len() >= cap {
+            if h.opts.drop_oldest {
+                let next_q: Vec<Vec<u8>> = []
+                for i in 1..client.queue.len() {
+                    next_q.push(client.queue[i].clone())
+                }
+                next_q.push(frame.clone())
+                client.queue = move next_q
+                h.dropped_frames += 1
+                h.messages_out += 1
+                delivered += 1
+                h.clients.insert(cid.clone(), move client)
+            } else {
+                h.dropped_frames += 1
+                drop_clients.push(cid.clone())
+            }
+        } else {
+            client.queue.push(frame.clone())
+            h.messages_out += 1
+            delivered += 1
+            h.clients.insert(cid.clone(), move client)
+        }
+    }
+    let _ = drop_clients
+    delivered
+}
+
+pub fn Hub.broadcast_latest(
+    mut h: Hub,
+    room: str,
+    topic: str,
+    interval_ns: u64,
+    payload: [u8],
+) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let key = "$room\x00$topic"
+    if h.coalesced.remove(key) is .Some(slot) {
+        if now >= slot.last_sent_ns && now - slot.last_sent_ns >= interval_ns {
+            let _ = h.broadcast(room, payload)
+            h.coalesced.insert(move key, CoalescedSlot {
+                room: room.clone(),
+                topic: topic.clone(),
+                interval_ns,
+                last_sent_ns: now,
+                pending: .None,
+            })
+            return true
+        }
+        let owned: Vec<u8> = []
+        for b in payload { owned.push(b) }
+        h.coalesced_updates += 1
+        h.coalesced.insert(move key, CoalescedSlot {
+            pending: .Some(move owned),
+            ..slot
+        })
+        return false
+    }
+    let _ = h.broadcast(room, payload)
+    h.coalesced.insert(move key, CoalescedSlot {
+        room: room.clone(),
+        topic: topic.clone(),
+        interval_ns,
+        last_sent_ns: now,
+        pending: .None,
+    })
+    true
+}
+
+pub fn Hub.flush_coalesced(mut h: Hub) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let flushed: u64 = 0u64
+    let keys = h.coalesced.keys()
+    for key in keys {
+        let .Some(slot) = h.coalesced.remove(key) else { continue }
+        if slot.pending is .Some(payload) && now >= slot.last_sent_ns && now - slot.last_sent_ns >= slot.interval_ns {
+            let _ = h.broadcast(slot.room, payload)
+            flushed += 1
+            h.coalesced.insert(key.clone(), CoalescedSlot {
+                room: slot.room,
+                topic: slot.topic,
+                interval_ns: slot.interval_ns,
+                last_sent_ns: now,
+                pending: .None,
+            })
+        } else {
+            h.coalesced.insert(key.clone(), move slot)
+        }
+    }
+    flushed
+}
+
+pub fn Hub.drain_client(mut h: Hub, client_id: str) -> Vec<Vec<u8>> {
+    let .Some(client) = h.clients.remove(client_id) else { return [] }
+    let out = std.mem.take(mut client.queue)
+    h.clients.insert(client_id.clone(), move client)
+    out
+}
+
+pub fn Hub.stats(h: Hub) -> Stats {
+    let rooms = Set.new<str>()
+    for c in h.clients.values() {
+        if !c.room.is_empty() {
+            let _ = rooms.insert(c.room.clone())
+        }
+    }
+    Stats {
+        clients: h.clients.len(),
+        rooms: rooms.len(),
+        messages_out: h.messages_out,
+        dropped_frames: h.dropped_frames,
+        coalesced_updates: h.coalesced_updates,
+    }
+}

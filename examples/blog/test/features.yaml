@@ -1,0 +1,32 @@
+features:
+  - name: home
+    routes: [GET /]
+    role: public
+    cacheable: true
+    visit:
+      - path: /
+        selector: h1
+  - name: posts
+    routes: [GET /posts, POST /posts, "GET /posts/{id}", "DELETE /posts/{id}"]
+    role: public
+    visit:
+      - path: /posts
+        selector: ul#posts
+  - name: new_post
+    routes: [GET /posts/new]
+    role: signed-in
+    visit:
+      - path: /posts/new
+        selector: form
+  - name: auth
+    routes: [POST /signup, POST /login, POST /logout]
+    role: public
+  - name: assets
+    routes: ["GET /assets/{file}", GET /live]
+    role: public
+  - name: dev_tools
+    routes: [GET /dev/inbox, GET /routes.json]
+    role: public
+    visit:
+      - path: /dev/inbox
+        selector: h1

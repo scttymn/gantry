@@ -1,0 +1,727 @@
+namespace gantry_cli
+
+pub struct FieldSpec {
+    pub name: str
+    pub kind: str
+    pub required: bool
+}
+
+pub fn parse_field_specs(args: [str]) -> Vec<FieldSpec> {
+    let out: Vec<FieldSpec> = []
+    for raw in args {
+        let parts = raw.split(":")
+        if parts.is_empty() || parts[0].trim().is_empty() {
+            continue
+        }
+        let name = parts[0].trim()
+        let kind = if parts.len() >= 2 && !parts[1].trim().is_empty() {
+            std.text.ascii_lower_str(parts[1].trim())
+        } else {
+            "string"
+        }
+        let required = parts.len() >= 3 && std.text.ascii_lower_str(parts[2].trim()) == "required"
+        out.push(FieldSpec { name, kind, required })
+    }
+    out
+}
+
+priv fn sql_col_type(kind: str) -> str {
+    match kind {
+        "int" | "integer" | "position" => "INTEGER",
+        "bool" | "boolean" => "INTEGER",
+        "datetime" => "BIGINT",
+        _ => "TEXT",
+    }
+}
+
+priv fn blood_field_type(kind: str) -> str {
+    match kind {
+        "int" | "integer" | "position" => "i64",
+        "bool" | "boolean" => "bool",
+        "datetime" => "i64",
+        _ => "str",
+    }
+}
+
+pub fn generate_secret() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(32u64)?
+    std.enc.hex_str(raw)
+}
+
+pub fn migration_timestamp() -> str needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    let dt = std.time.utc(ts)
+    let y = dt.date.year
+    let m = dt.date.month.to_u64()
+    let d = dt.date.day.to_u64()
+    let hh = dt.time.hour.to_u64()
+    let mm = dt.time.minute.to_u64()
+    let ss = dt.time.second.to_u64()
+    "${pad4(y)}${pad2(m)}${pad2(d)}${pad2(hh)}${pad2(mm)}${pad2(ss)}"
+}
+
+priv fn pad2(v: u64) -> str {
+    if v < 10u64 { "0$v" } else { "$v" }
+}
+
+priv fn pad4(v: i32) -> str {
+    let n = if v < 0 { 0u64 } else { v.to_u64() }
+    if n < 10u64 { "000$n" } else if n < 100u64 { "00$n" } else if n < 1000u64 { "0$n" } else { "$n" }
+}
+
+pub const HOUSTON_RELEASE: str = "v0.5.12"
+
+pub const HOUSTON_SHA256SUMS: str = """
+720b45e97400d990396099e09965f4e75cbd0400bf60562fd55e07b52d5347e1  houston-darwin-amd64
+8f1e45483c8019ca96dde0f7776ac1c054be944b24539a2d03d61fbe65e536c1  houston-darwin-arm64
+0eda095369ab8877bcaeee89e29e7fa3c463bd96ba986d834e8e64e28890c451  houston-linux-amd64
+713170c14e9c571db9d83d24d816a25cb520d16d022316142a2ec2573c05f18a  houston-linux-arm64
+"""
+
+pub fn binstub_script() -> str {
+    r#"#!/bin/sh
+set -eu
+
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$root"
+cache=$root/.gantry/bin
+export PATH="$HOME/.blood/bin:$PATH"
+
+houston_version="v0.5.12"
+houston_base=${HOUSTON_RELEASE_BASE:-https://github.com/scttymn/houston/releases/download}
+
+die() {
+  printf '%s\n' "bin/gantry: $*" >&2
+  exit 1
+}
+
+os=$(uname -s | tr '[:upper:]' '[:lower:]')
+case $(uname -m) in
+  x86_64 | amd64) arch=amd64 ;;
+  arm64 | aarch64) arch=arm64 ;;
+  *) arch=$(uname -m) ;;
+esac
+case $os in
+  darwin | linux) ;;
+  *) die "$os isn't a supported system" ;;
+esac
+case $arch in
+  amd64 | arm64) ;;
+  *) die "$arch isn't a supported architecture" ;;
+esac
+
+file_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{print $1}'
+  else
+    return 1
+  fi
+}
+
+sums_entry() {
+  awk -v want="$1" '
+    NF >= 2 {
+      f = $2
+      sub(/^\*/, "", f)
+      if (f == want && $1 ~ /^[0-9a-fA-F]{64}$/) { print tolower($1); found = 1; exit 0 }
+    }
+    END { if (!found) exit 1 }
+  '
+}
+
+if [ -n "${GANTRY_BIN:-}" ]; then
+  [ -x "$GANTRY_BIN" ] || die "GANTRY_BIN ($GANTRY_BIN) isn't executable"
+elif [ -x "$cache/gantry" ]; then
+  GANTRY_BIN="$cache/gantry"
+elif [ -x "$root/../../bin/gantry" ]; then
+  GANTRY_BIN="$root/../../bin/gantry"
+elif [ -x "$root/../bin/gantry" ]; then
+  GANTRY_BIN="$root/../bin/gantry"
+elif command -v gantry >/dev/null 2>&1; then
+  GANTRY_BIN=$(command -v gantry)
+else
+  die "no gantry binary found (build it with: blood build gantry_cli.main -o bin/gantry)"
+fi
+
+if named=$("$GANTRY_BIN" houston-release 2>/dev/null) && printf '%s\n' "$named" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+  houston_version=$named
+  houston_pins=$("$GANTRY_BIN" houston-release --sha256 2>/dev/null) || houston_pins=""
+else
+  houston_pins=""
+fi
+
+if [ -n "${HOUSTON_BIN:-}" ]; then
+  [ -x "$HOUSTON_BIN" ] || die "HOUSTON_BIN ($HOUSTON_BIN) isn't executable"
+  mkdir -p "$cache"
+  ln -sfn "$HOUSTON_BIN" "$cache/houston"
+elif ! command -v houston >/dev/null 2>&1; then
+  remote="houston-$os-$arch"
+  kept="houston-$houston_version-$os-$arch"
+  dest="$cache/$kept"
+  mkdir -p "$cache"
+  if [ ! -x "$dest" ]; then
+    command -v curl >/dev/null 2>&1 || die "curl is required to fetch houston $houston_version"
+    partial="$cache/.$kept.$$"
+    printf '%s\n' "bin/gantry: fetching houston $houston_version ($os/$arch)..." >&2
+    curl -fsSL --proto =https --retry 3 --retry-delay 1 -o "$partial" "$houston_base/$houston_version/$remote" || { rm -f "$partial"; die "could not download houston $houston_version"; }
+    if [ -n "$houston_pins" ]; then
+      want=$(printf '%s\n' "$houston_pins" | sums_entry "$remote") || { rm -f "$partial"; die "no pinned checksum for $remote"; }
+      got=$(file_sha256 "$partial") || { rm -f "$partial"; die "could not hash $remote"; }
+      [ "$got" = "$want" ] || { rm -f "$partial"; die "$remote from $houston_version failed its checksum"; }
+    fi
+    chmod 755 "$partial"
+    mv -f "$partial" "$dest"
+  fi
+  ln -sfn "$kept" "$cache/houston"
+fi
+
+export PATH="$cache:$PATH"
+exec "$GANTRY_BIN" "$@"
+"#
+}
+
+pub fn pre_push_hook() -> str {
+    r#"#!/bin/sh
+set -eu
+bin/gantry check --strict </dev/null
+bin/gantry test </dev/null
+"#
+}
+
+pub fn dockerfile_template(name: str, postgres: bool) -> str {
+    let db_pkg = if postgres { "postgresql-client" } else { "sqlite3" }
+    """
+FROM debian:trixie-slim AS toolchain
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git clang $db_pkg libwebp-dev libavif-dev libsodium-dev libcrypt-dev libcurl4-openssl-dev libssl-dev && rm -rf /var/lib/apt/lists/*
+RUN curl -fsSL https://blood-lang.org/install.sh | sh
+ENV PATH="/root/.blood/bin:/usr/local/bin:/usr/bin:/bin"
+WORKDIR /app
+
+FROM toolchain AS dev
+ENV GANTRY_ENV=development ADDR=0.0.0.0:8080 DATA_DIR=/data BLOOD_DB=/tmp/blood-store
+CMD ["bin/gantry", "watch", "--addr", "0.0.0.0:8080"]
+
+FROM toolchain AS test
+ENV GANTRY_ENV=test BLOOD_DB=/tmp/blood-store
+COPY . .
+CMD ["sh", "-c", "blood check && blood test"]
+
+FROM toolchain AS build
+ENV BLOOD_DB=/tmp/blood-store
+COPY . .
+RUN blood build $name.main -o /out/app && mkdir -p /out/data
+
+FROM debian:trixie-slim AS production
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libwebp7 libavif16 libsodium23 libcrypt1 libcurl4t64 libssl3t64 && rm -rf /var/lib/apt/lists/*
+COPY --from=build /out/app /app
+COPY --from=build /out/data /data
+ENV GANTRY_ENV=production ADDR=0.0.0.0:8080 DATA_DIR=/data
+EXPOSE 8080
+ENTRYPOINT ["/app"]
+"""
+}
+
+pub fn compose_template(name: str, postgres: bool) -> str {
+    let db_env = if postgres {
+        "      DATABASE_URL: postgres://postgres:$${POSTGRES_PASSWORD}@$${DB_HOST:-db}:5432/$name?sslmode=disable\n"
+    } else {
+        "      DATABASE_PATH: /data/$name.sqlite3\n"
+    }
+    let db_dep = if postgres { "    depends_on: [db]\n" } else { "" }
+    let db_svc = if postgres {
+        """
+
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_PASSWORD: $${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: $name
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+"""
+    } else {
+        ""
+    }
+    let pg_vol = if postgres { "  pgdata:\n" } else { "" }
+    """
+name: $name
+
+services:
+  app:
+    build: { context: ., target: dev }
+    expose: ["8080"]
+    environment:
+      GANTRY_ENV: development
+      GANTRY_DEV_WARNINGS: $${GANTRY_DEV_WARNINGS:-true}
+      GANTRY_DEV_RELOAD: $${GANTRY_DEV_RELOAD:-true}
+      SECRET_KEY: $${SECRET_KEY:-}
+      SITE_URL: $${SITE_URL:-}
+$db_env$db_dep    volumes:
+      - .:/app
+      - data:/data
+$db_svc
+volumes:
+  data:
+$pg_vol
+x-houston:
+  health: /up
+  app_port: 8080
+  commands:
+    test: sh -c "blood check && blood test"
+    console: { dev: bin/gantry db status, server: /app --db status }
+"""
+}
+
+pub fn error_page_html(status: u16, title: str, detail: str) -> str {
+    """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>$status $title</title>
+  <style>body{font-family:system-ui,sans-serif;max-width:36rem;margin:5rem auto;padding:0 1.25rem;color:#111;line-height:1.6}h1{font-size:2rem;margin:0 0 .5rem}p{color:#555}</style>
+</head>
+<body>
+  <h1>$status $title</h1>
+  <p>$detail</p>
+</body>
+</html>
+"""
+}
+
+pub fn generate_error_pages(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(root, "assets/public")
+    std.sys.Fs.make_dir_all(dir)?
+    let pages: Vec<(u16, str, str)> = [
+        (400u16, "Bad Request", "The request could not be understood."),
+        (404u16, "Not Found", "The page you were looking for does not exist."),
+        (422u16, "Unprocessable Entity", "The change you wanted was rejected."),
+        (500u16, "Internal Server Error", "Something went wrong on our side."),
+    ]
+    let written: Vec<str> = []
+    for p in pages {
+        let rel = "assets/public/${p.0}.html"
+        std.sys.write_text(std.path.join(root, rel), error_page_html(p.0, p.1, p.2))?
+        written.push(move rel)
+    }
+    written
+}
+
+pub fn scaffold_app(
+    name: str,
+    base_dir: str,
+    postgres: bool = false,
+    gantry_path: str = "../gantry",
+) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let root = std.path.join(base_dir, name)
+    std.sys.Fs.make_dir_all(std.path.join(root, "src"))?
+    std.sys.Fs.make_dir_all(std.path.join(root, "migrations"))?
+    std.sys.Fs.make_dir_all(std.path.join(root, "test"))?
+    std.sys.Fs.make_dir_all(std.path.join(root, "assets/css"))?
+    std.sys.Fs.make_dir_all(std.path.join(root, "bin"))?
+    std.sys.Fs.make_dir_all(std.path.join(root, ".githooks"))?
+
+    let pg_dep = if postgres {
+        "        Dep { name: \"sql.pg\", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }\n"
+    } else {
+        ""
+    }
+    let manifest = """
+Package {
+    name: "$name"
+    entry: "$name.main"
+    deps: [
+        Dep { name: "gantry", source: .Path { path: "$gantry_path" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "html", source: .Blood }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+$pg_dep    ]
+}
+"""
+    std.sys.write_text(std.path.join(root, "package.blood"), manifest)?
+    std.sys.write_text(std.path.join(root, "bin/gantry"), binstub_script())?
+    std.sys.write_text(std.path.join(root, ".githooks/pre-push"), pre_push_hook())?
+    std.sys.write_text(std.path.join(root, "Dockerfile"), dockerfile_template(name, postgres))?
+    std.sys.write_text(std.path.join(root, "compose.yml"), compose_template(name, postgres))?
+    std.sys.write_text(std.path.join(root, ".gitignore"), ".env\n.gantry/\n*.sqlite3*\nbin/$name\n")?
+    std.sys.write_text(std.path.join(root, ".dockerignore"), ".git\n.env\n.gantry\n*.sqlite3*\n")?
+    std.sys.write_text(std.path.join(root, ".gantry-check.json"), "{\"exceptions\":[]}\n")?
+
+    let secret = try { generate_secret()? } catch { std.os.Errno { .. } => "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" }
+    std.sys.write_text(std.path.join(root, ".env"), "SECRET_KEY=$secret\n")?
+
+    let config_src = """
+namespace $name
+
+pub struct Config {
+    pub env: str
+    pub addr: str
+    pub database_path: str
+    pub secret_key: str
+    pub site_url: str
+    pub dev_reload: bool
+    pub dev_warnings: bool
+}
+
+pub fn Config.from_env() -> Config needs { std.sys.Env } {
+    let env = std.sys.Env.var("GANTRY_ENV") ?? "production"
+    let is_dev = env == "development"
+    Config {
+        env,
+        addr: std.sys.Env.var("ADDR") ?? "0.0.0.0:8080",
+        database_path: std.sys.Env.var("DATABASE_PATH") ?? "$name.sqlite3",
+        secret_key: std.sys.Env.var("SECRET_KEY") ?? "",
+        site_url: std.sys.Env.var("SITE_URL") ?? "",
+        dev_reload: is_dev && (std.sys.Env.var("GANTRY_DEV_RELOAD") ?? "true") != "false",
+        dev_warnings: is_dev && (std.sys.Env.var("GANTRY_DEV_WARNINGS") ?? "true") != "false",
+    }
+}
+
+pub fn Config.is_development(c: Config) -> bool {
+    c.env == "development"
+}
+"""
+    std.sys.write_text(std.path.join(root, "src/config.blood"), config_src)?
+
+    let main_src = """
+namespace $name
+
+pub const ROUTE_HOME: u32 = 1u32
+pub const ROUTE_ASSET: u32 = 2u32
+
+pub struct App {
+    pub router: gantry.web.Router
+    pub assets: gantry.assets.Assets
+    pub site: gantry.meta.Site
+}
+
+pub fn build_app(cfg: Config) -> App needs { std.sys.Random, std.sys.Fs } {
+    let assets = gantry.assets.Assets.new("/assets/")
+    assets.register_text("site.css", "body{font-family:system-ui,sans-serif;max-width:44rem;margin:2rem auto;padding:0 1rem;line-height:1.6}")
+    let css_hash = assets.csp_hash("site.css") ?? ""
+    let rt = gantry.web.Router.new()
+    rt.security = gantry.web.Security { csp: gantry.web.content_security_policy("", css_hash) }
+    if cfg.is_development() {
+        rt.dev_timing = true
+        if cfg.dev_reload {
+            rt.dev_reload = .Some(gantry.web.ReloadState.new())
+        }
+        if cfg.dev_warnings {
+            rt.dev_panel_html = gantry.devcheck.panel_html(gantry.devcheck.check_dir("."))
+        }
+    }
+    rt.cached_get("/", ROUTE_HOME)
+    rt.get("/assets/{file}", ROUTE_ASSET)
+    App { router: move rt, assets: move assets, site: gantry.meta.Site { name: "$name", url: cfg.site_url.clone() } }
+}
+
+pub fn handle_request(app: App, move req: http.Request, peer_ip: str, mut cache: gantry.web.PageCache) -> http.Response needs { std.sys.Clock, gantry.native.Native } {
+    app.router.dispatch(move req, peer_ip, .Some(1), mut cache) { id, mut ctx =>
+        match id {
+            ROUTE_HOME => {
+                let meta_tags = gantry.meta.tags(app.site, gantry.meta.Page { title: "$name", path: "/" })
+                let style = app.assets.style_tag("site.css")
+                let doc = html.build { mut b =>
+                    b.doctype()
+                    b.open("html", [("lang", "en")])
+                    b.open("head", [])
+                    b.element("title", [], "$name")
+                    b.html(meta_tags)
+                    b.html(style)
+                    b.close("head")
+                    b.open("body", [])
+                    b.element("h1", [], "Welcome to $name")
+                    b.close("body")
+                    b.close("html")
+                }
+                .Ok(ctx.html(200u16, move doc))
+            }
+            ROUTE_ASSET => {
+                match app.assets.serve(ctx.req, ctx.path) {
+                    .Some(r) => .Ok(r),
+                    .None => .Err(gantry.web.Error.NotFound),
+                }
+            }
+            _ => .Err(gantry.web.Error.NotFound),
+        }
+    }
+}
+
+priv fn new_cache_lock() -> std.sync.Mutex<gantry.web.PageCache> {
+    std.sync.Mutex.new(gantry.web.PageCache.new())
+}
+
+priv fn drop_cache_lock(move m: std.sync.Mutex<gantry.web.PageCache>) {
+    let _ = std.sync.Mutex.into_inner(move m)
+}
+
+priv layer AppServer(app: App): http.App needs { std.sys.Clock, gantry.native.Native } {
+    let cache_lock: std.sync.Mutex<gantry.web.PageCache> = new_cache_lock()
+    defer drop_cache_lock(move cache_lock)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        app.router.register_http_routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let rx_copy = std.bytes.Bytes.new()
+        rx_copy.push_bytes(req.rx.view_of())
+        let owned = http.Request.from_wire(req.wire(), move rx_copy)
+        cache_lock.with { mut cache =>
+            handle_request(app, move owned, "127.0.0.1", mut cache)
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, gantry.native.Live } {
+        let cfg = Config.from_env()
+        let app = build_app(cfg)
+        let args = std.os.args()
+        if !args.is_empty() && args[0] == "--routes" {
+            let ok = try { std.sys.Stdio.write_out("$${app.router.routes_json()}\n")?; true } catch { std.sys.IoError { .. } => false }
+            return if ok { 0u8 } else { 1u8 }
+        }
+        let _ = try { std.sys.Stdio.write_out("$name listening on $${cfg.addr} (env=$${cfg.env})\n")?; true } catch { std.sys.IoError { .. } => false }
+        provide { AppServer(app) } {
+            try {
+                gantry.web.serve_addr(cfg.addr)?
+                0u8
+            } catch {
+                _ => 1u8,
+            }
+        }
+    }
+}
+"""
+    std.sys.write_text(std.path.join(root, "src/main.blood"), main_src)?
+
+    let tests_src = """
+namespace $name
+
+test "home page renders and routes match features" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, gantry.native.Live } {
+        let cfg = Config {
+            env: "test",
+            addr: "127.0.0.1:8080",
+            database_path: ":memory:",
+            secret_key: "0123456789abcdef0123456789abcdef",
+            site_url: "https://example.com",
+            dev_reload: false,
+            dev_warnings: false,
+        }
+        let app = build_app(cfg)
+        let cache = gantry.web.PageCache.new()
+        let resp = handle_request(app, gantry.web.test_request("GET", "/")?, "127.0.0.1", mut cache)
+        assert resp.status == 200u16
+        assert std.text.from_utf8_slice(resp.body.as_bytes())?.contains("Welcome to $name")
+    }
+}
+"""
+    std.sys.write_text(std.path.join(root, "src/main_tests.blood"), tests_src)?
+    std.sys.write_text(std.path.join(root, "migrations/00001_initial.sql"), "-- migrate:up\nSELECT 1;\n\n-- migrate:down\nSELECT 1;\n")?
+    std.sys.write_text(std.path.join(root, "assets/css/site.css"), "body{font-family:system-ui,sans-serif;max-width:44rem;margin:2rem auto;padding:0 1rem}\n")?
+    std.sys.write_text(std.path.join(root, "test/features.yaml"), """
+features:
+  - name: home
+    routes: [GET /, "GET /assets/{file}"]
+    role: public
+    cacheable: true
+    visit:
+      - path: /
+        selector: h1
+""")?
+    let _ = generate_error_pages(root)?
+    std.sys.write_text(std.path.join(root, "README.md"), "# $name\n\nRun locally:\n\n```sh\nbin/gantry dev\nbin/gantry check --strict\nbin/gantry test\n```\n")?
+    root
+}
+
+pub fn generate_migration(root: str, name: str, field_args: [str]) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let dir = std.path.join(root, "migrations")
+    std.sys.Fs.make_dir_all(dir)?
+    let ts = migration_timestamp()
+    let rel = "migrations/${ts}_$name.sql"
+    let fields = parse_field_specs(field_args)
+    let up = std.bytes.Bytes.new()
+    let down = std.bytes.Bytes.new()
+
+    if name.starts_with("create_") && name.len() > 7 {
+        let table = name[7..name.len()].clone()
+        up.push_str("CREATE TABLE $table (\n    id INTEGER PRIMARY KEY AUTOINCREMENT,\n")
+        for f in fields {
+            let not_null = if f.required { " NOT NULL" } else { "" }
+            up.push_str("    ${f.name} ${sql_col_type(f.kind)}$not_null,\n")
+        }
+        up.push_str("    lock_version INTEGER NOT NULL DEFAULT 0,\n    created_at BIGINT NOT NULL,\n    updated_at BIGINT NOT NULL\n);\n")
+        down.push_str("DROP TABLE $table;\n")
+    } else if name.starts_with("add_") && name.contains("_to_") {
+        let idx: Option<u64> = try { .Some(name.find("_to_")?) } catch { NotFound { .. } => .None }
+        let table = if idx is .Some(i) { name[(i + 4)..name.len()].clone() } else { "items" }
+        for f in fields {
+            let not_null = if f.required { " NOT NULL DEFAULT ''" } else { "" }
+            up.push_str("ALTER TABLE $table ADD COLUMN ${f.name} ${sql_col_type(f.kind)}$not_null;\n")
+            down.push_str("ALTER TABLE $table DROP COLUMN ${f.name};\n")
+        }
+    } else {
+        up.push_str("SELECT 1;\n")
+        down.push_str("SELECT 1;\n")
+    }
+    let up_s = up.to_str() ?? ""
+    let down_s = down.to_str() ?? ""
+    let content = "-- migrate:up\n$up_s\n-- migrate:down\n$down_s"
+    std.sys.write_text(std.path.join(root, rel), content)?
+    rel
+}
+
+pub fn generate_resource(root: str, raw_table: str, field_args: [str]) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let table = if raw_table.contains("/") {
+        let parts = raw_table.split("/")
+        parts[parts.len() - 1].clone()
+    } else {
+        raw_table.clone()
+    }
+    let singular = gantry.text.singularize(table)
+    let fields = parse_field_specs(field_args)
+    let written: Vec<str> = []
+
+    let mig_rel = generate_migration(root, "create_$table", field_args)?
+    written.push(move mig_rel)
+
+    std.sys.Fs.make_dir_all(std.path.join(root, "src"))?
+    let model_fields = std.bytes.Bytes.new()
+    for f in fields {
+        model_fields.push_str("    pub ${f.name}: ${blood_field_type(f.kind)}\n")
+    }
+    let mf = model_fields.to_str() ?? ""
+    let model_rel = "src/${table}_resource.blood"
+    let model_src = """
+namespace app.$table
+
+@derive(Eq, Show, std.Json)
+pub struct Record {
+    pub id: i64
+$mf    pub lock_version: i64
+}
+
+pub fn render_list(items: [Record]) -> html.Html {
+    let label = gantry.text.count(items.len().to_i64(), "$singular")
+    html.build { mut b =>
+        b.element("h1", [], "$table")
+        b.element("p", [], label)
+        b.open("ul", [("id", "$table")])
+        for item in items {
+            b.element("li", [("id", "${singular}_$${item.id}")], "#$${item.id}")
+        }
+        b.close("ul")
+    }
+}
+"""
+    std.sys.write_text(std.path.join(root, model_rel), model_src)?
+    written.push(move model_rel)
+    written
+}
+
+pub fn generate_auth(root: str, email_code: bool, signup: bool, social: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let written: Vec<str> = []
+    let dir = std.path.join(root, "migrations")
+    std.sys.Fs.make_dir_all(dir)?
+    let ts = migration_timestamp()
+    let mig_rel = "migrations/${ts}_create_auth.sql"
+    let migs = gantry.auth.migrations()
+    std.sys.write_text(std.path.join(root, mig_rel), migs[0].sql)?
+    written.push(move mig_rel)
+
+    std.sys.Fs.make_dir_all(std.path.join(root, "src"))?
+    let rel = "src/auth_config.blood"
+    let mode = if email_code { "email_code" } else { "password" }
+    let src = """
+namespace app.auth_config
+
+pub const AUTH_MODE: str = "$mode"
+pub const ALLOW_SIGNUP: bool = $signup
+pub const SOCIAL_ENABLED: bool = $social
+"""
+    std.sys.write_text(std.path.join(root, rel), src)?
+    written.push(move rel)
+    written
+}
+
+pub fn generate_storage(root: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let dir = std.path.join(root, "migrations")
+    std.sys.Fs.make_dir_all(dir)?
+    let ts = migration_timestamp()
+    let mig_rel = "migrations/${ts}_create_active_storage.sql"
+    let migs = gantry.storage.migrations()
+    std.sys.write_text(std.path.join(root, mig_rel), migs[0].sql)?
+    [mig_rel]
+}
+
+pub fn generate_api_tokens(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(root, "src"))?
+    let rel = "src/api_tokens.blood"
+    let src = """
+namespace app.api_tokens
+
+pub fn require_bearer(ctx: gantry.web.Context) -> gantry.auth.User needs { sql.Db, std.sys.Clock } fails { gantry.web.Error } {
+    let .Some(tok) = gantry.web.bearer_token(ctx.req) else {
+        fail gantry.web.Error.Unauthorized
+    }
+    let found = try {
+        gantry.auth.authenticate_api_token(tok)?
+    } catch {
+        _ => fail gantry.web.Error.Unauthorized,
+    }
+    let .Some(pair) = found else {
+        fail gantry.web.Error.Unauthorized
+    }
+    pair.0
+}
+"""
+    std.sys.write_text(std.path.join(root, rel), src)?
+    [rel]
+}
+
+pub fn generate_features_from_routes(root: str, routes: [gantry.web.RouteInfo]) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(root, "test/features.yaml")
+    let existing = try {
+        gantry.testkit.load_features(path)?
+    } catch {
+        _ => [],
+    }
+    let unmapped = gantry.testkit.unmapped_routes(routes, existing)
+    if unmapped.is_empty() {
+        return "all routes are already covered in test/features.yaml"
+    }
+    let base = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } | Malformed { .. } => "features:\n",
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str(base)
+    if !base.ends_with("\n") {
+        b.push_byte('\n')
+    }
+    for u in unmapped {
+        let slug = std.text.ascii_lower_str(u.replace(" ", "_").replace("/", "_").replace("{", "").replace("}", ""))
+        b.push_str("  - name: route_$slug\n    routes: [\"$u\"]\n    role: public\n")
+    }
+    std.sys.Fs.make_dir_all(std.path.join(root, "test"))?
+    std.sys.write_text(path, b.to_str() ?? base)?
+    "added ${unmapped.len()} unmapped route(s) to test/features.yaml"
+}
+
+pub fn install_hooks(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(root, ".githooks")
+    std.sys.Fs.make_dir_all(dir)?
+    let hook_path = std.path.join(dir, "pre-push")
+    let exists = std.sys.Fs.exists(hook_path)?
+    if !exists {
+        std.sys.write_text(hook_path, pre_push_hook())?
+    }
+    hook_path
+}

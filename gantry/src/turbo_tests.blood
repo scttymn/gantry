@@ -1,0 +1,19 @@
+namespace gantry.turbo
+
+test "turbo actions render valid turbo-stream elements" {
+    let item = html.build { mut b =>
+        b.element("li", [("id", "post_1")], "Hello <Turbo>")
+    }
+    let a1 = append("posts", move item)
+    let a2 = remove("empty_state")
+    let a3 = refresh("req-123")
+
+    let rendered = stream_html([a1, a2, a3]).into_str()
+    assert rendered.contains("<turbo-stream action=\"append\" target=\"posts\"><template><li id=\"post_1\">Hello &lt;Turbo&gt;</li></template></turbo-stream>")
+    assert rendered.contains("<turbo-stream action=\"remove\" target=\"empty_state\"></turbo-stream>")
+    assert rendered.contains("<turbo-stream action=\"refresh\" request-id=\"req-123\"></turbo-stream>")
+
+    let resp = stream_response([remove("notice")])
+    assert resp.status == 200u16
+    assert resp.content_type == "text/vnd.turbo-stream.html; charset=utf-8"
+}

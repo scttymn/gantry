@@ -1,0 +1,355 @@
+namespace blog
+
+priv fn extract_cookie_pair(resp: http.Response, name: str) -> str {
+    let prefix = "$name="
+    for line in resp.headers.lines() {
+        let lower = std.text.ascii_lower_str(line)
+        if lower.starts_with("set-cookie:") {
+            let val = line[11..line.len()].trim().clone()
+            if val.starts_with(prefix) {
+                let semi: Option<u64> = try { .Some(val.find(";")?) } catch { NotFound { .. } => .None }
+                return if semi is .Some(i) { val[0..i].clone() } else { val }
+            }
+        }
+    }
+    ""
+}
+
+test "blog end-to-end: signup, cached home, create post, turbo stream, jobs, dev inbox, delete" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory, gantry.mail.Mailer.DbInbox, http.SseHub.None, gantry.native.Live } {
+        migrate_all()?
+        let app = build_app("0123456789abcdef0123456789abcdef", true, true, true)?
+        let cache = gantry.web.PageCache.new()
+
+        let home1 = handle_request(app, gantry.web.test_request("GET", "/")?, "127.0.0.1", mut cache)
+        assert home1.status == 200u16
+        let home1_body = std.text.from_utf8_slice(home1.body.as_bytes())?
+        assert home1_body.contains("0 posts")
+        assert home1_body.contains("/_gantry/reload.js")
+        assert home1.header("ETag").is_some()
+        assert home1.header("Content-Security-Policy").is_some()
+        assert home1.header("Server-Timing").is_some()
+
+        let reload_ev = handle_request(app, gantry.web.test_request("GET", "/_gantry/reload")?, "127.0.0.1", mut cache)
+        assert reload_ev.status == 200u16
+        assert reload_ev.content_type == "text/event-stream"
+
+        let reload_js = handle_request(app, gantry.web.test_request("GET", "/_gantry/reload.js")?, "127.0.0.1", mut cache)
+        assert reload_js.status == 200u16
+        assert reload_js.content_type.contains("text/javascript")
+
+        let unauth_req = gantry.web.test_request(
+            "POST",
+            "/posts",
+            [("Content-Type", "application/x-www-form-urlencoded")],
+            "title=Nope&body=No",
+        )?
+        let unauth = handle_request(app, move unauth_req, "127.0.0.1", mut cache)
+        assert unauth.status == 401u16
+
+        let signup_req = gantry.web.test_request(
+            "POST",
+            "/signup",
+            [("Content-Type", "application/x-www-form-urlencoded")],
+            "email=scott@example.com&password=correct-horse-battery-staple&password_confirmation=correct-horse-battery-staple",
+        )?
+        let signup_resp = handle_request(app, move signup_req, "127.0.0.1", mut cache)
+        assert signup_resp.status == 303u16
+        let session_cookie = extract_cookie_pair(signup_resp, "session")
+        assert session_cookie.starts_with("session=ses_")
+
+        let create_req = gantry.web.test_request(
+            "POST",
+            "/posts",
+            [
+                ("Content-Type", "application/x-www-form-urlencoded"),
+                ("Cookie", session_cookie.clone()),
+                ("Accept", gantry.turbo.CONTENT_TYPE),
+            ],
+            "title=Hello+Blood&body=Zero+GC+web+framework",
+        )?
+        let create_resp = handle_request(app, move create_req, "127.0.0.1", mut cache)
+        assert create_resp.status == 200u16
+        assert create_resp.content_type.contains(gantry.turbo.CONTENT_TYPE)
+        let stream_body = std.text.from_utf8_slice(create_resp.body.as_bytes())?
+        assert stream_body.contains("action=\"prepend\"")
+        assert stream_body.contains("Hello Blood")
+
+        let home2 = handle_request(app, gantry.web.test_request("GET", "/")?, "127.0.0.1", mut cache)
+        assert home2.status == 200u16
+        let home2_body = std.text.from_utf8_slice(home2.body.as_bytes())?
+        assert home2_body.contains("1 post")
+        assert home2_body.contains("Hello Blood")
+        assert home2.header("ETag") != home1.header("ETag")
+
+        assert process_next_job("worker-1")?
+        let inbox_resp = handle_request(app, gantry.web.test_request("GET", "/dev/inbox")?, "127.0.0.1", mut cache)
+        assert inbox_resp.status == 200u16
+        let inbox_body = std.text.from_utf8_slice(inbox_resp.body.as_bytes())?
+        assert inbox_body.contains("Published: Hello Blood")
+
+        let css_path = app.assets.path("site.css") ?? ""
+        let css_resp = handle_request(app, gantry.web.test_request("GET", css_path)?, "127.0.0.1", mut cache)
+        assert css_resp.status == 200u16
+        assert (css_resp.header("Cache-Control") ?? "").contains("immutable")
+
+        let del_req = gantry.web.test_request(
+            "POST",
+            "/posts/1",
+            [
+                ("Content-Type", "application/x-www-form-urlencoded"),
+                ("Cookie", session_cookie),
+            ],
+            "_method=DELETE",
+        )?
+        let del_resp = handle_request(app, move del_req, "127.0.0.1", mut cache)
+        assert del_resp.status == 303u16
+        assert del_resp.header("Location") == .Some("/posts")
+
+        let home3 = handle_request(app, gantry.web.test_request("GET", "/")?, "127.0.0.1", mut cache)
+        assert std.text.from_utf8_slice(home3.body.as_bytes())?.contains("0 posts")
+    }
+}
+
+test "blog features.yaml verification and migrations up-down-up" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, sql.sqlite.Memory, gantry.mail.Mailer.DbInbox, http.SseHub.None, gantry.native.Live } {
+        gantry.testkit.test_migrations(post_migrations(), "app_migrations")?
+        migrate_all()?
+        let app = build_app("0123456789abcdef0123456789abcdef", true, false, false)?
+        let cache = gantry.web.PageCache.new()
+
+        let user = gantry.auth.create_user("tester@example.com", "correct-horse-battery-staple", "correct-horse-battery-staple", app.hash_cfg)?
+        let (_, session_tok) = gantry.auth.create_session(user.id)?
+
+        let features_yaml = """
+features:
+  - name: home
+    routes: [GET /]
+    role: public
+    cacheable: true
+    visit:
+      - path: /
+        selector: h1
+  - name: posts
+    routes: [GET /posts, POST /posts, "GET /posts/{id}", "DELETE /posts/{id}"]
+    role: public
+    visit:
+      - path: /posts
+        selector: ul#posts
+  - name: new_post
+    routes: [GET /posts/new]
+    role: signed-in
+    visit:
+      - path: /posts/new
+        selector: form
+  - name: auth
+    routes: [POST /signup, POST /login, POST /logout]
+    role: public
+  - name: assets
+    routes: ["GET /assets/{file}", GET /live]
+    role: public
+  - name: dev_tools
+    routes: [GET /dev/inbox, GET /routes.json]
+    role: public
+    visit:
+      - path: /dev/inbox
+        selector: h1
+"""
+        let features = gantry.testkit.parse_features_yaml(features_yaml)?
+        let report = gantry.testkit.verify_features(app.router.routes(), features) { role, path, inm =>
+            let hdrs: Vec<(str, str)> = []
+            if role is .SignedIn {
+                hdrs.push(("Cookie", "session=$session_tok"))
+            }
+            if inm is .Some(etag) {
+                hdrs.push(("If-None-Match", etag.clone()))
+            }
+            let req = try {
+                gantry.web.test_request("GET", path, hdrs)?
+            } catch {
+                _ => return http.Response.status(500u16),
+            }
+            handle_request(app, move req, "127.0.0.1", mut cache)
+        }
+        assert report.passed
+        assert report.unmapped_routes.is_empty()
+    }
+}
+
+priv fn wait_for_text(
+    fd: std.os.Fd,
+    mut buf: std.bytes.Bytes,
+    needle: str,
+    timeout_ms: u64,
+) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while true {
+        let cur = std.bytes.to_str(buf.view_of())?
+        if cur.contains(needle) {
+            return true
+        }
+        if std.sys.Clock.now() >= deadline {
+            return false
+        }
+        let got: Option<u64> = try {
+            .Some(std.sys.Net.recv_upto(fd, mut buf, 4096u64)?)
+        } catch {
+            io => if io.kind is .WouldBlock { .None } else { fail io },
+        }
+        match got {
+            .Some(0u64) => return false,
+            .Some(_) => {}
+            .None => std.time.sleep(std.time.millis(2)),
+        }
+    }
+    false
+}
+
+priv fn send_one_http(port: u16, raw_req: str) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, raw_req)?
+    std.sys.Net.set_nonblocking(fd, true)?
+    let buf = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 5_000_000_000u64
+    while std.sys.Clock.now() < deadline {
+        let got: Option<u64> = try {
+            .Some(std.sys.Net.recv_upto(fd, mut buf, 8192u64)?)
+        } catch {
+            io => if io.kind is .WouldBlock { .None } else { fail io },
+        }
+        match got {
+            .Some(0u64) => break,
+            .Some(_) => {
+                let s = std.bytes.to_str(buf.view_of())?
+                if s.contains("\r\n\r\n") && (s.contains("303 See Other") || s.contains("403 Forbidden") || s.contains("</html>")) {
+                    break
+                }
+            }
+            .None => std.time.sleep(std.time.millis(2)),
+        }
+    }
+    std.bytes.to_str(buf.view_of())?
+}
+
+priv fn extract_between(hay: str, prefix: str, suffix: str) -> str {
+    let p1_opt: Option<u64> = try { .Some(hay.find(prefix)?) } catch { NotFound { .. } => .None }
+    let .Some(p1) = p1_opt else { return "" }
+    let start = p1 + prefix.len()
+    let p2_opt: Option<u64> = try { .Some(hay.find_from(suffix, start)?) } catch { NotFound { .. } => .None }
+    let .Some(p2) = p2_opt else { return "" }
+    hay[start..p2].clone()
+}
+
+priv fn drive_live_post_flow(port: u16) -> str needs { std.sys.Net, std.sys.Clock } {
+    try {
+        let signup_body = "email=live%40example.com&password=correct-horse-battery&password_confirmation=correct-horse-battery"
+        let signup_raw = "POST /signup HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: ${signup_body.len()}\r\nConnection: close\r\n\r\n$signup_body"
+        let signup_resp = send_one_http(port, signup_raw)?
+        if !signup_resp.contains("303 See Other") {
+            return "signup-status:$signup_resp"
+        }
+        let session_tok = extract_between(signup_resp, "session=", ";")
+        if session_tok.is_empty() {
+            return "no-session-cookie"
+        }
+
+        let home_resp = send_one_http(port, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?
+        let live_src = extract_between(home_resp, "<turbo-stream-source src=\"", "\"")
+        if !live_src.starts_with("/live?s=") {
+            return "no-live-src:$home_resp"
+        }
+
+        let bad_live = send_one_http(port, "GET /live?s=tampered HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?
+        if !bad_live.contains("403 Forbidden") {
+            return "bad-live-not-403:$bad_live"
+        }
+
+        let sse_fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), .None)?
+        defer std.sys.Net.close_quiet(move sse_fd)
+        std.sys.Net.send(sse_fd, "GET $live_src HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\n\r\n")?
+        std.sys.Net.set_nonblocking(sse_fd, true)?
+        let sse_buf = std.bytes.Bytes.new()
+        if !wait_for_text(sse_fd, mut sse_buf, "\r\n\r\n", 5_000u64)? {
+            return "sse-no-headers"
+        }
+        let head_str = std.bytes.to_str(sse_buf.view_of())?
+        if !head_str.contains("HTTP/1.1 200 OK") || !head_str.contains("Content-Type: text/event-stream") {
+            return "sse-bad-head:$head_str"
+        }
+        if head_str.contains("Content-Length") {
+            return "sse-has-content-length:$head_str"
+        }
+
+        let create_body = "title=Live+From+Blood&body=Pushed+over+SSE"
+        let create_raw = "POST /posts HTTP/1.1\r\nHost: localhost\r\nCookie: session=$session_tok\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: ${create_body.len()}\r\nConnection: close\r\n\r\n$create_body"
+        let create_resp = send_one_http(port, create_raw)?
+        if !create_resp.contains("303 See Other") {
+            return "create-status:$create_resp"
+        }
+
+        let want_prepend = "data: <turbo-stream action=\"prepend\" target=\"posts\"><template><li id=\"post_1\"><a href=\"/posts/1\">Live From Blood</a>"
+        if !wait_for_text(sse_fd, mut sse_buf, want_prepend, 5_000u64)? {
+            let got = std.bytes.to_str(sse_buf.view_of())?
+            return "sse-no-prepend:$got"
+        }
+
+        let del_body = "_method=delete"
+        let del_raw = "POST /posts/1 HTTP/1.1\r\nHost: localhost\r\nCookie: session=$session_tok\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: ${del_body.len()}\r\nConnection: close\r\n\r\n$del_body"
+        let del_resp = send_one_http(port, del_raw)?
+        if !del_resp.contains("303 See Other") {
+            return "del-status:$del_resp"
+        }
+
+        let want_remove = "data: <turbo-stream action=\"remove\" target=\"post_1\"></turbo-stream>\n\n"
+        if !wait_for_text(sse_fd, mut sse_buf, want_remove, 5_000u64)? {
+            let got = std.bytes.to_str(sse_buf.view_of())?
+            return "sse-no-remove:$got"
+        }
+        "ok"
+    } catch {
+        _ => "io-err",
+    }
+}
+
+test "live SSE stream stays open and receives created and deleted posts on same connection" {
+    let hub_key = std.crypto.SipKey.from_bytes([7; 16])
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        gantry.native.Live,
+        sql.sqlite.Memory,
+        http.SseHub.MemoryWithKey(hub_key, http.SseHubConfig { max_pending_per_conn: 16u64 }),
+        http.WorkerLane.None,
+        http.PipeLane.None,
+    } {
+        migrate_all()?
+        let app = build_app("0123456789abcdef0123456789abcdef", true)?
+        let (srv, handle) = http.BoundServer.bind(http.ServerConfig { port: 0u16, drain_ms: 200u64 })?
+        defer handle.release()
+        let port = srv.port()
+        let h_cli = handle.share()
+        defer h_cli.release()
+        let (srv_ok, cli_res): (bool, str) = scope {
+            let t_cli = fork {
+                let r = drive_live_post_flow(port)
+                h_cli.shutdown()
+                r
+            }
+            let s_ok: bool = provide { BlogExchange(app), http.Ticker.None } {
+                let res: Option<()> = try srv.run()
+                res is .Some
+            }
+            let c_res: str = match std.tasks.Task.join<str, std.tasks.NoError>(move t_cli) {
+                .Ok(v) => v,
+                .Err(_) => "task-err",
+            }
+            (s_ok, c_res)
+        }
+        assert srv_ok
+        assert cli_res == "ok"
+    }
+}

@@ -1,0 +1,108 @@
+namespace gantry.compress
+
+pub fn accepts_gzip(accept_encoding: str) -> bool {
+    if accept_encoding.is_empty() {
+        return false
+    }
+    for part in accept_encoding.split(",") {
+        let trimmed = part.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let segs = trimmed.split(";")
+        let name = std.text.ascii_lower_str(segs[0].trim())
+        if name != "gzip" && name != "*" {
+            continue
+        }
+        let q: f64 = 1.0
+        for i in 1..segs.len() {
+            let p = segs[i].trim()
+            let eq_opt: Option<u64> = try { .Some(p.find("=")?) } catch { NotFound { .. } => .None }
+            if eq_opt is .Some(eq) {
+                let k = std.text.ascii_lower_str(p[0..eq].trim().clone())
+                if k == "q" {
+                    let v = p[(eq + 1)..p.len()].trim().clone()
+                    q = std.num.parse_f64(v) ?? q
+                }
+            }
+        }
+        if q > 0.0 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn compressible(content_type: str) -> bool {
+    let semi_opt: Option<u64> = try { .Some(content_type.find(";")?) } catch { NotFound { .. } => .None }
+    let media = if semi_opt is .Some(semi) {
+        content_type[0..semi].clone()
+    } else {
+        content_type.clone()
+    }
+    let t = std.text.ascii_lower_str(media.trim())
+    if t == "text/event-stream" {
+        return false
+    }
+    if t.starts_with("text/") {
+        return true
+    }
+    t == "application/javascript"
+        || t == "application/json"
+        || t == "application/wasm"
+        || t == "application/xml"
+        || t == "image/svg+xml"
+        || t.ends_with("+json")
+        || t.ends_with("+xml")
+}
+
+pub fn gzip_bytes(data: [u8]) -> Vec<u8> {
+    std.compress.gzip.compress_level(data, 9u8)
+}
+
+pub fn gunzip_bytes(data: [u8], max_out: u64 = 67_108_864u64) -> Vec<u8> fails { std.compress.gzip.Error } {
+    std.compress.gzip.decompress(data, max_out)?
+}
+
+pub fn compress_response(req: http.Request, move resp: http.Response) -> http.Response {
+    let out = resp.with_added_header("Vary", "Accept-Encoding")
+    if req.method() is .Head {
+        return out
+    }
+    if req.header("Range").is_some() {
+        return out
+    }
+    let ae = req.header("Accept-Encoding") ?? ""
+    if !accepts_gzip(ae) {
+        return out
+    }
+    if out.status < 200u16 || out.status == 204u16 || out.status == 304u16 {
+        return out
+    }
+    if out.header("Content-Encoding").is_some() {
+        return out
+    }
+    let ct = if !out.content_type.is_empty() {
+        out.content_type.clone()
+    } else {
+        out.header("Content-Type") ?? ""
+    }
+    if !compressible(ct) {
+        return out
+    }
+    let raw = out.body.as_bytes()
+    if raw.len() == 0 {
+        return out
+    }
+    let gz = std.compress.gzip.compress(raw)
+    let status = out.status
+    let content_type = out.content_type
+    let headers = out.headers
+    let next = http.Response {
+        status,
+        content_type,
+        headers,
+        body: http.Body.Bytes(move gz),
+    }
+    next.with_header("Content-Encoding", "gzip")
+}

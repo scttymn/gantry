@@ -1,0 +1,1900 @@
+namespace valleybuiltcrossfit
+
+pub struct AreaSpec {
+    pub path: str
+    pub town: str
+    pub description: str
+    pub lead: str
+    pub intro: str
+    pub from: str
+    pub drive: str
+    pub steps: Vec<str>
+    pub offer_title: str
+    pub offer: str
+    pub community_title: str
+    pub community: Vec<str>
+}
+
+pub fn area_specs() -> Vec<AreaSpec> {
+    [
+        AreaSpec {
+            path: "/blue-springs-crossfit",
+            town: "Blue Springs",
+            description: "CrossFit, a recovery studio, functional medicine and sports performance, 10 minutes from downtown Blue Springs, MO. Start for free.",
+            lead: "Your next workout is one town over.",
+            intro: "Valley Built is just east of you in Grain Valley, about 10 minutes from downtown Blue Springs. Come for a coached class at any fitness level, and stay for the people you train with.",
+            from: "Downtown Blue Springs, MO",
+            drive: "About 4.5 miles, 10 minutes",
+            steps: [
+                "From downtown, take R D Mize Road east to Adams Dairy Parkway and turn left.",
+                "Cross over I-70, then turn right on Jefferson Street.",
+                "Follow Jefferson Street east into Grain Valley and turn left on Casey Boulevard.",
+                "Turn right on NW Olympic Drive and look for Unit D.",
+            ],
+            offer_title: "More than a CrossFit gym",
+            offer: "Train, recover and take care of your health in one stop. Alongside CrossFit, our campus has a recovery studio with a sauna and cold plunges, functional medicine and chiropractic care with Dr. Nash, and sports performance training for young athletes.",
+            community_title: "A place for Blue Springs to gather",
+            community: [
+                "Blue Springs knows how to show up. The Fall Fun Festival fills downtown every September, and Burr Oak Woods gets people out on the trails.",
+                "We want the gym to feel like that on an ordinary Tuesday: familiar faces, neighbors you hadn't met yet, and people who notice when you've been gone.",
+                "You don't have to live in Grain Valley to belong here. If your school, team or business in Blue Springs has something coming up, tell us about it. We'd love to be a part of it.",
+            ],
+        },
+        AreaSpec {
+            path: "/oak-grove-crossfit",
+            town: "Oak Grove",
+            description: "CrossFit, sauna and cold plunge, functional medicine and youth sports performance, 10 minutes west of Oak Grove, MO. Start for free.",
+            lead: "Ten minutes down I-70.",
+            intro: "Valley Built is in Grain Valley, a short drive west of Oak Grove. You get small-town neighbors, a coach in every class and workouts adapted to where you are today.",
+            from: "Oak Grove, MO 64075",
+            drive: "About 6 miles, 10 minutes",
+            steps: [
+                "Take Broadway Street north to I-70 and head west toward Kansas City.",
+                "Take exit 24 for Grain Valley and turn right on Main Street.",
+                "Turn left on Jefferson Street and stay with it as it bends left, then right.",
+                "Turn right on Casey Boulevard, then right on NW Olympic Drive. Look for Unit D.",
+            ],
+            offer_title: "One trip for the whole family",
+            offer: "There's CrossFit for you and Holistic Hustle Sports Performance for athletes 8 and up. The recovery studio and Able Functional Medicine are on the same campus, so you don't have to drive into the city for any of it.",
+            community_title: "Built for towns like Oak Grove",
+            community: [
+                "In Oak Grove, community looks like ball games at Webb Park, soccer and rodeos at Frick Park, and the whole town turning out for Lickskillet Days.",
+                "We're building the gym in that same spirit. It's somewhere parents, students and grandparents can train side by side, cheer each other on and stick around to talk afterward.",
+                "We'd like to be a good neighbor to Oak Grove, too. If your team, church or school is planning something and could use some extra hands or a place to meet, get in touch.",
+            ],
+        },
+        AreaSpec {
+            path: "/lees-summit-crossfit",
+            town: "Lee's Summit",
+            description: "CrossFit, recovery studio, functional medicine and sports performance on one campus, 25 minutes from Lee's Summit, MO. Try it for free.",
+            lead: "Worth the drive.",
+            intro: "Valley Built is in Grain Valley, about 25 minutes from downtown Lee's Summit and closer if you're on the north side. If you work, commute or have family out this way, make us your gym on this side of the county.",
+            from: "Downtown Lee's Summit, MO",
+            drive: "About 20 miles, 25 minutes",
+            steps: [
+                "From downtown, take US-50 west to I-470 and head east toward St. Louis.",
+                "Take exit 16B onto I-70 east.",
+                "Take exit 21 for Adams Dairy Parkway, turn left, then turn right on Jefferson Street.",
+                "Turn left on Casey Boulevard, then right on NW Olympic Drive. Look for Unit D.",
+            ],
+            offer_title: "Make one trip count",
+            offer: "A longer drive should get you more than a workout. Take a class, then unwind in the sauna and cold plunge. See Dr. Nash at Able Functional Medicine, or bring your young athlete to train with Holistic Hustle. It's all on one campus.",
+            community_title: "Lee's Summit, you're invited",
+            community: [
+                "Lee's Summit has built a downtown people want to spend time in, from the farmers market at Green Street to Downtown Days every June.",
+                "We care about the same thing: a place where people come together on purpose. Here that means a class that learns your name, a coach who remembers your goals, and friends who make the drive easy to justify.",
+                "Bring a friend and share the ride. And if your workplace, team or group in Lee's Summit wants to get moving together, talk to us. We'd love to host you.",
+            ],
+        },
+    ]
+}
+
+pub fn area_by_path(path: str) -> Option<AreaSpec> {
+    for a in area_specs() {
+        if a.path == path {
+            return .Some(a.clone())
+        }
+    }
+    .None
+}
+
+pub fn legacy_redirects() -> Vec<(str, str)> {
+    [
+        ("/membership-pricing-request", "/pricing"),
+        ("/programs/crossfit", "/programs"),
+        ("/programs/recovery", "/programs"),
+        ("/programs/personal-training", "/programs"),
+        ("/programs/drop-in", "/programs#dropin"),
+        ("/programs/get-started", "/programs"),
+        ("/coaches", "/about#coaches"),
+        ("/coach-bio-request", "/about#coaches"),
+        ("/contact", "/#visit"),
+        ("/locations/grain-valley", "/#visit"),
+        ("/blog", "/"),
+        ("/hsa-fsa", "/"),
+        ("/appointments", "/"),
+        ("/membership-pause-request", "/"),
+        ("/membership-cancellation-request", "/"),
+        ("/multi-location-homepage", "/"),
+        ("/home---self-book", "/"),
+    ]
+}
+
+pub fn lookup_legacy_redirect(path: str) -> Option<str> {
+    let clean = if path.len() > 1 && path.ends_with("/") { path[0..(path.len() - 1)].clone() } else { path.clone() }
+    for pair in legacy_redirects() {
+        if pair.0 == clean {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+pub struct PageLinks {
+    pub local: Option<Vec<str>>
+}
+
+pub fn home_links() -> PageLinks {
+    PageLinks { local: .None }
+}
+
+pub fn links_for(ids: [str]) -> PageLinks {
+    let out: Vec<str> = []
+    for id in ids { out.push(id.clone()) }
+    PageLinks { local: .Some(out) }
+}
+
+pub fn PageLinks.resolve(l: PageLinks, href: str) -> str {
+    let .Some(local_ids) = l.local else { return href.clone() }
+    if !href.starts_with("#") || href == "#" {
+        return href.clone()
+    }
+    let id = href[1..href.len()].clone()
+    if local_ids.contains(id) {
+        return href.clone()
+    }
+    match id {
+        "top" => "/",
+        "services" => "/programs",
+        "expect" => "/#expect",
+        "schedule" => "/schedule",
+        "dropin" => "/pricing#dropin",
+        "membership" => "/pricing",
+        "coaches" => "/about#coaches",
+        "visit" => "/about#visit",
+        "gallery" => "/#gallery",
+        _ => "/$href",
+    }
+}
+
+pub fn PageLinks.rich(l: PageLinks, text: str) -> html.Html {
+    if l.local.is_none() {
+        return render_rich(text)
+    }
+    render_rich_with(text, { h => l.resolve(h) })
+}
+
+priv struct BookingItem {
+    key: str
+    name: str
+    body: str
+    calendar: str
+}
+
+priv fn site_bookings(s: Site) -> Vec<BookingItem> {
+    let out: Vec<BookingItem> = []
+    if present(s.intro_booking_id) {
+        out.push(BookingItem { key: "intro", name: "Free intro", body: s.intro_booking_body.clone(), calendar: s.intro_booking_id.clone() })
+    }
+    if present(s.trial_booking_id) {
+        out.push(BookingItem { key: "trial", name: "Free trial class", body: s.trial_booking_body.clone(), calendar: s.trial_booking_id.clone() })
+    }
+    out
+}
+
+priv fn calendar_url(id: str) -> str {
+    "https://api.grow.pushpress.com/widget/booking/${url_encode_component(id)}"
+}
+
+priv struct GrowFormItem {
+    key: str
+    name: str
+    title: str
+    form_id: str
+}
+
+priv fn contact_form_of(s: Site) -> Option<GrowFormItem> {
+    if !present(s.contact_form_id) { return .None }
+    .Some(GrowFormItem { key: "contact", name: "Contact us", title: "Contact us", form_id: s.contact_form_id.clone() })
+}
+
+priv fn membership_form_of(s: Site) -> Option<GrowFormItem> {
+    if !present(s.membership_form_id) { return .None }
+    .Some(GrowFormItem { key: "membership", name: "Membership rates", title: "Membership rates", form_id: s.membership_form_id.clone() })
+}
+
+priv fn member_forms_of(s: Site) -> Vec<GrowFormItem> {
+    let out: Vec<GrowFormItem> = []
+    if present(s.pause_form_id) {
+        out.push(GrowFormItem { key: "pause", name: "Membership pause", title: "Membership pause request", form_id: s.pause_form_id.clone() })
+    }
+    if present(s.cancel_form_id) {
+        out.push(GrowFormItem { key: "cancel", name: "Membership cancellation", title: "Membership cancellation request", form_id: s.cancel_form_id.clone() })
+    }
+    out
+}
+
+priv fn all_grow_forms(s: Site) -> Vec<GrowFormItem> {
+    let out: Vec<GrowFormItem> = []
+    if contact_form_of(s) is .Some(f) { out.push(f) }
+    if membership_form_of(s) is .Some(f) { out.push(f) }
+    for f in member_forms_of(s) { out.push(f.clone()) }
+    out
+}
+
+priv fn grow_form_url(id: str) -> str {
+    "https://api.grow.pushpress.com/widget/form/${url_encode_component(id)}"
+}
+
+priv fn push_form_link(mut b: html.Buffer, f: GrowFormItem, cls: str, label: str) {
+    let attrs: Vec<(str, str)> = [("href", grow_form_url(f.form_id)), ("target", "_blank"), ("rel", "noopener"), ("data-open-form", f.key.clone())]
+    if !cls.is_empty() { attrs.push(("class", cls.clone())) }
+    b.element("a", attrs, label)
+}
+
+priv fn push_contact_link(mut b: html.Buffer, s: Site, cls: str, label: str) {
+    if contact_form_of(s) is .Some(f) {
+        push_form_link(mut b, f, cls, label)
+    } else if present(s.email) {
+        b.element("a", [("href", "mailto:${s.email}"), ("class", cls.clone())], label)
+    }
+}
+
+priv fn push_rates_link(mut b: html.Buffer, s: Site, cls: str, label: str) {
+    if membership_form_of(s) is .Some(f) {
+        push_form_link(mut b, f, cls, label)
+    } else {
+        push_contact_link(mut b, s, cls, label)
+    }
+}
+
+priv fn push_start_button(mut b: html.Buffer, s: Site, cls: str, label: str) {
+    let bs = site_bookings(s)
+    if !bs.is_empty() {
+        b.element("a", [("href", calendar_url(bs[0].calendar)), ("class", cls.clone()), ("target", "_blank"), ("rel", "noopener"), ("data-open-start", "")], label)
+    } else {
+        push_contact_link(mut b, s, cls, label)
+    }
+}
+
+priv fn push_cta_button(mut b: html.Buffer, s: Site, cta: str, label: str, link: str, links: PageLinks) {
+    match cta {
+        "get_started" => push_start_button(mut b, s, "btn btn--primary", "Get Started"),
+        "schedule" => b.element("a", [("href", links.resolve("#schedule")), ("class", "btn btn--primary")], "See this week's classes"),
+        "personal_training" => push_contact_link(mut b, s, "btn btn--primary", "Ask about personal training"),
+        "link" => b.element("a", [("href", link.clone()), ("class", "btn btn--primary"), ("target", "_blank"), ("rel", "noopener")], label),
+        _ => {}
+    }
+}
+
+priv fn push_start_dialog(mut b: html.Buffer, s: Site) {
+    let bs = site_bookings(s)
+    if bs.is_empty() {
+        return
+    }
+    b.open("dialog", [("class", "dialog dialog--start"), ("tabindex", "-1"), ("data-start-dialog", ""), ("aria-labelledby", "start-title")])
+    if bs.len() > 1 {
+        b.open("div", [("class", "dialog__inner"), ("data-start-step", "choose")])
+        b.open("div", [("class", "start-head")])
+        b.element("h3", [("id", "start-title")], "Choose how you'd like to start")
+        b.element("button", [("type", "button"), ("class", "wod-close"), ("aria-label", "Close"), ("data-close-dialog", "")], "✕")
+        b.close("div")
+        b.open("div", [("class", "start-options")])
+        for item in bs {
+            b.open("button", [("type", "button"), ("class", "start-option"), ("data-start-pick", item.key.clone())])
+            b.element("span", [("class", "start-option__name")], item.name.clone())
+            if present(item.body) {
+                b.element("span", [("class", "start-option__body")], item.body.clone())
+            }
+            b.element("span", [("class", "start-option__go")], "Book it →")
+            b.close("button")
+        }
+        b.close("div")
+        b.close("div")
+    }
+    for item in bs {
+        let step_attrs: Vec<(str, str)> = [("class", "start-booking"), ("data-start-step", item.key.clone())]
+        if bs.len() > 1 { step_attrs.push(("hidden", "hidden")) }
+        b.open("div", step_attrs)
+        b.open("div", [("class", "start-head start-bar")])
+        if bs.len() > 1 {
+            b.element("button", [("type", "button"), ("class", "start-back"), ("data-start-pick", "choose")], "← Back")
+        }
+        let h_attrs: Vec<(str, str)> = if bs.len() == 1 { [("id", "start-title")] } else { [] }
+        b.element("h3", h_attrs, item.name.clone())
+        b.element("button", [("type", "button"), ("class", "wod-close"), ("aria-label", "Close"), ("data-close-dialog", "")], "✕")
+        b.close("div")
+        b.open("div", [("class", "start-frame")])
+        b.element("span", [("class", "start-frame__loading")], "Loading the calendar…")
+        b.element("iframe", [("class", "start-calendar"), ("data-src", calendar_url(item.calendar)), ("title", "Book a ${std.text.ascii_lower_str(item.name)}")], "")
+        b.close("div")
+        b.close("div")
+    }
+    b.close("dialog")
+}
+
+priv fn push_form_dialogs(mut b: html.Buffer, s: Site) {
+    for f in all_grow_forms(s) {
+        b.open("dialog", [("class", "dialog dialog--form"), ("tabindex", "-1"), ("data-form-dialog", f.key.clone()), ("aria-labelledby", "form-title-${f.key}")])
+        b.open("div", [("class", "start-head start-bar")])
+        b.element("h3", [("id", "form-title-${f.key}")], f.title.clone())
+        b.element("button", [("type", "button"), ("class", "wod-close"), ("aria-label", "Close"), ("data-close-dialog", "")], "✕")
+        b.close("div")
+        b.open("div", [("class", "form-frame")])
+        b.element("span", [("class", "form-frame__loading")], "Loading the form…")
+        b.element("iframe", [("id", f.form_id.clone()), ("data-src", grow_form_url(f.form_id)), ("title", f.title.clone())], "")
+        b.close("div")
+        b.close("dialog")
+    }
+}
+
+priv fn push_chat_widget(mut b: html.Buffer, assets: gantry.assets.Assets, location_id: str, accent: str) {
+    if !present(location_id) {
+        return
+    }
+    let style = "--chat-widget-primary-color:$accent; --chat-widget-avatar-background-color:#ffffff;--chat-widget-header-color:$accent;--chat-widget-button-color:$accent;--chat-widget-header-darken-color:$accent; --chat-widget-active-color:$accent;--chat-widget-bubble-color:$accent"
+    let avatar = assets.path("chat-avatar.webp") ?? ""
+    b.element(
+        "div",
+        [
+            ("data-chat-widget", ""),
+            ("data-style", style),
+            ("data-location-id", location_id.clone()),
+            ("use-email-field", "true"),
+            ("prompt-msg", "Hi there, have a question? Text us here."),
+            ("support-contact", ""),
+            ("success-msg", "One of our representatives will contact you shortly."),
+            ("data-prompt-avatar", avatar),
+            ("data-agency-name", "PushPress"),
+            ("show-consent-checkbox", "false"),
+            ("data-agency-website", "https://pushpress.com"),
+            ("data-legal-msg", "By initiating this chat, you consent to Receive SMS Notifications, Alerts & Occasional Marketing Communication from Valley Built CrossFit. Message frequency varies. Message & data rates may apply. Text HELP to +1 816-355-6595 for assistance. You can reply STOP to unsubscribe at any time."),
+        ],
+        "",
+    )
+}
+
+priv fn num_2d(i: u64) -> str {
+    let n = i + 1
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+priv fn instagram_handle(u: str) -> str {
+    let trimmed = if u.ends_with("/") { u[0..(u.len() - 1)].clone() } else { u.clone() }
+    let parts = trimmed.split("/")
+    "@${parts[parts.len() - 1]}"
+}
+
+priv fn caption_alt(caption: str) -> str {
+    let first = caption.trim().lines()
+    let line = if first.is_empty() { "" } else { first[0].trim() }
+    let chars: u64 = 0u64
+    let cut_byte: u64 = line.len()
+    let pos: u64 = 0u64
+    while pos < line.len() {
+        let dec = std.text.decode_char(line, pos)
+        chars += 1
+        if chars == 125u64 {
+            cut_byte = pos + dec.len
+        }
+        pos += dec.len
+    }
+    if chars <= 125u64 {
+        return line
+    }
+    let cut = line[0..cut_byte].clone()
+    let last_sp: Option<u64> = .None
+    for i in 0..cut.len() {
+        if cut.byte(i) == ' ' { last_sp = .Some(i) }
+    }
+    let trimmed = if last_sp is .Some(sp) { cut[0..sp].clone() } else { cut }
+    "${trimmed.trim()}…"
+}
+
+priv fn map_embed_url(s: Site) -> str {
+    let cid = s.google_maps_cid()
+    if !cid.is_empty() {
+        "https://maps.google.com/maps?output=embed&cid=$cid"
+    } else {
+        "https://www.google.com/maps?output=embed&q=${url_encode_component(s.full_address())}"
+    }
+}
+
+priv fn route_embed_url(a: AreaSpec, s: Site) -> str {
+    "https://www.google.com/maps?output=embed&saddr=${url_encode_component(a.from)}&daddr=${url_encode_component(s.full_address())}"
+}
+
+priv fn push_directions_menu(mut b: html.Buffer, assets: gantry.assets.Assets, s: Site, cls: str) {
+    let addr = url_encode_component(s.full_address())
+    let apple_icon = assets.path("map-apps/apple-maps.png") ?? ""
+    let google_icon = assets.path("map-apps/google-maps.svg") ?? ""
+    b.open("details", [("class", "directions"), ("data-dropdown", "")])
+    b.element("summary", [("class", cls.clone())], "Directions")
+    b.open("div", [("class", "directions__menu")])
+    b.open("a", [("href", "https://maps.apple.com/?daddr=$addr"), ("target", "_blank"), ("rel", "noopener")])
+    b.void_element("img", [("alt", ""), ("class", "directions__icon"), ("src", apple_icon)])
+    b.text("Apple Maps")
+    b.close("a")
+    b.open("a", [("href", "https://www.google.com/maps/dir/?api=1&destination=$addr"), ("target", "_blank"), ("rel", "noopener")])
+    b.void_element("img", [("alt", ""), ("class", "directions__icon"), ("src", google_icon)])
+    b.text("Google Maps")
+    b.close("a")
+    b.close("div")
+    b.close("details")
+}
+
+priv fn push_nav(mut b: html.Buffer, assets: gantry.assets.Assets, s: Site) {
+    if s.announcement_showing() {
+        if present(s.announcement_url) {
+            b.element("a", [("class", "announce announce--link"), ("href", s.announcement_url.clone())], s.announcement.clone())
+        } else {
+            b.element("div", [("class", "announce")], s.announcement.clone())
+        }
+    }
+    let nav_links: Vec<(str, str)> = [
+        ("services", "Services"),
+        ("schedule", "Schedule"),
+        ("dropin", "Drop-in"),
+        ("membership", "Membership"),
+        ("coaches", "Coaches"),
+        ("visit", "Visit"),
+    ]
+    b.open("header", [("class", "nav")])
+    b.open("div", [("class", "nav__bar")])
+    b.open("a", [("href", "/"), ("class", "nav__logo"), ("aria-label", "Valley Built CrossFit — home")])
+    b.html(render_logo_svg(assets, "horizontal", "", ""))
+    b.close("a")
+    b.open("nav", [("class", "nav__desktop"), ("aria-label", "Primary")])
+    b.open("div", [("class", "nav__links")])
+    for nl in nav_links {
+        b.element("a", [("href", "#${nl.0}")], nl.1.clone())
+    }
+    b.close("div")
+    push_start_button(mut b, s, "btn btn--primary btn--compact", "Get Started for Free")
+    b.close("nav")
+    b.open("button", [("type", "button"), ("class", "nav__toggle"), ("aria-label", "Menu"), ("aria-expanded", "false"), ("aria-controls", "nav-menu"), ("data-nav-toggle", "")])
+    b.element("span", [], "")
+    b.element("span", [], "")
+    b.element("span", [], "")
+    b.close("button")
+    b.close("div")
+    b.open("nav", [("class", "nav__menu"), ("id", "nav-menu"), ("hidden", "hidden"), ("data-nav-menu", ""), ("aria-label", "Mobile")])
+    for nl in nav_links {
+        b.element("a", [("href", "#${nl.0}"), ("class", "nav__item")], nl.1.clone())
+    }
+    push_start_button(mut b, s, "btn btn--primary", "Get Started for Free")
+    b.open("div", [("class", "nav__meta")])
+    if present(s.phone) {
+        b.element("a", [("href", s.phone_href())], s.phone.clone())
+    }
+    if present(s.instagram_url) {
+        b.element("a", [("href", s.instagram_url.clone())], "Instagram")
+    }
+    b.close("div")
+    b.close("nav")
+    b.close("header")
+}
+
+priv fn push_hero(mut b: html.Buffer, s: Site, photos: PagePhotos) {
+    b.open("section", [("class", "hero")])
+    b.html(render_photo(photos, photos.site_hero, "hero__photo photo", s.hero_photo_alt.trim(), "(max-width: 640px) 100vw, 50vw", true))
+    b.element("div", [("class", "hero__shade")], "")
+    b.open("div", [("class", "hero__body")])
+    b.open("div", [("class", "hero__content")])
+    b.open("h1", [])
+    if present(s.hero_eyebrow) {
+        b.element("span", [("class", "hero__eyebrow")], s.hero_eyebrow.clone())
+    }
+    b.text(s.hero_title.clone())
+    if present(s.hero_title_accent) {
+        b.void_element("br", [])
+        b.element("span", [("class", "hero__accent")], s.hero_title_accent.clone())
+    }
+    b.close("h1")
+    b.element("p", [("class", "hero__text")], s.hero_body.clone())
+    b.open("div", [("class", "hero__actions")])
+    push_start_button(mut b, s, "btn btn--primary", "Get Started for Free")
+    b.close("div")
+    let tags = s.hero_tag_list()
+    if !tags.is_empty() {
+        b.open("div", [("class", "hero__tags")])
+        for i in 0..tags.len() {
+            if i > 0 { b.element("span", [("class", "sep")], "/") }
+            b.element("span", [], tags[i].clone())
+        }
+        b.close("div")
+    }
+    b.close("div")
+    b.close("div")
+    b.close("section")
+}
+
+priv fn push_pillars(mut b: html.Buffer, pillars: [Pillar]) {
+    if pillars.is_empty() { return }
+    let n = std.num.max<u64>(pillars.len(), 1u64)
+    let cols = std.num.min<u64>(n, 4u64)
+    let tablet = if n == 3u64 { 3u64 } else { std.num.min<u64>(n, 2u64) }
+    b.open("section", [("class", "band"), ("aria-label", "What we're about")])
+    open_styled(mut b, "div", [("class", "pillars")], "--pillar-columns: $cols; --pillar-tablet-columns: $tablet") { mut b =>
+        for i in 0..pillars.len() {
+            b.open("div", [("class", "pillar")])
+            b.element("span", [("class", "pillar__num")], num_2d(i))
+            b.element("h3", [], pillars[i].title.clone())
+            b.element("p", [], pillars[i].body.clone())
+            b.close("div")
+        }
+    }
+    b.close("section")
+}
+
+priv fn push_gallery(mut b: html.Buffer, s: Site, posts: [InstagramPost], photos: PagePhotos) {
+    let items: Vec<(PhotoEntry, str, str)> = []
+    for p in posts {
+        if photos.instagram.lookup(p.id) is .Some(pe) {
+            items.push((pe, caption_alt(p.caption), p.permalink.clone()))
+        }
+    }
+    if items.is_empty() { return }
+    b.open("section", [("id", "gallery"), ("class", "band band--raised"), ("aria-labelledby", "gallery-title")])
+    b.open("div", [("class", "wrap stack gallery"), ("data-carousel", "")])
+    b.open("div", [("class", "gallery__head")])
+    b.open("div", [("class", "section-head")])
+    b.element("span", [("class", "eyebrow")], "Life at Valley Built")
+    b.element("h2", [("class", "section-title"), ("id", "gallery-title")], "Follow along")
+    b.close("div")
+    b.open("div", [("class", "gallery__nav")])
+    if present(s.instagram_url) {
+        b.element("a", [("href", s.instagram_url.clone()), ("class", "handle"), ("target", "_blank"), ("rel", "noopener")], "Follow us ${instagram_handle(s.instagram_url)}")
+    }
+    b.element("button", [("type", "button"), ("class", "gallery__arrow"), ("aria-label", "Previous photos"), ("data-carousel-prev", ""), ("disabled", "disabled")], "←")
+    b.element("button", [("type", "button"), ("class", "gallery__arrow"), ("aria-label", "More photos"), ("data-carousel-next", "")], "→")
+    b.close("div")
+    b.close("div")
+    b.open("ul", [("class", "gallery__track"), ("data-carousel-track", "")])
+    for item in items {
+        b.open("li", [("class", "gallery__item")])
+        let lbl = "${str_or(item.1, "Photo")} (opens in a new tab)"
+        b.open("a", [("href", item.2.clone()), ("target", "_blank"), ("rel", "noopener"), ("aria-label", lbl)])
+        b.html(render_photo(photos, .Some(item.0.clone()), "photo gallery__photo", item.1.clone(), "(max-width: 640px) 72vw, (max-width: 1024px) 31vw, 300px", false))
+        b.close("a")
+        b.close("li")
+    }
+    b.close("ul")
+    b.close("div")
+    b.close("section")
+}
+
+priv fn push_service_grid(mut b: html.Buffer, s: Site, services: [Service], photos: PagePhotos, links: PageLinks) {
+    let cols = std.num.min<u64>(std.num.max<u64>(services.len(), 1u64), 4u64)
+    let shape = photos.service_shape()
+    open_styled(mut b, "div", [("class", "service-grid")], "--service-count: ${services.len()}; --service-columns: $cols; --photo-shape: $shape") { mut b =>
+        for i in 0..services.len() {
+            let sv = services[i]
+            let expanded = if i == 0 { "true" } else { "false" }
+            let photo = photos.services.lookup(sv.id)
+            open_styled(mut b, "button", [
+                ("type", "button"),
+                ("class", "service-card"),
+                ("id", "service-card-${sv.key}"),
+                ("aria-expanded", expanded),
+                ("aria-controls", "service-${sv.key}"),
+                ("aria-labelledby", "service-name-${sv.key} service-blurb-${sv.key}"),
+                ("data-service-card", ""),
+            ], "--i: $i;") { mut b =>
+                b.html(render_photo(photos, photo.clone(), "photo", sv.photo_alt.trim(), service_photo_sizes(photo), false))
+                b.open("span", [("class", "service-card__body")])
+                b.open("span", [("class", "service-card__head")])
+                b.element("span", [("class", "service-card__name"), ("id", "service-name-${sv.key}")], sv.name.clone())
+                b.close("span")
+                b.element("span", [("class", "service-card__blurb"), ("id", "service-blurb-${sv.key}")], sv.blurb.clone())
+                b.open("span", [("class", "service-card__more"), ("aria-hidden", "true")])
+                b.element("span", [("class", "is-closed")], "Read more")
+                b.element("span", [("class", "is-open")], "Close")
+                b.close("span")
+                b.close("span")
+            }
+
+            let det_attrs: Vec<(str, str)> = [
+                ("class", "service-detail"),
+                ("id", "service-${sv.key}"),
+                ("role", "region"),
+                ("aria-labelledby", "service-name-${sv.key}"),
+                ("data-service-panel", ""),
+            ]
+            if i != 0 { det_attrs.push(("hidden", "hidden")) }
+            open_styled(mut b, "div", det_attrs, "--i: $i;") { mut b =>
+                open_styled(mut b, "div", [("class", "stack")], "gap:12px") { mut b =>
+                    b.element("span", [("class", "label")], sv.name.clone())
+                    b.element("h3", [("class", "service-detail__what")], sv.what_title.clone())
+                    b.open("p", [("class", "big prose")])
+                    b.html(links.rich(sv.what))
+                    b.close("p")
+                }
+                open_styled(mut b, "div", [("class", "stack")], "gap:12px") { mut b =>
+                    b.element("h3", [("class", "service-detail__why")], sv.why_title.clone())
+                    b.open("p", [("class", "small prose")])
+                    b.html(links.rich(sv.why))
+                    b.close("p")
+                    if present(sv.kicker) {
+                        b.element("p", [("class", "kicker")], sv.kicker.clone())
+                    }
+                    push_cta_button(mut b, s, sv.cta, sv.cta_label, sv.cta_url, links)
+                }
+            }
+        }
+    }
+}
+
+priv fn push_services(mut b: html.Buffer, s: Site, services: [Service], photos: PagePhotos, standalone: bool, links: PageLinks) {
+    b.open("section", [("id", "services"), ("class", "band")])
+    b.open("div", [("class", "wrap stack services"), ("data-services", "")])
+    b.open("div", [("class", "section-head")])
+    if standalone {
+        b.element("span", [("class", "eyebrow")], "Programs & services")
+        b.element("h1", [("class", "section-title")], "Ways to train with us")
+    } else {
+        b.element("span", [("class", "eyebrow")], "Services")
+        b.element("h2", [("class", "section-title")], "Ways to train with us")
+    }
+    if present(s.services_intro) {
+        b.element("p", [("class", "lede")], s.services_intro.clone())
+    }
+    b.close("div")
+    push_service_grid(mut b, s, services, photos, links)
+    b.close("div")
+    b.close("section")
+}
+
+priv fn push_steps(mut b: html.Buffer, s: Site, steps: [Step], links: PageLinks) {
+    b.open("section", [("id", "expect"), ("class", "band band--raised")])
+    open_styled(mut b, "div", [("class", "wrap stack")], "gap:36px") { mut b =>
+        open_styled(mut b, "div", [("class", "section-head")], "max-width:620px") { mut b =>
+            b.element("span", [("class", "eyebrow")], s.steps_eyebrow.clone())
+            b.element("h2", [("class", "section-title")], s.steps_title.clone())
+        }
+        b.open("div", [("class", "steps")])
+        for i in 0..steps.len() {
+            let st = steps[i]
+            b.open("div", [("class", "step")])
+            b.element("span", [("class", "step__num")], num_2d(i))
+            b.element("h3", [], st.title.clone())
+            b.open("p", [])
+            b.html(links.rich(st.body))
+            b.close("p")
+            if !st.cta.is_empty() {
+                b.open("div", [("class", "step__cta")])
+                push_cta_button(mut b, s, st.cta, st.cta_label, st.cta_url, links)
+                b.close("div")
+            }
+            b.close("div")
+        }
+        b.close("div")
+    }
+    b.close("section")
+}
+
+priv fn push_dropin(mut b: html.Buffer, s: Site, links: PageLinks) {
+    b.open("section", [("id", "dropin"), ("class", "band")])
+    b.open("div", [("class", "wrap split")])
+    b.open("div", [("class", "stack dropin-copy")])
+    b.open("div", [("class", "section-head")])
+    b.element("span", [("class", "eyebrow")], "Drop-in")
+    b.element("h2", [("class", "section-title")], s.dropin_title.clone())
+    b.open("p", [("class", "big prose")])
+    b.html(links.rich(s.dropin_body))
+    b.close("p")
+    b.close("div")
+    b.open("div", [("class", "section-head")])
+    b.element("h3", [("class", "subtitle")], s.dropin_why_title.clone())
+    b.open("p", [("class", "small prose")])
+    b.html(links.rich(s.dropin_why_body))
+    b.close("p")
+    b.close("div")
+    b.close("div")
+    b.open("div", [("class", "price-card")])
+    b.element("span", [("class", "label")], "Drop-in pass")
+    b.open("div", [("class", "price")])
+    b.text(s.dropin_price.clone())
+    b.element("small", [], "/ class")
+    b.close("div")
+    b.element("p", [], s.dropin_price_note.clone())
+    if present(s.dropin_url) {
+        b.element("a", [("href", s.dropin_url.clone()), ("class", "btn btn--primary"), ("target", "_blank"), ("rel", "noopener")], "Reserve a class")
+    }
+    b.open("p", [("class", "fineprint")])
+    b.text("Or call ")
+    b.element("a", [("href", s.phone_href())], s.phone.clone())
+    b.close("p")
+    b.close("div")
+    b.close("div")
+    b.close("section")
+}
+
+priv fn push_membership(mut b: html.Buffer, s: Site, options: [MembershipOption], standalone: bool, links: PageLinks) {
+    let sec_cls = if standalone { "band" } else { "band band--raised" }
+    b.open("section", [("id", "membership"), ("class", sec_cls)])
+    b.open("div", [("class", "wrap split split--wide")])
+    b.open("div", [("class", "stack membership-copy")])
+    if standalone {
+        b.element("span", [("class", "eyebrow")], "Membership & pricing")
+        b.open("h1", [("class", "section-title")])
+        if present(s.membership_title) {
+            b.html(links.rich(s.membership_title.replace("\n", "<br>")))
+        } else {
+            b.text("Membership & pricing")
+        }
+        b.close("h1")
+    } else {
+        b.element("span", [("class", "eyebrow")], "Membership")
+        b.open("h2", [("class", "section-title")])
+        b.html(render_rich(s.membership_title.replace("\n", "<br>")))
+        b.close("h2")
+    }
+    b.open("p", [("class", "prose")])
+    b.html(links.rich(s.membership_body))
+    b.close("p")
+    b.open("div", [("class", "options")])
+    for o in options {
+        b.open("div", [("class", "option")])
+        b.element("strong", [], o.name.clone())
+        b.open("span", [])
+        b.html(links.rich(o.description))
+        b.close("span")
+        b.close("div")
+    }
+    b.close("div")
+    if present(s.membership_rate_note) {
+        b.element("p", [("class", "rate-note")], s.membership_rate_note.clone())
+    }
+    b.open("div", [("class", "membership-actions")])
+    push_rates_link(mut b, s, "btn btn--primary", "Get membership rates")
+    if standalone {
+        push_start_button(mut b, s, "btn btn--ghost", "Get Started for Free")
+    }
+    b.close("div")
+    b.close("div")
+    b.close("div")
+    b.close("section")
+}
+
+priv fn push_coaches(mut b: html.Buffer, s: Site, staff: [StaffMember], photos: PagePhotos, links: PageLinks) {
+    b.open("section", [("id", "coaches"), ("class", "band")])
+    b.open("div", [("class", "wrap stack coaches")])
+    b.open("div", [("class", "schedule-head")])
+    b.open("div", [("class", "section-head")])
+    b.element("span", [("class", "eyebrow")], "Who you'll train with")
+    b.element("h2", [("class", "section-title")], "Coaches & staff")
+    b.close("div")
+    if present(s.instagram_url) {
+        b.element("a", [("href", s.instagram_url.clone()), ("class", "handle")], instagram_handle(s.instagram_url))
+    }
+    b.close("div")
+    for m in staff {
+        if m.is_owner() {
+            b.open("div", [("class", "owners")])
+            b.html(render_photo(photos, photos.staff.lookup(m.id), "photo", m.photo_description(), "(max-width: 900px) 100vw, 440px", false))
+            b.open("div", [("class", "owners__body")])
+            elem_styled(mut b, "span", [("class", "label")], "letter-spacing:0.2em", m.role.clone())
+            b.element("h3", [], m.name.clone())
+            b.open("p", [("class", "prose")])
+            b.html(links.rich(m.bio))
+            b.close("p")
+            if present(m.certification) {
+                b.open("div", [("class", "owners__cert")])
+                if present(m.certification_label) {
+                    b.element("span", [], m.certification_label.clone())
+                }
+                b.element("span", [("class", "cert")], m.certification.clone())
+                b.close("div")
+            }
+            b.close("div")
+            b.close("div")
+        }
+    }
+    let coaches: Vec<StaffMember> = []
+    for m in staff {
+        if !m.is_owner() { coaches.push(m.clone()) }
+    }
+    if !coaches.is_empty() {
+        open_styled(mut b, "div", [("class", "stack")], "gap:20px") { mut b =>
+            b.element("span", [("class", "staff-label")], "Coaching staff")
+            b.open("div", [("class", "coach-grid")])
+            for c in coaches {
+                b.open("article", [("class", "coach")])
+                b.html(render_photo(photos, photos.staff.lookup(c.id), "photo", c.photo_description(), "(max-width: 700px) 100vw, 320px", false))
+                b.open("div", [("class", "coach__body")])
+                b.element("h3", [], c.name.clone())
+                b.open("div", [("class", "coach__role")])
+                b.element("span", [], c.role.clone())
+                if present(c.certification) {
+                    b.element("span", [("class", "cert")], c.certification.clone())
+                }
+                b.close("div")
+                b.open("p", [("class", "prose")])
+                b.html(links.rich(c.bio))
+                b.close("p")
+                b.close("div")
+                b.close("article")
+            }
+            b.close("div")
+        }
+    }
+    b.close("div")
+    b.close("section")
+}
+
+priv fn j_str(v: str) -> std.json.Value {
+    std.json.Value.Str { value: v.clone() }
+}
+
+priv fn push_j_kv(mut keys: buf<str>, mut values: buf<std.json.Value>, k: str, move v: std.json.Value) {
+    std.buf.push(mut keys, k.clone())
+    std.buf.push(mut values, move v)
+}
+
+priv fn push_faqs(mut b: html.Buffer, s: Site, faqs: [Faq]) {
+    b.open("section", [("class", "band band--raised"), ("aria-labelledby", "faq-title")])
+    let entities = std.buf.new<std.json.Value>()
+    open_styled(mut b, "div", [("class", "wrap split")], "gap:48px") { mut b =>
+        b.open("div", [("class", "stack faq-intro")])
+        b.element("span", [("class", "eyebrow")], "Still curious?")
+        b.open("h2", [("class", "faq-title"), ("id", "faq-title")])
+        b.text("Questions we get")
+        b.void_element("br", [])
+        b.text("all the time")
+        b.close("h2")
+        b.open("p", [])
+        b.text("Anything we missed? Call ")
+        b.element("a", [("href", s.phone_href())], s.phone.clone())
+        b.text(" and ask.")
+        b.close("p")
+        b.close("div")
+        b.open("div", [("class", "stack")])
+        for f in faqs {
+            b.open("div", [("class", "faq")])
+            b.element("h3", [], f.question.clone())
+            b.open("p", [("class", "prose")])
+            b.html(render_rich(f.answer))
+            b.close("p")
+            b.close("div")
+            let q = f.question.trim()
+            let a = rich_to_plain(f.answer)
+            if !q.is_empty() && !a.is_empty() {
+                let ak = std.buf.new<str>()
+                let av = std.buf.new<std.json.Value>()
+                push_j_kv(mut ak, mut av, "@type", j_str("Answer"))
+                push_j_kv(mut ak, mut av, "text", j_str(a))
+                let ans = std.json.Value.Object { keys: move ak, values: move av }
+                let qk = std.buf.new<str>()
+                let qv = std.buf.new<std.json.Value>()
+                push_j_kv(mut qk, mut qv, "@type", j_str("Question"))
+                push_j_kv(mut qk, mut qv, "name", j_str(q))
+                push_j_kv(mut qk, mut qv, "acceptedAnswer", move ans)
+                std.buf.push(mut entities, std.json.Value.Object { keys: move qk, values: move qv })
+            }
+        }
+        b.close("div")
+    }
+    if std.buf.len(entities) > 0u64 {
+        let fk = std.buf.new<str>()
+        let fv = std.buf.new<std.json.Value>()
+        push_j_kv(mut fk, mut fv, "@context", j_str("https://schema.org"))
+        push_j_kv(mut fk, mut fv, "@type", j_str("FAQPage"))
+        push_j_kv(mut fk, mut fv, "mainEntity", std.json.Value.List { items: move entities })
+        let faq_ld = std.json.Value.Object { keys: move fk, values: move fv }
+        b.json_script("application/ld+json", faq_ld, html.Attrs.new().set("id", "faq"))
+    }
+    b.close("section")
+}
+
+priv fn push_visit(mut b: html.Buffer, assets: gantry.assets.Assets, s: Site, show_hours: bool) {
+    b.open("section", [("id", "visit"), ("class", "visit")])
+    b.open("div", [("class", "visit__inner")])
+    b.open("div", [("class", "visit__card")])
+    b.element("span", [("class", "eyebrow")], "Find us")
+    b.open("h2", [])
+    b.text(s.visit_title.clone())
+    if present(s.visit_script) {
+        b.void_element("br", [])
+        b.element("span", [], s.visit_script.clone())
+    }
+    b.close("h2")
+    b.open("div", [("class", "visit__facts")])
+    b.open("div", [])
+    b.element("h4", [], "Address")
+    b.text(s.street_line())
+    b.void_element("br", [])
+    b.text(s.city_state_zip.clone())
+    b.close("div")
+    b.open("div", [])
+    b.element("h4", [], "Get in touch")
+    b.element("a", [("href", s.phone_href())], s.phone.clone())
+    b.void_element("br", [])
+    b.element("a", [("href", "mailto:${s.email}")], s.email.clone())
+    b.close("div")
+    if show_hours {
+        b.open("div", [])
+        b.element("h4", [], "Hours")
+        if present(s.opening_hours) {
+            b.element("p", [("class", "prose")], s.opening_hours.trim())
+        }
+        b.element("a", [("href", "/schedule")], "View class schedule")
+        b.close("div")
+    }
+    b.close("div")
+    b.open("div", [("class", "visit__actions")])
+    push_contact_link(mut b, s, "btn btn--primary", "Contact us")
+    push_directions_menu(mut b, assets, s, "btn btn--ghost")
+    b.close("div")
+    b.close("div")
+    b.open("div", [("class", "visit__map")])
+    b.element("iframe", [("title", "Map of ${s.full_address()}"), ("src", map_embed_url(s)), ("loading", "lazy"), ("referrerpolicy", "no-referrer-when-downgrade"), ("allowfullscreen", "")], "")
+    b.close("div")
+    b.close("div")
+    b.close("section")
+}
+
+priv fn render_footer_links(s: Site, links: PageLinks) -> html.Html {
+    html.build { mut b =>
+        b.open("div", [("class", "footer__col")])
+        b.open("nav", [("class", "footer__list"), ("aria-labelledby", "footer-about")])
+        b.element("h4", [("id", "footer-about")], "About")
+        b.element("a", [("href", links.resolve("#coaches"))], "Coaches")
+        for f in member_forms_of(s) {
+            push_form_link(mut b, f, "", f.name.clone())
+        }
+        b.element("a", [("href", "https://and-designstudioco.com/collections/valley-built"), ("target", "_blank"), ("rel", "noopener")], "Apparel")
+        b.close("nav")
+        b.open("nav", [("class", "footer__list"), ("aria-labelledby", "footer-areas")])
+        b.element("h4", [("id", "footer-areas")], "Areas we serve")
+        b.element("a", [("href", "/")], "Grain Valley")
+        for a in area_specs() {
+            b.element("a", [("href", a.path.clone())], a.town.clone())
+        }
+        b.close("nav")
+        b.close("div")
+        b.open("div", [("class", "footer__col")])
+        b.open("nav", [("class", "footer__list"), ("aria-labelledby", "footer-partners")])
+        b.element("h4", [("id", "footer-partners")], "Partners")
+        b.element("a", [("href", "https://www.truemed.com/crossfit-gyms"), ("target", "_blank"), ("rel", "noopener")], "HSA/FSA eligible")
+        b.element("a", [("href", "https://www.roguefitness.com/?a_aid=x484pufmcvol1"), ("target", "_blank"), ("rel", "noopener sponsored")], "Rogue Fitness")
+        b.close("nav")
+        b.open("nav", [("class", "footer__list"), ("aria-labelledby", "footer-legal")])
+        b.element("h4", [("id", "footer-legal")], "Legal")
+        b.element("a", [("href", "/privacy-policy")], "Privacy policy")
+        b.element("a", [("href", "/terms-of-use")], "Terms of use")
+        b.close("nav")
+        b.close("div")
+    }
+}
+
+priv fn spots_label(sl: Slot, long_form: bool) -> str {
+    if sl.capacity.is_none() {
+        return if long_form { "Open session — no cap" } else { "Open session" }
+    }
+    if sl.count_unknown {
+        return if long_form { "Check PushPress for availability" } else { "" }
+    }
+    let open = sl.open_spots() ?? 0
+    if open == 0 && !long_form {
+        return "Class full"
+    }
+    let cap = sl.capacity ?? 0
+    if long_form {
+        "${sl.reserved} of $cap reserved ($open open)"
+    } else {
+        "$open open"
+    }
+}
+
+@derive(std.Json)
+priv struct ClassDialogPayload {
+    name: str
+    when: str
+    coach: str
+    spots: str
+    url: str
+}
+
+priv fn class_data_json(day: ScheduleDay, sl: Slot) -> str {
+    let start_s = format_clock_12h(chicago_datetime(sl.starts_at))
+    let end_s = format_clock_12h(chicago_datetime(sl.ends_at))
+    let coach = if present(sl.coach) { sl.coach.clone() } else { "TBA" }
+    std.json.encode<ClassDialogPayload>(ClassDialogPayload {
+        name: sl.name.clone(),
+        when: "${format_monday_jan_2(day.date)} • $start_s – $end_s",
+        coach,
+        spots: spots_label(sl, true),
+        url: sl.register_url.clone(),
+    })
+}
+
+priv fn week_url(offset: i64, standalone: bool) -> str {
+    if standalone && offset == 0 {
+        "/schedule"
+    } else {
+        "/schedule?week=$offset"
+    }
+}
+
+priv fn push_week_link(mut b: html.Buffer, standalone: bool, offset: i64, cls: str, label: str, text: str) {
+    let href = week_url(offset, standalone)
+    if standalone {
+        b.element("a", [("href", href), ("class", cls.clone()), ("aria-label", label.clone())], text)
+    } else {
+        b.element("a", [("href", href.clone()), ("class", cls.clone()), ("aria-label", label.clone()), ("hx-get", href), ("hx-target", "#schedule_frame"), ("hx-swap", "outerHTML")], text)
+    }
+}
+
+priv fn push_day_classes(mut b: html.Buffer, day: ScheduleDay, now_secs: i64) {
+    if day.is_rest() {
+        b.open("div", [("class", "slot slot--empty slot--closed")])
+        b.element("span", [("class", "slot__time")], "Rest day")
+        b.close("div")
+    }
+    for sl in day.classes {
+        let time_s = format_clock_12h(chicago_datetime(sl.starts_at))
+        if sl.bookable(now_secs) {
+            let cls = if sl.is_full() { "slot slot--full" } else { "slot" }
+            b.open("button", [("type", "button"), ("class", cls), ("data-class", class_data_json(day, sl))])
+            b.element("span", [("class", "slot__time")], time_s)
+            b.element("span", [("class", "slot__name")], sl.name.clone())
+            if present(sl.coach) {
+                b.element("span", [("class", "slot__coach")], sl.coach.clone())
+            }
+            let sp = spots_label(sl, false)
+            if present(sp) {
+                b.element("span", [("class", "slot__spots")], sp)
+            }
+            b.close("button")
+        } else {
+            b.open("div", [("class", "slot slot--over")])
+            b.element("span", [("class", "slot__time")], time_s)
+            b.element("span", [("class", "slot__name")], sl.name.clone())
+            if present(sl.coach) {
+                b.element("span", [("class", "slot__coach")], sl.coach.clone())
+            }
+            b.element("span", [("class", "slot__spots")], "Class over")
+            b.close("div")
+        }
+    }
+}
+
+pub fn render_schedule_fragment(
+    s: Site,
+    week: ScheduleWeek,
+    offset: i64,
+    now_secs: i64,
+    standalone: bool,
+) -> html.Html {
+    let today = chicago_today(now_secs)
+    let today_idx: u64 = 0u64
+    for i in 0..week.days.len() {
+        if week.days[i].date == today { today_idx = i }
+    }
+    html.build { mut b =>
+        b.open("div", [("id", "schedule_frame"), ("data-schedule", "")])
+        open_styled(mut b, "div", [("class", "wrap stack")], "gap:28px") { mut b =>
+            b.open("div", [("class", "schedule-head")])
+            b.open("div", [("class", "section-head")])
+            b.element("span", [("class", "eyebrow")], "Book a class")
+            if standalone {
+                b.element("h1", [("class", "section-title")], "Class schedule")
+            } else {
+                b.element("h2", [("class", "section-title")], "Class schedule")
+            }
+            b.element("p", [("class", "lede")], s.schedule_intro.clone())
+            b.close("div")
+            b.open("div", [("class", "weeknav"), ("role", "group"), ("aria-label", "Choose a week")])
+            if offset == 0 {
+                b.element("span", [("class", "weeknav__btn weeknav__btn--arrow"), ("aria-disabled", "true"), ("aria-label", "Previous week")], "←")
+            } else {
+                push_week_link(mut b, standalone, offset - 1, "weeknav__btn weeknav__btn--arrow", "Previous week", "←")
+            }
+            b.element("span", [("class", "weeknav__label")], "${format_jan_2(week.days[0].date)} – ${format_jan_2(week.days[6].date)}")
+            push_week_link(mut b, standalone, offset + 1, "weeknav__btn weeknav__btn--arrow", "Next week", "→")
+            let today_aria = "Back to this week (today, ${format_january_2(today)})"
+            if offset == 0 {
+                b.element("span", [("class", "weeknav__btn"), ("aria-disabled", "true"), ("aria-current", "true"), ("aria-label", today_aria)], "Today")
+            } else {
+                push_week_link(mut b, standalone, 0, "weeknav__btn", today_aria, "Today")
+            }
+            b.close("div")
+            b.close("div")
+            if !week.error.is_empty() {
+                b.open("p", [("class", "schedule-notice")])
+                b.text("We couldn't load the live schedule just now. Try again in a minute, or call ")
+                b.element("a", [("href", s.phone_href())], s.phone.clone())
+                b.text(".")
+                b.close("p")
+            }
+            b.open("div", [("class", "week")])
+            for i in 0..week.days.len() {
+                let day = week.days[i]
+                let is_today = day.date == today
+                let dcls = if is_today { "day day--today" } else { "day" }
+                b.open("div", [("class", dcls)])
+                b.open("div", [("class", "day__head")])
+                open_styled(mut b, "div", [("class", "stack")], "gap:2px") { mut b =>
+                    let dow = if is_today { "Today" } else { std.time.weekday_short(std.time.weekday(day.date)) }
+                    b.element("span", [("class", "day__dow")], dow)
+                    b.element("span", [("class", "day__date")], format_jan_2(day.date))
+                }
+                if !day.wods.is_empty() {
+                    b.element("button", [("type", "button"), ("class", "day__wod"), ("data-open-wod", "$i")], "View workout")
+                } else {
+                    b.element("span", [("class", "day__wod day__wod--none")], "No workout")
+                }
+                b.close("div")
+                b.open("div", [("class", "day__classes")])
+                push_day_classes(mut b, day, now_secs)
+                b.close("div")
+                b.close("div")
+            }
+            b.close("div")
+            b.open("div", [("class", "picker")])
+            b.open("div", [("class", "picker__days"), ("role", "tablist")])
+            for i in 0..week.days.len() {
+                let day = week.days[i]
+                let is_today = day.date == today
+                let pcls = if is_today { "picker__day picker__day--today" } else { "picker__day" }
+                let sel = if i == today_idx { "true" } else { "false" }
+                b.open("button", [("type", "button"), ("role", "tab"), ("class", pcls), ("aria-selected", sel), ("data-pick-day", "$i")])
+                b.element("span", [("class", "picker__day__dow")], std.time.weekday_short(std.time.weekday(day.date)))
+                let day_num: u8 = day.date.day
+                b.element("span", [("class", "picker__day__num")], "$day_num")
+                b.element("span", [("class", "picker__day__dot"), ("aria-hidden", "true")], "")
+                b.close("button")
+            }
+            b.close("div")
+            for i in 0..week.days.len() {
+                let day = week.days[i]
+                let pan_attrs: Vec<(str, str)> = [("class", "stack"), ("data-day-panel", "")]
+                if i != today_idx { pan_attrs.push(("hidden", "hidden")) }
+                open_styled(mut b, "div", pan_attrs, "gap:16px") { mut b =>
+                    if !day.wods.is_empty() {
+                        b.element("button", [("type", "button"), ("class", "picker__wod"), ("data-open-wod", "$i")], "View the workout")
+                    } else {
+                        b.element("span", [("class", "picker__wod picker__wod--none")], "No workout posted")
+                    }
+                    b.open("div", [("class", "picker__panel")])
+                    push_day_classes(mut b, day, now_secs)
+                    b.close("div")
+                }
+            }
+            b.close("div")
+        }
+
+        b.open("dialog", [("class", "dialog dialog--class"), ("tabindex", "-1"), ("data-class-dialog", ""), ("aria-labelledby", "class-dialog-title")])
+        b.open("div", [("class", "dialog__inner")])
+        open_styled(mut b, "div", [("class", "stack")], "gap:6px") { mut b =>
+            b.element("span", [("class", "label")], "Reserve a spot")
+            b.element("h3", [("id", "class-dialog-title"), ("data-field", "name")], "")
+        }
+        b.open("div", [("class", "facts")])
+        b.open("div", [("class", "fact")])
+        b.element("span", [], "When")
+        b.element("span", [("data-field", "when")], "")
+        b.close("div")
+        b.open("div", [("class", "fact")])
+        b.element("span", [], "Coach")
+        b.element("span", [("data-field", "coach")], "")
+        b.close("div")
+        b.open("div", [("class", "fact")])
+        b.element("span", [], "Spots")
+        b.element("span", [("data-field", "spots")], "")
+        b.close("div")
+        b.close("div")
+        open_styled(mut b, "div", [("class", "stack")], "gap:10px") { mut b =>
+            b.element("a", [("class", "btn btn--primary btn--block"), ("href", "#schedule"), ("data-field", "url"), ("target", "_blank"), ("rel", "noopener")], "Reserve spot")
+            b.element("button", [("type", "button"), ("class", "btn btn--ghost btn--block"), ("data-close-dialog", "")], "Close")
+        }
+        b.close("div")
+        b.close("dialog")
+
+        for i in 0..week.days.len() {
+            let day = week.days[i]
+            if !day.wods.is_empty() {
+                b.open("dialog", [("class", "dialog dialog--wod"), ("tabindex", "-1"), ("data-wod-dialog", "$i"), ("aria-label", "Workout of the day, ${format_monday_jan_2(day.date)}")])
+                b.open("div", [("class", "dialog__inner")])
+                b.open("div", [("class", "wod-head")])
+                b.element("span", [("class", "label")], "Workout • ${format_mon_jan_2(day.date)}")
+                b.open("div", [("class", "wod-actions")])
+                b.element("a", [("class", "wod-close"), ("href", "/wod?date=${std.time.format_date(day.date)}"), ("target", "_blank"), ("rel", "noopener"), ("aria-label", "Gym mode: this workout full screen, in a new tab"), ("title", "Gym mode")], "⛶")
+                b.element("button", [("type", "button"), ("class", "wod-close"), ("aria-label", "Close"), ("data-close-dialog", "")], "✕")
+                b.close("div")
+                b.close("div")
+                b.open("div", [("class", "wod-grid")])
+                for w in day.wods {
+                    b.open("div", [("class", "wod-entry")])
+                    if present(w.title()) { b.element("h3", [], w.title()) }
+                    if present(w.workout_description) { b.element("p", [("class", "wod-rx")], w.workout_description.clone()) }
+                    if present(w.wod_instructions) {
+                        b.open("div", [("class", "wod-note")])
+                        b.element("span", [], "Notes")
+                        b.element("p", [], w.wod_instructions.clone())
+                        b.close("div")
+                    }
+                    for lnk in w.links() {
+                        b.element("a", [("class", "wod-link"), ("href", lnk.url.clone()), ("target", "_blank"), ("rel", "noopener")], lnk.title.clone())
+                    }
+                    b.close("div")
+                }
+                b.close("div")
+                b.close("div")
+                b.close("dialog")
+            }
+        }
+        b.close("div")
+    }
+}
+
+priv fn build_gym_jsonld(assets: gantry.assets.Assets, s: Site, origin: str) -> html.Html {
+    let keys = std.buf.new<str>()
+    let values = std.buf.new<std.json.Value>()
+    push_j_kv(mut keys, mut values, "@context", j_str("https://schema.org"))
+    push_j_kv(mut keys, mut values, "@type", j_str("ExerciseGym"))
+    push_j_kv(mut keys, mut values, "name", j_str(SITE_NAME))
+    push_j_kv(mut keys, mut values, "url", j_str("$origin/"))
+    push_j_kv(mut keys, mut values, "description", j_str(DEFAULT_DESCRIPTION))
+    push_j_kv(mut keys, mut values, "image", j_str("$origin${assets.public_path(SHARE_IMAGE)}"))
+    push_j_kv(mut keys, mut values, "logo", j_str("$origin${assets.public_path("app-icon.png")}"))
+    if !s.phone.trim().is_empty() {
+        push_j_kv(mut keys, mut values, "telephone", j_str(s.phone.trim()))
+    }
+    if !s.price_range.trim().is_empty() {
+        push_j_kv(mut keys, mut values, "priceRange", j_str(s.price_range.trim()))
+    }
+    let has_addr = present(s.street_line())
+    if has_addr {
+        let ak = std.buf.new<str>()
+        let av = std.buf.new<std.json.Value>()
+        push_j_kv(mut ak, mut av, "@type", j_str("PostalAddress"))
+        push_j_kv(mut ak, mut av, "streetAddress", j_str(s.street_line()))
+        let csz = s.city_state_zip.trim()
+        let comma_opt: Option<u64> = try { .Some(csz.find(",")?) } catch { NotFound { .. } => .None }
+        if comma_opt is .Some(ci) {
+            let loc = csz[0..ci].trim().clone()
+            if !loc.is_empty() { push_j_kv(mut ak, mut av, "addressLocality", j_str(loc)) }
+            let rest = csz[(ci + 1)..csz.len()].trim().clone()
+            let sp_opt: Option<u64> = try { .Some(rest.find(" ")?) } catch { NotFound { .. } => .None }
+            if sp_opt is .Some(si) {
+                let reg = std.text.ascii_upper_str(rest[0..si].trim())
+                let postal = rest[(si + 1)..rest.len()].trim().clone()
+                if !reg.is_empty() { push_j_kv(mut ak, mut av, "addressRegion", j_str(reg)) }
+                if !postal.is_empty() { push_j_kv(mut ak, mut av, "postalCode", j_str(postal)) }
+                push_j_kv(mut ak, mut av, "addressCountry", j_str("US"))
+            }
+        }
+        push_j_kv(mut keys, mut values, "address", std.json.Value.Object { keys: move ak, values: move av })
+    }
+    if s.google_maps_point() is .Some(pt) {
+        let gk = std.buf.new<str>()
+        let gv = std.buf.new<std.json.Value>()
+        push_j_kv(mut gk, mut gv, "@type", j_str("GeoCoordinates"))
+        push_j_kv(mut gk, mut gv, "latitude", j_str(pt.0))
+        push_j_kv(mut gk, mut gv, "longitude", j_str(pt.1))
+        push_j_kv(mut keys, mut values, "geo", std.json.Value.Object { keys: move gk, values: move gv })
+    }
+    let has_map = if !s.google_maps_cid().is_empty() {
+        "https://maps.google.com/?cid=${s.google_maps_cid()}"
+    } else if has_addr {
+        "https://www.google.com/maps/search/?api=1&query=${url_encode_component(s.full_address())}"
+    } else {
+        ""
+    }
+    if !has_map.is_empty() {
+        push_j_kv(mut keys, mut values, "hasMap", j_str(has_map))
+    }
+    let hours = std.buf.new<std.json.Value>()
+    for sp in s.opening_hours_specs() {
+        let days_v = std.buf.new<std.json.Value>()
+        for d in sp.days { std.buf.push(mut days_v, j_str(d)) }
+        let hk = std.buf.new<str>()
+        let hv = std.buf.new<std.json.Value>()
+        push_j_kv(mut hk, mut hv, "@type", j_str("OpeningHoursSpecification"))
+        push_j_kv(mut hk, mut hv, "dayOfWeek", std.json.Value.List { items: move days_v })
+        push_j_kv(mut hk, mut hv, "opens", j_str(sp.opens))
+        push_j_kv(mut hk, mut hv, "closes", j_str(sp.closes))
+        std.buf.push(mut hours, std.json.Value.Object { keys: move hk, values: move hv })
+    }
+    if std.buf.len(hours) > 0u64 {
+        push_j_kv(mut keys, mut values, "openingHoursSpecification", std.json.Value.List { items: move hours })
+    }
+    let cities = std.buf.new<std.json.Value>()
+    for town in s.areas_served_list() {
+        let ck = std.buf.new<str>()
+        let cv = std.buf.new<std.json.Value>()
+        push_j_kv(mut ck, mut cv, "@type", j_str("City"))
+        push_j_kv(mut ck, mut cv, "name", j_str(town))
+        std.buf.push(mut cities, std.json.Value.Object { keys: move ck, values: move cv })
+    }
+    if std.buf.len(cities) > 0u64 {
+        push_j_kv(mut keys, mut values, "areaServed", std.json.Value.List { items: move cities })
+    }
+    let same_as: Vec<str> = []
+    if is_http_url(s.instagram_url) { same_as.push(s.instagram_url.trim()) }
+    if is_http_url(s.facebook_url) { same_as.push(s.facebook_url.trim()) }
+    let gbp = if !s.google_maps_cid().is_empty() {
+        "https://maps.google.com/?cid=${s.google_maps_cid()}"
+    } else if is_http_url(s.google_maps_url) {
+        s.google_maps_url.trim()
+    } else {
+        ""
+    }
+    if !gbp.is_empty() && !same_as.contains(gbp) { same_as.push(gbp) }
+    if !same_as.is_empty() {
+        let sa_v = std.buf.new<std.json.Value>()
+        for u in same_as { std.buf.push(mut sa_v, j_str(u)) }
+        push_j_kv(mut keys, mut values, "sameAs", std.json.Value.List { items: move sa_v })
+    }
+    let g = std.json.Value.Object { keys: move keys, values: move values }
+    html.build { mut b =>
+        b.json_script("application/ld+json", g, html.Attrs.new().set("id", "gym"))
+    }
+}
+
+pub fn render_home_page(
+    assets: gantry.assets.Assets,
+    store: gantry.storage.Store,
+    pp: PushPressConfig,
+    origin: str,
+    now_secs: i64,
+) -> html.Html needs { sql.Db, std.sys.Fs, std.sys.Clock, http.Client } fails { gantry.web.Error } {
+    let s = try { get_or_create_site()? } catch { _ => fail gantry.web.Error.Internal { message: "failed to load site" } }
+    let pillars = try { list_pillars()? } catch { _ => [] }
+    let services = try { list_services()? } catch { _ => [] }
+    let steps = try { list_steps()? } catch { _ => [] }
+    let options = try { list_membership_options()? } catch { _ => [] }
+    let staff = try { list_staff_members()? } catch { _ => [] }
+    let faqs = try { list_faqs()? } catch { _ => [] }
+    let posts = try { list_instagram_posts()? } catch { _ => [] }
+    let photos = load_page_photos(store, s)
+    let week = load_schedule_week(pp, now_secs, 0, schedule_settings_of(s), false)
+    let year = chicago_today(now_secs).year
+    let links = home_links()
+    let page = page_meta_for(assets, s, origin, "/")
+    page.extra_head = build_gym_jsonld(assets, s, origin)
+
+    let body = html.build { mut b =>
+        b.open("div", [("id", "top")])
+        push_nav(mut b, assets, s)
+        push_hero(mut b, s, photos)
+        push_pillars(mut b, pillars)
+        push_gallery(mut b, s, posts, photos)
+        push_services(mut b, s, services, photos, false, links)
+        push_steps(mut b, s, steps, links)
+        b.open("section", [("id", "schedule"), ("class", "band")])
+        b.html(render_schedule_fragment(s, week, 0, now_secs, false))
+        b.close("section")
+        push_dropin(mut b, s, links)
+        push_membership(mut b, s, options, false, links)
+        push_coaches(mut b, s, staff, photos, links)
+        push_faqs(mut b, s, faqs)
+        push_visit(mut b, assets, s, false)
+        b.html(render_footer(assets, s, year, render_footer_links(s, links)))
+        b.close("div")
+        push_start_dialog(mut b, s)
+        push_form_dialogs(mut b, s)
+        push_chat_widget(mut b, assets, s.chat_location_id, page.theme.accent)
+    }
+    render_site_layout(assets, page, move body)
+}
+
+priv fn render_landing_shell(
+    assets: gantry.assets.Assets,
+    page: PageMeta,
+    s: Site,
+    year: i32,
+    links: PageLinks,
+    move inner: html.Html,
+) -> html.Html {
+    let body = html.build { mut b =>
+        b.open("header", [("class", "page-head")])
+        b.open("div", [("class", "page-head__bar")])
+        b.open("a", [("href", "/"), ("class", "page-head__logo"), ("aria-label", "Valley Built CrossFit — home")])
+        b.html(render_logo_svg(assets, "horizontal", "", ""))
+        b.close("a")
+        b.element("a", [("class", "btn btn--ghost btn--compact"), ("href", "/")], "Back to home")
+        b.close("div")
+        b.close("header")
+        b.open("main", [("class", "landing-page")])
+        b.html(inner)
+        b.close("main")
+        b.html(render_footer(assets, s, year, render_footer_links(s, links)))
+        push_start_dialog(mut b, s)
+        push_form_dialogs(mut b, s)
+        push_chat_widget(mut b, assets, s.chat_location_id, page.theme.accent)
+    }
+    render_site_layout(assets, page, move body)
+}
+
+priv fn push_train_with_us(mut b: html.Buffer, s: Site) {
+    b.open("section", [("class", "band band--raised")])
+    b.open("div", [("class", "wrap landing-cta")])
+    b.open("div", [("class", "section-head")])
+    b.element("span", [("class", "eyebrow")], "Ready to start?")
+    b.element("h2", [("class", "section-title")], "Come train with us")
+    b.close("div")
+    b.open("div", [("class", "landing-cta__actions")])
+    push_start_button(mut b, s, "btn btn--primary", "Get Started for Free")
+    b.element("a", [("class", "btn btn--ghost"), ("href", "/schedule")], "See class schedule")
+    b.element("a", [("class", "btn btn--ghost"), ("href", "/pricing")], "View pricing")
+    b.close("div")
+    b.close("div")
+    b.close("section")
+}
+
+pub fn render_about_page(
+    assets: gantry.assets.Assets,
+    store: gantry.storage.Store,
+    origin: str,
+    now_secs: i64,
+) -> html.Html needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { gantry.web.Error } {
+    let s = try { get_or_create_site()? } catch { _ => fail gantry.web.Error.Internal { message: "failed to load site" } }
+    let pillars = try { list_pillars()? } catch { _ => [] }
+    let staff = try { list_staff_members()? } catch { _ => [] }
+    let photos = load_page_photos(store, s)
+    let links = links_for(["coaches", "visit"])
+    let page = page_meta_for(assets, s, origin, "/about")
+    page.title = "About us — Valley Built CrossFit"
+    page.description = "Meet the owners and coaches at Valley Built CrossFit in Grain Valley, MO. Learn our story, gym values, location, hours, and how to start for free."
+    let inner = html.build { mut b =>
+        b.open("section", [("class", "band landing-intro")])
+        open_styled(mut b, "div", [("class", "wrap stack")], "gap:24px") { mut b =>
+            b.open("div", [("class", "section-head")])
+            b.element("span", [("class", "eyebrow")], str_or(s.hero_eyebrow, "About us"))
+            b.element("h1", [("class", "section-title")], "About Valley Built CrossFit")
+            b.close("div")
+            if present(s.hero_title) || present(s.hero_title_accent) {
+                b.open("p", [("class", "landing-intro__lead")])
+                b.text(s.hero_title.clone())
+                if present(s.hero_title_accent) {
+                    if present(s.hero_title) { b.text(" ") }
+                    b.element("span", [("class", "hero__accent")], s.hero_title_accent.clone())
+                }
+                b.close("p")
+            }
+            if present(s.hero_body) {
+                b.element("p", [("class", "landing-intro__body")], s.hero_body.clone())
+            }
+            let tags = s.hero_tag_list()
+            if !tags.is_empty() {
+                b.open("div", [("class", "hero__tags")])
+                for i in 0..tags.len() {
+                    if i > 0 { b.element("span", [("class", "sep")], "/") }
+                    b.element("span", [], tags[i].clone())
+                }
+                b.close("div")
+            }
+            b.open("div", [("class", "landing-intro__actions")])
+            push_start_button(mut b, s, "btn btn--primary", "Get Started for Free")
+            b.element("a", [("class", "btn btn--ghost"), ("href", "/programs")], "Explore programs")
+            b.close("div")
+        }
+        b.close("section")
+        push_pillars(mut b, pillars)
+        push_coaches(mut b, s, staff, photos, links)
+        push_visit(mut b, assets, s, true)
+    }
+    render_landing_shell(assets, page, s, chicago_today(now_secs).year, links, move inner)
+}
+
+pub fn render_programs_page(
+    assets: gantry.assets.Assets,
+    store: gantry.storage.Store,
+    origin: str,
+    now_secs: i64,
+) -> html.Html needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { gantry.web.Error } {
+    let s = try { get_or_create_site()? } catch { _ => fail gantry.web.Error.Internal { message: "failed to load site" } }
+    let services = try { list_services()? } catch { _ => [] }
+    let steps = try { list_steps()? } catch { _ => [] }
+    let photos = load_page_photos(store, s)
+    let links = if steps.is_empty() { links_for(["services", "dropin"]) } else { links_for(["services", "expect", "dropin"]) }
+    let page = page_meta_for(assets, s, origin, "/programs")
+    page.title = "Programs & services — Valley Built CrossFit"
+    page.description = "Explore coached CrossFit classes, recovery studio services, personal training, and drop-in workouts at Valley Built CrossFit in Grain Valley, MO."
+    let inner = html.build { mut b =>
+        push_services(mut b, s, services, photos, true, links)
+        if !steps.is_empty() { push_steps(mut b, s, steps, links) }
+        push_dropin(mut b, s, links)
+        push_train_with_us(mut b, s)
+    }
+    render_landing_shell(assets, page, s, chicago_today(now_secs).year, links, move inner)
+}
+
+pub fn render_pricing_page(
+    assets: gantry.assets.Assets,
+    origin: str,
+    now_secs: i64,
+) -> html.Html needs { sql.Db, std.sys.Clock } fails { gantry.web.Error } {
+    let s = try { get_or_create_site()? } catch { _ => fail gantry.web.Error.Internal { message: "failed to load site" } }
+    let options = try { list_membership_options()? } catch { _ => [] }
+    let links = links_for(["membership", "trial", "dropin"])
+    let page = page_meta_for(assets, s, origin, "/pricing")
+    page.title = "Pricing & memberships — Valley Built CrossFit"
+    page.description = "Compare CrossFit membership options, drop-in passes, free intro sessions, and free trial classes at Valley Built CrossFit in Grain Valley, MO."
+    let bs = site_bookings(s)
+    let inner = html.build { mut b =>
+        push_membership(mut b, s, options, true, links)
+        b.open("section", [("id", "trial"), ("class", "band band--raised")])
+        open_styled(mut b, "div", [("class", "wrap stack")], "gap:28px") { mut b =>
+            b.open("div", [("class", "section-head")])
+            b.element("span", [("class", "eyebrow")], "Try it free")
+            b.element("h2", [("class", "section-title")], "Start for free")
+            b.close("div")
+            if !bs.is_empty() {
+                b.open("div", [("class", "trial-grid")])
+                for item in bs {
+                    b.open("div", [("class", "trial-card")])
+                    b.element("h3", [], item.name.clone())
+                    if present(item.body) { b.element("p", [("class", "prose")], item.body.clone()) }
+                    b.open("div", [("class", "trial-card__cta")])
+                    b.element("a", [("href", calendar_url(item.calendar)), ("class", "btn btn--primary"), ("target", "_blank"), ("rel", "noopener"), ("data-open-start", item.key.clone())], "Book ${std.text.ascii_lower_str(item.name)}")
+                    b.close("div")
+                    b.close("div")
+                }
+                b.close("div")
+            } else {
+                b.open("div", [("class", "landing-cta__actions")])
+                push_start_button(mut b, s, "btn btn--primary", "Get Started for Free")
+                b.element("a", [("class", "btn btn--ghost"), ("href", "/schedule")], "See class schedule")
+                b.close("div")
+            }
+        }
+        b.close("section")
+        push_dropin(mut b, s, links)
+    }
+    render_landing_shell(assets, page, s, chicago_today(now_secs).year, links, move inner)
+}
+
+pub fn render_area_page(
+    assets: gantry.assets.Assets,
+    store: gantry.storage.Store,
+    origin: str,
+    now_secs: i64,
+    a: AreaSpec,
+) -> html.Html needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { gantry.web.Error } {
+    let s = try { get_or_create_site()? } catch { _ => fail gantry.web.Error.Internal { message: "failed to load site" } }
+    let services = try { list_services()? } catch { _ => [] }
+    let staff = try { list_staff_members()? } catch { _ => [] }
+    let photos = load_page_photos(store, s)
+    let links = links_for(["services", "coaches", "visit"])
+    let page = page_meta_for(assets, s, origin, a.path)
+    page.title = "CrossFit near ${a.town}, MO — $SITE_NAME"
+    page.description = a.description.clone()
+    let inner = html.build { mut b =>
+        b.open("section", [("class", "band landing-intro")])
+        open_styled(mut b, "div", [("class", "wrap stack")], "gap:24px") { mut b =>
+            b.open("div", [("class", "section-head")])
+            b.element("span", [("class", "eyebrow")], "${a.town}, Missouri")
+            b.element("h1", [("class", "section-title")], "CrossFit near ${a.town}")
+            b.close("div")
+            b.element("p", [("class", "landing-intro__lead")], a.lead.clone())
+            b.element("p", [("class", "landing-intro__body")], a.intro.clone())
+            b.open("div", [("class", "landing-intro__actions")])
+            push_start_button(mut b, s, "btn btn--primary", "Get Started for Free")
+            b.element("a", [("class", "btn btn--ghost"), ("href", "#visit")], "Get directions")
+            b.close("div")
+        }
+        b.close("section")
+
+        b.open("section", [("id", "services"), ("class", "band")])
+        b.open("div", [("class", "wrap stack services"), ("data-services", "")])
+        b.open("div", [("class", "section-head")])
+        b.element("span", [("class", "eyebrow")], "All on one campus")
+        b.element("h2", [("class", "section-title")], a.offer_title.clone())
+        b.element("p", [("class", "area-offer")], a.offer.clone())
+        b.close("div")
+        push_service_grid(mut b, s, services, photos, links)
+        b.close("div")
+        b.close("section")
+
+        b.open("section", [("id", "visit"), ("class", "visit")])
+        b.open("div", [("class", "visit__inner")])
+        b.open("div", [("class", "visit__card")])
+        b.element("span", [("class", "eyebrow")], "Getting here")
+        b.element("h2", [], "From ${a.town}")
+        b.element("p", [("class", "route__drive")], a.drive.clone())
+        b.open("ol", [("class", "route__steps")])
+        for st in a.steps { b.element("li", [], st.clone()) }
+        b.close("ol")
+        b.open("div", [("class", "visit__facts")])
+        b.open("div", [])
+        b.element("h4", [], "Address")
+        b.text(s.street_line())
+        b.void_element("br", [])
+        b.text(s.city_state_zip.clone())
+        b.close("div")
+        if present(s.phone) {
+            b.open("div", [])
+            b.element("h4", [], "Need a hand?")
+            b.element("a", [("href", s.phone_href())], s.phone.clone())
+            b.close("div")
+        }
+        b.close("div")
+        b.open("div", [("class", "visit__actions")])
+        push_directions_menu(mut b, assets, s, "btn btn--primary")
+        b.element("a", [("class", "btn btn--ghost"), ("href", "/schedule")], "Class schedule")
+        b.close("div")
+        b.close("div")
+        b.open("div", [("class", "visit__map")])
+        b.element("iframe", [("title", "Map of the drive from ${a.town} to ${s.full_address()}"), ("src", route_embed_url(a, s)), ("loading", "lazy"), ("referrerpolicy", "no-referrer-when-downgrade"), ("allowfullscreen", "")], "")
+        b.close("div")
+        b.close("div")
+        b.close("section")
+
+        b.open("section", [("id", "community"), ("class", "band")])
+        b.open("div", [("class", "wrap split area-community")])
+        b.open("div", [("class", "section-head")])
+        b.element("span", [("class", "eyebrow")], "Community")
+        b.element("h2", [("class", "section-title")], a.community_title.clone())
+        b.close("div")
+        b.open("div", [("class", "area-community__body")])
+        for para in a.community { b.element("p", [], para.clone()) }
+        push_contact_link(mut b, s, "btn btn--ghost", "Talk to us")
+        b.close("div")
+        b.close("div")
+        b.close("section")
+
+        push_coaches(mut b, s, staff, photos, links)
+        push_train_with_us(mut b, s)
+    }
+    render_landing_shell(assets, page, s, chicago_today(now_secs).year, links, move inner)
+}
+
+pub fn parse_week_offset(raw: Option<str>) -> i64 {
+    let .Some(s) = raw else { return 0 }
+    let t = s.trim()
+    let n = try { std.num.parse_i64(t)? } catch { _ => 0 }
+    std.num.clamp<i64>(n, 0, SCHEDULE_MAX_OFFSET)
+}
+
+pub fn render_schedule_page(
+    assets: gantry.assets.Assets,
+    pp: PushPressConfig,
+    origin: str,
+    now_secs: i64,
+    week_param: Option<str>,
+) -> (html.Html, bool) needs { sql.Db, std.sys.Clock, http.Client } fails { gantry.web.Error } {
+    let s = try { get_or_create_site()? } catch { _ => fail gantry.web.Error.Internal { message: "failed to load site" } }
+    let offset = parse_week_offset(week_param)
+    let week = load_schedule_week(pp, now_secs, offset, schedule_settings_of(s), true)
+    let has_week_q = week_param.is_some()
+    let page = page_meta_for(assets, s, origin, "/schedule")
+    page.title = "Class schedule — Valley Built CrossFit"
+    page.description = "Weekly CrossFit class schedule and workouts at Valley Built CrossFit in Grain Valley, MO. View class times, coaches, open spots, and reserve your place."
+    page.noindex = has_week_q
+    let body = html.build { mut b =>
+        b.open("header", [("class", "schedule-page__head")])
+        b.open("div", [("class", "schedule-page__bar")])
+        b.open("a", [("href", "/"), ("class", "schedule-page__logo"), ("aria-label", "Valley Built CrossFit — home")])
+        b.html(render_logo_svg(assets, "horizontal", "", ""))
+        b.close("a")
+        b.element("a", [("class", "btn btn--ghost btn--compact"), ("href", "/")], "Back to home")
+        b.close("div")
+        b.close("header")
+        b.open("main", [("id", "schedule"), ("class", "schedule-page")])
+        b.html(render_schedule_fragment(s, week, offset, now_secs, true))
+        b.close("main")
+        b.html(render_footer(assets, s, chicago_today(now_secs).year, html.Html.empty()))
+    }
+    (render_site_layout(assets, page, move body), has_week_q)
+}
+
+pub fn render_wod_page(
+    assets: gantry.assets.Assets,
+    now_secs: i64,
+    date_param: Option<str>,
+) -> html.Html needs { sql.Db } {
+    let day = chicago_today(now_secs)
+    if date_param is .Some(raw) {
+        let parsed_opt: Option<std.time.Date> = try { .Some(std.time.parse_date(raw.trim())?) } catch { _ => .None }
+        if parsed_opt is .Some(parsed) {
+            day = parsed
+        }
+    }
+    let ds = std.time.format_date(day)
+    let wods_map = try { list_wods_between(ds.clone(), ds.clone())? } catch { _ => Map.new<str, Vec<Wod>>() }
+    let wods = wods_map.lookup(ds) ?? []
+    let body = html.build { mut b =>
+        b.open("main", [("class", "wod"), ("data-wod", "")])
+        b.element("p", [("class", "wod__date")], "Workout of the day • ${format_monday_jan_2(day)}")
+        if wods.is_empty() {
+            b.element("h1", [("class", "wod__name wod__none")], "Rest day")
+        } else {
+            b.open("div", [("class", "wod__grid")])
+            for w in wods {
+                b.open("div", [("class", "wod__entry")])
+                if present(w.title()) { b.element("h1", [("class", "wod__name")], w.title()) }
+                if present(w.workout_description) { b.element("p", [("class", "wod__rx")], w.workout_description.clone()) }
+                if present(w.wod_instructions) { b.element("p", [("class", "wod__note")], w.wod_instructions.clone()) }
+                b.close("div")
+            }
+            b.close("div")
+        }
+        b.close("main")
+    }
+    render_wod_layout(assets, move body)
+}
+
+pub fn render_legal_page(
+    assets: gantry.assets.Assets,
+    origin: str,
+    now_secs: i64,
+    is_privacy: bool,
+) -> html.Html needs { sql.Db, std.sys.Clock } fails { gantry.web.Error } {
+    let s = try { get_or_create_site()? } catch { _ => fail gantry.web.Error.Internal { message: "failed to load site" } }
+    let path = if is_privacy { "/privacy-policy" } else { "/terms-of-use" }
+    let title = if is_privacy { "Privacy policy" } else { "Terms of use" }
+    let page = page_meta_for(assets, s, origin, path)
+    page.title = "$title — Valley Built CrossFit"
+    page.description = if is_privacy {
+        "Valley Built CrossFit's privacy policy: what the site collects and what it's used for."
+    } else {
+        "The terms of use for Valley Built CrossFit's website."
+    }
+    let body = html.build { mut b =>
+        b.open("main", [("class", "legal")])
+        b.open("div", [("class", "legal__inner")])
+        b.open("a", [("href", "/"), ("class", "legal__logo"), ("aria-label", "Valley Built CrossFit — home")])
+        b.html(render_logo_svg(assets, "horizontal", "", ""))
+        b.close("a")
+        b.element("span", [("class", "eyebrow")], "Legal")
+        b.element("h1", [], title)
+        b.open("div", [("class", "legal__body")])
+        if is_privacy {
+            b.element("p", [], "Your privacy is very important to us. Accordingly, we have developed this Policy in order for you to understand how we collect, use, communicate and disclose and make use of personal information. The following outlines our privacy policy.")
+            b.open("ul", [])
+            b.element("li", [], "Before or at the time of collecting personal information, we will identify the purposes for which information is being collected.")
+            b.element("li", [], "We will collect and use personal information solely with the objective of fulfilling those purposes specified by us and for other compatible purposes, unless we obtain the consent of the individual concerned or as required by law.")
+            b.element("li", [], "We will only retain personal information as long as necessary for the fulfillment of those purposes.")
+            b.element("li", [], "We will collect personal information by lawful and fair means and, where appropriate, with the knowledge or consent of the individual concerned.")
+            b.element("li", [], "Personal data should be relevant to the purposes for which it is to be used, and, to the extent necessary for those purposes, should be accurate, complete, and up-to-date.")
+            b.element("li", [], "We will protect personal information by reasonable security safeguards against loss or theft, as well as unauthorized access, disclosure, copying, use or modification.")
+            b.element("li", [], "We will make readily available to customers information about our policies and practices relating to the management of personal information.")
+            b.element("li", [], "End-user mobile information will not be shared with third parties/affiliates.")
+            b.element("li", [], "No mobile information will be shared with third parties/affiliates for marketing/promotional purposes. Information sharing to subcontractors in support services, such as customer service is permitted. All other use case categories exclude text messaging originator opt-in data and consent; this information will not be shared with any third parties.")
+            b.close("ul")
+            b.element("p", [], "We are committed to conducting our business in accordance with these principles in order to ensure that the confidentiality of personal information is protected and maintained.")
+        } else {
+            b.element("h2", [], "1. Terms")
+            b.element("p", [], "By accessing this website, you are agreeing to be bound by these website Terms and Conditions of Use, all applicable laws and regulations, and agree that you are responsible for compliance with any applicable local laws.")
+            b.element("h2", [], "2. Use license")
+            b.element("p", [], "Permission is granted to temporarily download one copy of the materials on Valley Built CrossFit’s website for personal, non-commercial transitory viewing only.")
+            b.element("h2", [], "3. Disclaimer")
+            b.element("p", [], "The materials on Valley Built CrossFit’s website are provided “as is”. Valley Built CrossFit makes no warranties, expressed or implied.")
+            b.element("h2", [], "4. Governing law")
+            b.element("p", [], "Any claim relating to Valley Built CrossFit’s website shall be governed by the laws of the State of Missouri without regard to its conflict of law provisions.")
+            b.element("h2", [], "5. Messaging")
+            b.open("ul", [])
+            b.element("li", [], "We may send appointment confirmations, message notifications, and offers for free trial classes to existing clients or new clients who have opted in to receive SMS notifications.")
+            b.element("li", [], "You can cancel the SMS service at any time. Simply text “STOP” to unsubscribe, or reply HELP for assistance. Message and data rates may apply.")
+            b.close("ul")
+        }
+        b.close("div")
+        b.element("a", [("class", "btn btn--ghost"), ("href", "/")], "Back to home")
+        b.close("div")
+        b.close("main")
+        b.html(render_footer(assets, s, chicago_today(now_secs).year, html.Html.empty()))
+    }
+    render_site_layout(assets, page, move body)
+}
+
+pub fn render_error_page(
+    assets: gantry.assets.Assets,
+    origin: str,
+    now_secs: i64,
+    status_code: u16,
+) -> (u16, html.Html) needs { sql.Db, std.sys.Clock } {
+    let (code, heading, msg) = match status_code {
+        404u16 => (404u16, "Page not found", "That link doesn't lead anywhere. It may have moved, or the address may have a typo in it."),
+        422u16 => (422u16, "That didn't go through", "The form was rejected — usually because the page sat open too long. Head back and send it again."),
+        _ => (500u16, "Something broke", "That's on us, not on you. Try again in a minute; if it keeps happening, give us a call."),
+    }
+    let s = try { get_or_create_site()? } catch { _ => Site {} }
+    let page = page_meta_for(assets, s, origin, "")
+    page.title = "$heading — Valley Built CrossFit"
+    page.noindex = true
+    let body = html.build { mut b =>
+        b.open("main", [("class", "error")])
+        b.open("div", [("class", "error__inner")])
+        b.open("a", [("href", "/"), ("class", "error__logo"), ("aria-label", "Valley Built CrossFit — home")])
+        b.html(render_logo_svg(assets, "horizontal", "", ""))
+        b.close("a")
+        b.element("p", [("class", "error__code")], "Error $code")
+        b.element("h1", [], heading)
+        b.element("p", [("class", "error__text")], msg)
+        b.open("div", [("class", "error__actions")])
+        b.element("a", [("class", "btn btn--primary"), ("href", "/")], "Back to home")
+        b.element("a", [("class", "btn btn--ghost"), ("href", "/#schedule")], "See the schedule")
+        b.close("div")
+        b.close("div")
+        b.close("main")
+        b.html(render_footer(assets, s, chicago_today(now_secs).year, html.Html.empty()))
+    }
+    (code, render_site_layout(assets, page, move body))
+}
+
+pub fn render_favicon_response(assets: gantry.assets.Assets, query_v: Option<str>) -> http.Response needs { sql.Db, std.sys.Clock } {
+    let s = try { get_or_create_site()? } catch { _ => Site {} }
+    let accent = s.theme().accent
+    let cc = if (query_v ?? "") == favicon_version(assets, accent) {
+        "max-age=31556952, public"
+    } else {
+        "max-age=300, public"
+    }
+    let svg = favicon_svg_raw(assets).replace("<g class=\"logo-mark\">", "<g class=\"logo-mark\" fill=\"$accent\">")
+    http.Response.text(200u16, svg)
+        .with_content_type("image/svg+xml; charset=utf-8")
+        .with_header("Cache-Control", cc)
+}
+
+priv fn manifest_icon_json(src: str, sizes: str, purpose: str) -> std.json.Value {
+    let k = std.buf.new<str>()
+    let v = std.buf.new<std.json.Value>()
+    push_j_kv(mut k, mut v, "src", j_str(src))
+    push_j_kv(mut k, mut v, "type", j_str("image/png"))
+    push_j_kv(mut k, mut v, "sizes", j_str(sizes))
+    push_j_kv(mut k, mut v, "purpose", j_str(purpose))
+    std.json.Value.Object { keys: move k, values: move v }
+}
+
+pub fn render_manifest_response(assets: gantry.assets.Assets) -> http.Response needs { sql.Db, std.sys.Clock } {
+    let s = try { get_or_create_site()? } catch { _ => Site {} }
+    let bg = s.theme().var_value("--bg")
+    let i192 = assets.public_path("app-icon-192.png")
+    let i512 = assets.public_path("app-icon.png")
+    let icons = std.buf.new<std.json.Value>()
+    std.buf.push(mut icons, manifest_icon_json(i192, "192x192", "any"))
+    std.buf.push(mut icons, manifest_icon_json(i192, "192x192", "maskable"))
+    std.buf.push(mut icons, manifest_icon_json(i512, "512x512", "any"))
+    std.buf.push(mut icons, manifest_icon_json(i512, "512x512", "maskable"))
+    let mk = std.buf.new<str>()
+    let mv = std.buf.new<std.json.Value>()
+    push_j_kv(mut mk, mut mv, "id", j_str("/"))
+    push_j_kv(mut mk, mut mv, "name", j_str(SITE_NAME))
+    push_j_kv(mut mk, mut mv, "short_name", j_str("Valley Built"))
+    push_j_kv(mut mk, mut mv, "description", j_str("Coached CrossFit classes for every body in Grain Valley, Missouri."))
+    push_j_kv(mut mk, mut mv, "lang", j_str("en"))
+    push_j_kv(mut mk, mut mv, "start_url", j_str("/"))
+    push_j_kv(mut mk, mut mv, "scope", j_str("/"))
+    push_j_kv(mut mk, mut mv, "display", j_str("standalone"))
+    push_j_kv(mut mk, mut mv, "background_color", j_str(bg))
+    push_j_kv(mut mk, mut mv, "theme_color", j_str(bg))
+    push_j_kv(mut mk, mut mv, "icons", std.json.Value.List { items: move icons })
+    let manifest = std.json.Value.Object { keys: move mk, values: move mv }
+    let raw = std.json.encode<std.json.Value>(manifest)
+    let pretty = try { std.json.format_pretty(raw.clone())? } catch { _ => raw }
+    http.Response.text(200u16, pretty).with_content_type("application/json; charset=utf-8")
+}
+
+pub fn render_robots_response(origin: str) -> http.Response {
+    http.Response.text(200u16, "User-agent: *\nAllow: /\n\nSitemap: $origin/sitemap.xml\n")
+        .with_content_type("text/plain; charset=utf-8")
+}
+
+pub fn render_sitemap_response(origin: str) -> http.Response {
+    let paths: Vec<str> = ["/", "/about", "/programs", "/schedule", "/pricing"]
+    for a in area_specs() { paths.push(a.path.clone()) }
+    paths.push("/privacy-policy")
+    paths.push("/terms-of-use")
+    let b = std.bytes.Bytes.new()
+    b.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+    b.push_str("<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">")
+    for p in paths {
+        b.push_str("<url><loc>$origin$p</loc></url>")
+    }
+    b.push_str("</urlset>")
+    http.Response.text(200u16, b.to_str() ?? "").with_content_type("application/xml; charset=utf-8")
+}

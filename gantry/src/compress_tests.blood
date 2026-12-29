@@ -1,0 +1,30 @@
+namespace gantry.compress
+
+test "accepts_gzip parses quality values and wildcards" {
+    assert accepts_gzip("gzip, deflate, br")
+    assert accepts_gzip("deflate, GZIP;q=0.5")
+    assert accepts_gzip("*;q=0.8")
+    assert !accepts_gzip("gzip;q=0")
+    assert !accepts_gzip("br, deflate")
+    assert !accepts_gzip("")
+}
+
+test "compressible allows text and structured formats, skips sse and binary" {
+    assert compressible("text/html; charset=utf-8")
+    assert compressible("text/css")
+    assert compressible("application/json")
+    assert compressible("application/javascript")
+    assert compressible("image/svg+xml")
+    assert compressible("application/problem+json")
+    assert !compressible("text/event-stream")
+    assert !compressible("image/webp")
+    assert !compressible("application/octet-stream")
+}
+
+test "gzip_bytes and gunzip_bytes round trip" {
+    let payload = std.bytes.of_str("hello gantry blood compression hello gantry blood compression")
+    let gz = gzip_bytes(payload)
+    assert gz.len() < payload.len()
+    let back = gunzip_bytes(gz)?
+    assert back == payload
+}

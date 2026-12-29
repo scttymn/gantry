@@ -1,0 +1,1325 @@
+namespace valleybuiltcrossfit
+
+pub struct AdminField {
+    pub name: str
+    pub kind: str = "string"
+    pub label: str = ""
+    pub hint: str = ""
+    pub options: Vec<(str, str)> = []
+}
+
+pub struct AdminForm {
+    pub param: str
+    pub action: str
+    pub method: str
+    pub values: Map<str, str>
+    pub errors: Vec<str>
+    pub fields: Vec<AdminField>
+    pub photo_blob: Option<gantry.storage.Blob> = .None
+    pub cancel: str = ""
+    pub section: bool = false
+}
+
+pub struct AdminRow {
+    pub id: i64
+    pub cells: Vec<str>
+}
+
+pub struct SiteSection {
+    pub name: str
+    pub slug: str
+    pub fields: Vec<AdminField>
+}
+
+pub fn humanize_field(name: str) -> str {
+    let base = if name.ends_with("_id") { name[0..(name.len() - 3)].clone() } else { name.clone() }
+    let spaced = base.replace("_", " ")
+    if spaced.is_empty() { return "" }
+    let first = std.text.ascii_upper_str(spaced[0..1].clone())
+    "$first${spaced[1..spaced.len()]}"
+}
+
+priv fn af(name: str, kind: str = "string", label: str = "", hint: str = "", options: Vec<(str, str)> = []) -> AdminField {
+    AdminField {
+        name: name.clone(),
+        kind: kind.clone(),
+        label: if label.is_empty() { humanize_field(name) } else { label.clone() },
+        hint: hint.clone(),
+        options: options.clone(),
+    }
+}
+
+priv fn cta_admin_fields() -> Vec<AdminField> {
+    [
+        af("cta", "select", "Button", "", [
+            ("None", ""),
+            ("Get started (the free intro or trial dialog)", "get_started"),
+            ("See this week's classes", "schedule"),
+            ("Ask about personal training", "personal_training"),
+            ("Custom link", "link"),
+        ]),
+        af("cta_label", "string", "Button text", "For a custom link: the words on the button."),
+        af("cta_url", "string", "Button link", "For a custom link: where the button goes, starting https://. It opens in a new tab."),
+    ]
+}
+
+priv const PHOTO_ALT_READERS: str = "What the photo shows, for people who can't see it: screen readers read it aloud, and search engines read it too."
+
+pub fn site_sections() -> Vec<SiteSection> {
+    [
+        SiteSection {
+            name: "Contact",
+            slug: "contact",
+            fields: [
+                af("phone"), af("email"), af("instagram_url"),
+                af("facebook_url", "string", "Facebook URL", "The gym's Facebook page, starting https://. Shown in the footer and search data. Leave blank to leave it out."),
+                af("google_review_url", "string", "Google review URL", "Direct Google review link, starting https://. Shows a \"Leave us a Google review\" link in the footer. Leave blank to leave it out."),
+                af("address_line1"), af("address_line2"), af("city_state_zip"),
+            ],
+        },
+        SiteSection {
+            name: "Hero",
+            slug: "hero",
+            fields: [
+                af("hero_eyebrow"), af("hero_title"),
+                af("hero_title_accent", "string", "", "Second line, in green."),
+                af("hero_body", "text"),
+                af("hero_tags", "string", "", "Separate with /"),
+                af("hero_photo", "file"),
+                af("hero_photo_alt", "string", "Photo description", "$PHOTO_ALT_READERS For example, \"Members rowing during a morning class.\" Leave blank if it's only decoration."),
+            ],
+        },
+        SiteSection {
+            name: "Get started",
+            slug: "get-started",
+            fields: [
+                af("intro_booking_body", "text", "Free intro", "What a free intro is, under its name in \"Get Started for Free\". Its calendar is in Settings → PushPress."),
+                af("trial_booking_body", "text", "Free trial class", "What a free trial class is."),
+            ],
+        },
+        SiteSection {
+            name: "Services, steps & schedule",
+            slug: "services-steps-schedule",
+            fields: [
+                af("services_intro"), af("steps_eyebrow"), af("steps_title"), af("schedule_intro"),
+            ],
+        },
+        SiteSection {
+            name: "Drop-in",
+            slug: "drop-in",
+            fields: [
+                af("dropin_title"), af("dropin_body", "text"),
+                af("dropin_why_title"), af("dropin_why_body", "text"),
+                af("dropin_price"), af("dropin_price_note"),
+                af("dropin_url", "string", "", "PushPress drop-in plan link."),
+            ],
+        },
+        SiteSection {
+            name: "Membership",
+            slug: "membership",
+            fields: [
+                af("membership_title", "text"), af("membership_body", "text"), af("membership_rate_note"),
+                af("price_range", "string", "", "For search engines, like \"$$\" or \"$75-$175\". Not shown on the page. Leave blank to leave it out."),
+            ],
+        },
+        SiteSection {
+            name: "Find us",
+            slug: "find-us",
+            fields: [
+                af("visit_title"),
+                af("visit_script", "string", "", "Script-font line under the title."),
+                af("areas_served", "string", "", "Towns the gym serves, separated by commas, for search engines. Not shown on the page."),
+                af("google_maps_url", "string", "Google Maps listing", "The gym's page on Google Maps: open it there and copy the link. Leave blank to show the address instead."),
+                af("opening_hours", "text", "", "For search engines, one line per block, e.g. \"Mon-Fri 5:00am-7:30pm\" and \"Sat 8:00am-11:00am\". Leave blank to leave hours out."),
+            ],
+        },
+    ]
+}
+
+pub fn find_site_section(slug: str) -> Option<SiteSection> {
+    for sec in site_sections() {
+        if sec.slug == slug { return .Some(sec.clone()) }
+    }
+    .None
+}
+
+pub fn columns_of_fields(fields: [AdminField]) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in fields {
+        if f.kind != "file" { out.push(f.name.clone()) }
+    }
+    out
+}
+
+pub fn filter_sent(sent: Map<str, str>, allowed: [str]) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    for name in allowed {
+        if sent.lookup(name) is .Some(v) {
+            out.insert(name.clone(), v)
+        }
+    }
+    out
+}
+
+priv fn list_text_snippet(raw: str) -> str {
+    let plain = rich_to_plain(raw)
+    let chars: u64 = 0u64
+    let cut: u64 = plain.len()
+    let pos: u64 = 0u64
+    while pos < plain.len() {
+        let dec = std.text.decode_char(plain, pos)
+        chars += 1
+        if chars == 87u64 { cut = pos + dec.len }
+        pos += dec.len
+    }
+    if chars > 90u64 { "${plain[0..cut]}..." } else { plain }
+}
+
+priv fn int_opt_str(v: Option<i64>) -> str {
+    match v {
+        .Some(n) => "$n",
+        .None => "",
+    }
+}
+
+priv fn parse_opt_int(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t.is_empty() { return .None }
+    try { .Some(std.num.parse_i64(t)?) } catch { _ => .None }
+}
+
+priv fn sql_opt_int(v: Option<i64>) -> sql.Val {
+    match v {
+        .Some(n) => sql.Val.Int(n),
+        .None => sql.Val.Null,
+    }
+}
+
+pub fn time_ago(from_secs: i64, to_secs: i64) -> str {
+    let diff = to_secs - from_secs
+    let abs_diff = if diff < 0 { -diff } else { diff }
+    let minutes = (abs_diff + 30) / 60
+    if minutes < 1 { return "less than a minute" }
+    if minutes < 45 { return gantry.text.count(minutes, "minute") }
+    if minutes < 90 { return "about 1 hour" }
+    if minutes < 1440 { return "about ${gantry.text.count((minutes + 30) / 60, "hour")}" }
+    if minutes < 2520 { return "1 day" }
+    if minutes < 43200 { return gantry.text.count((minutes + 720) / 1440, "day") }
+    if minutes < 86400 { return "about 1 month" }
+    if minutes < 525600 { return gantry.text.count((minutes + 21600) / 43200, "month") }
+    let years = minutes / 525600
+    "about ${gantry.text.count(years, "year")}"
+}
+
+priv fn push_errors_box(mut b: html.Buffer, errs: [str]) {
+    if !errs.is_empty() {
+        b.element("div", [("class", "flash flash--alert")], "${join_sentence(errs)}.")
+    }
+}
+
+priv fn push_delete_button(mut b: html.Buffer, action: str, text: str, confirm: str) {
+    b.open("form", [("class", "button_to"), ("method", "post"), ("action", action.clone()), ("data-confirm", confirm.clone())])
+    b.void_element("input", [("type", "hidden"), ("name", "_method"), ("value", "delete"), ("autocomplete", "off")])
+    b.element("button", [("class", "link-button link-button--danger"), ("type", "submit")], text)
+    b.close("form")
+}
+
+priv fn push_field_input(mut b: html.Buffer, store: gantry.storage.Store, param: str, f: AdminField, value: str, photo: Option<gantry.storage.Blob>) {
+    let fid = "${param}_${f.name}"
+    let fname = "$param[${f.name}]"
+    b.open("div", [("class", "field")])
+    b.element("label", [("for", fid.clone())], f.label.clone())
+    match f.kind {
+        "text" => {
+            b.element("textarea", [("rows", "5"), ("name", fname), ("id", fid)], "\n$value")
+        }
+        "number" => {
+            b.void_element("input", [("type", "number"), ("value", value.clone()), ("name", fname), ("id", fid)])
+        }
+        "secret" => {
+            b.void_element("input", [("type", "password"), ("autocomplete", "off"), ("name", fname), ("id", fid)])
+        }
+        "select" => {
+            b.open("select", [("name", fname), ("id", fid)])
+            for opt in f.options {
+                let attrs: Vec<(str, str)> = [("value", opt.1.clone())]
+                if opt.1 == value { attrs.push(("selected", "selected")) }
+                b.element("option", attrs, opt.0.clone())
+            }
+            b.close("select")
+        }
+        "file" => {
+            if photo is .Some(blob) {
+                b.open("div", [("class", "field__preview")])
+                b.html(render_photo_preview(store, blob))
+                b.open("label", [("class", "check")])
+                b.void_element("input", [("type", "checkbox"), ("name", "$param[remove_${f.name}]"), ("id", "${param}_remove_${f.name}"), ("value", "1")])
+                b.text(" Remove photo")
+                b.close("label")
+                b.close("div")
+            }
+            b.void_element("input", [("accept", "image/*"), ("type", "file"), ("name", fname), ("id", fid)])
+        }
+        _ => {
+            b.void_element("input", [("type", "text"), ("value", value.clone()), ("name", fname), ("id", fid)])
+        }
+    }
+    if !f.hint.is_empty() {
+        b.element("p", [("class", "field__hint")], f.hint.clone())
+    }
+    b.close("div")
+}
+
+priv fn push_record_form(mut b: html.Buffer, store: gantry.storage.Store, f: AdminForm) {
+    let has_file = false
+    for fld in f.fields {
+        if fld.kind == "file" { has_file = true }
+    }
+    let enctype = if has_file { "multipart/form-data" } else { "application/x-www-form-urlencoded" }
+    b.open("form", [("class", "form"), ("action", f.action.clone()), ("accept-charset", "UTF-8"), ("method", "post"), ("enctype", enctype)])
+    if f.method == "patch" {
+        b.void_element("input", [("type", "hidden"), ("name", "_method"), ("value", "patch"), ("autocomplete", "off")])
+    }
+    push_errors_box(mut b, f.errors)
+    if f.section {
+        b.open("fieldset", [("class", "form__section")])
+        for fld in f.fields {
+            let p_blob: Option<gantry.storage.Blob> = if fld.kind == "file" { f.photo_blob.clone() } else { .None }
+            push_field_input(mut b, store, f.param, fld, f.values.lookup(fld.name) ?? "", p_blob)
+        }
+        b.close("fieldset")
+    } else {
+        for fld in f.fields {
+            let p_blob: Option<gantry.storage.Blob> = if fld.kind == "file" { f.photo_blob.clone() } else { .None }
+            push_field_input(mut b, store, f.param, fld, f.values.lookup(fld.name) ?? "", p_blob)
+        }
+    }
+    b.open("div", [("class", "form__actions")])
+    b.void_element("input", [("type", "submit"), ("name", "commit"), ("value", "Save"), ("class", "button")])
+    if !f.cancel.is_empty() {
+        b.element("a", [("href", f.cancel.clone())], "Cancel")
+    }
+    b.close("div")
+    b.close("form")
+}
+
+pub fn admin_page_meta(
+    assets: gantry.assets.Assets,
+    signer: gantry.sign.Signer,
+    mut ctx: gantry.web.Context,
+    title: str,
+    signed_in: bool,
+) -> AdminPageMeta needs { sql.Db, std.sys.Clock, gantry.native.Native } {
+    let s = try { get_or_create_site()? } catch { _ => Site {} }
+    let theme = s.theme()
+    let fav = favicon_path(assets, theme.accent)
+    let notice = ""
+    let alert = ""
+    if ctx.take_flash(signer) is .Some(fl) {
+        if fl.kind == "alert" { alert = fl.message } else { notice = fl.message }
+    }
+    AdminPageMeta {
+        title: title.clone(),
+        theme,
+        favicon_path: fav,
+        signed_in,
+        path: ctx.path.clone(),
+        notice,
+        alert,
+    }
+}
+
+pub fn render_login_page(assets: gantry.assets.Assets, p: AdminPageMeta) -> html.Html {
+    let body = html.build { mut b =>
+        b.open("div", [("class", "auth")])
+        b.html(render_logo_svg(assets, "stacked", "Valley Built CrossFit", "auth__logo"))
+        b.element("h1", [], "Admin sign in")
+        b.open("form", [("class", "form"), ("action", "/login"), ("accept-charset", "UTF-8"), ("method", "post")])
+        b.open("div", [("class", "field")])
+        b.element("label", [("for", "email_address")], "Email")
+        b.void_element("input", [("required", "required"), ("autofocus", "autofocus"), ("autocomplete", "username"), ("type", "email"), ("name", "email_address"), ("id", "email_address")])
+        b.close("div")
+        b.open("div", [("class", "field")])
+        b.element("label", [("for", "password")], "Password")
+        b.void_element("input", [("required", "required"), ("autocomplete", "current-password"), ("maxlength", "72"), ("type", "password"), ("name", "password"), ("id", "password")])
+        b.close("div")
+        b.open("div", [("class", "form__actions")])
+        b.void_element("input", [("type", "submit"), ("name", "commit"), ("value", "Sign in"), ("class", "button")])
+        b.element("a", [("href", "/passwords/new")], "Forgot password?")
+        b.close("div")
+        b.close("form")
+        b.close("div")
+    }
+    render_admin_layout(assets, p, move body)
+}
+
+pub fn render_forgot_password_page(assets: gantry.assets.Assets, p: AdminPageMeta) -> html.Html {
+    let body = html.build { mut b =>
+        b.open("div", [("class", "auth")])
+        b.element("h1", [], "Forgot your password?")
+        b.open("form", [("class", "form"), ("action", "/passwords"), ("accept-charset", "UTF-8"), ("method", "post")])
+        b.open("div", [("class", "field")])
+        b.element("label", [("for", "email_address")], "Email")
+        b.void_element("input", [("required", "required"), ("autofocus", "autofocus"), ("autocomplete", "username"), ("type", "email"), ("name", "email_address"), ("id", "email_address")])
+        b.close("div")
+        b.open("div", [("class", "form__actions")])
+        b.void_element("input", [("type", "submit"), ("name", "commit"), ("value", "Email reset instructions"), ("class", "button")])
+        b.element("a", [("href", "/login")], "Back to sign in")
+        b.close("div")
+        b.close("form")
+        b.close("div")
+    }
+    render_admin_layout(assets, p, move body)
+}
+
+pub fn render_edit_password_page(assets: gantry.assets.Assets, p: AdminPageMeta, token: str) -> html.Html {
+    let body = html.build { mut b =>
+        b.open("div", [("class", "auth")])
+        b.element("h1", [], "Update your password")
+        b.open("form", [("class", "form"), ("action", "/passwords/$token"), ("accept-charset", "UTF-8"), ("method", "post")])
+        b.void_element("input", [("type", "hidden"), ("name", "_method"), ("value", "put"), ("autocomplete", "off")])
+        b.open("div", [("class", "field")])
+        b.element("label", [("for", "password")], "New password")
+        b.void_element("input", [("required", "required"), ("autocomplete", "new-password"), ("maxlength", "72"), ("type", "password"), ("name", "password"), ("id", "password")])
+        b.close("div")
+        b.open("div", [("class", "field")])
+        b.element("label", [("for", "password_confirmation")], "Repeat new password")
+        b.void_element("input", [("required", "required"), ("autocomplete", "new-password"), ("maxlength", "72"), ("type", "password"), ("name", "password_confirmation"), ("id", "password_confirmation")])
+        b.close("div")
+        b.open("div", [("class", "form__actions")])
+        b.void_element("input", [("type", "submit"), ("name", "commit"), ("value", "Save"), ("class", "button")])
+        b.close("div")
+        b.close("form")
+        b.close("div")
+    }
+    render_admin_layout(assets, p, move body)
+}
+
+pub fn render_dashboard_page(
+    assets: gantry.assets.Assets,
+    p: AdminPageMeta,
+    week: ScheduleWeek,
+) -> html.Html {
+    let classes: i64 = 0
+    let reservations: i64 = 0
+    let missing: Vec<std.time.Date> = []
+    for day in week.days {
+        classes += day.classes.len().to_i64()
+        for cl in day.classes { reservations += cl.reserved }
+        if day.wods.is_empty() { missing.push(day.date) }
+    }
+    let label = "${format_jan_2(week.days[0].date)} – ${format_jan_2(week.days[6].date)}"
+    let body = html.build { mut b =>
+        b.open("header", [("class", "admin-head")])
+        b.element("h1", [], "Dashboard")
+        b.close("header")
+        b.open("div", [("class", "cards")])
+        b.open("section", [("class", "card")])
+        b.element("h2", [], "Schedule · $label")
+        if !week.error.is_empty() {
+            b.element("p", [("class", "flash flash--alert")], "PushPress error: ${week.error}")
+        } else {
+            b.open("p", [])
+            b.element("strong", [], "$classes")
+            b.text(" classes this week, ")
+            b.element("strong", [], "$reservations")
+            b.text(" reservations.")
+            b.close("p")
+        }
+        b.element("p", [("class", "muted")], "Classes, coaches and reservations come from PushPress: upcoming classes refresh every minute, and the schedule refreshes every 15 minutes.")
+        b.open("form", [("class", "button_to"), ("method", "post"), ("action", "/admin/schedule/refresh")])
+        b.element("button", [("class", "button button--ghost"), ("type", "submit")], "Refresh now")
+        b.close("form")
+        b.close("section")
+
+        b.open("section", [("class", "card")])
+        b.element("h2", [], "Workouts")
+        if missing.is_empty() {
+            b.element("p", [], "Every day this week has a workout posted.")
+        } else {
+            b.element("p", [], "No workout posted yet for:")
+            b.open("ul", [("class", "plain")])
+            for dt in missing { b.element("li", [], format_monday_jan_2(dt)) }
+            b.close("ul")
+        }
+        b.element("p", [("class", "muted")], "Workouts come from Beyond the Whiteboard and refresh every 10 minutes.")
+        b.element("a", [("class", "button button--ghost"), ("href", "https://coach.btwb.com"), ("target", "_blank"), ("rel", "noopener")], "Open BTWB")
+        b.close("section")
+        b.close("div")
+    }
+    render_admin_layout(assets, p, move body)
+}
+
+pub fn render_resource_index(
+    assets: gantry.assets.Assets,
+    p: AdminPageMeta,
+    slug: str,
+    title: str,
+    singular: str,
+    columns: [str],
+    rows: [AdminRow],
+) -> html.Html {
+    let lower_sing = std.text.ascii_lower_str(singular)
+    let body = html.build { mut b =>
+        b.open("header", [("class", "admin-head")])
+        b.element("h1", [], title)
+        b.element("a", [("class", "button"), ("href", "/admin/$slug/new")], "Add $lower_sing")
+        b.close("header")
+        if rows.is_empty() {
+            b.element("p", [("class", "empty")], "Nothing here yet.")
+        } else {
+            b.open("table", [("class", "table")])
+            b.open("thead", [])
+            b.open("tr", [])
+            for col in columns { b.element("th", [], humanize_field(col)) }
+            b.element("th", [], "")
+            b.close("tr")
+            b.close("thead")
+            b.open("tbody", [])
+            for row in rows {
+                b.open("tr", [])
+                for i in 0..row.cells.len() {
+                    b.open("td", [])
+                    if i == 0 {
+                        let txt = if row.cells[i].trim().is_empty() { "(untitled)" } else { row.cells[i].clone() }
+                        b.element("a", [("href", "/admin/$slug/${row.id}/edit")], txt)
+                    } else {
+                        b.text(row.cells[i].clone())
+                    }
+                    b.close("td")
+                }
+                b.open("td", [("class", "table__actions")])
+                b.element("a", [("href", "/admin/$slug/${row.id}/edit")], "Edit")
+                push_delete_button(mut b, "/admin/$slug/${row.id}", "Delete", "Delete this $lower_sing?")
+                b.close("td")
+                b.close("tr")
+            }
+            b.close("tbody")
+            b.close("table")
+        }
+    }
+    render_admin_layout(assets, p, move body)
+}
+
+pub fn render_resource_form_page(
+    assets: gantry.assets.Assets,
+    store: gantry.storage.Store,
+    p: AdminPageMeta,
+    heading: str,
+    form: AdminForm,
+) -> html.Html {
+    let body = html.build { mut b =>
+        b.open("header", [("class", "admin-head")])
+        b.element("h1", [], heading)
+        b.close("header")
+        push_record_form(mut b, store, form)
+    }
+    render_admin_layout(assets, p, move body)
+}
+
+pub fn render_site_section_page(
+    assets: gantry.assets.Assets,
+    store: gantry.storage.Store,
+    p: AdminPageMeta,
+    name: str,
+    form: AdminForm,
+) -> html.Html {
+    let body = html.build { mut b =>
+        b.open("header", [("class", "admin-head")])
+        b.element("h1", [], name)
+        b.open("p", [("class", "admin-head__note")])
+        b.text("Text for the home page. Line breaks are kept; simple ")
+        b.element("code", [], "<a href=\"…\">")
+        b.text(" links are allowed in longer fields.")
+        b.close("p")
+        b.close("header")
+        push_record_form(mut b, store, form)
+    }
+    render_admin_layout(assets, p, move body)
+}
+
+pub fn render_announcement_page(assets: gantry.assets.Assets, p: AdminPageMeta, s: Site, errs: [str]) -> html.Html {
+    let body = html.build { mut b =>
+        b.open("header", [("class", "admin-head")])
+        b.element("h1", [], "Announcement bar")
+        b.element("p", [("class", "admin-head__note")], "The green strip across the very top of the site. Use it for opening dates, closures, holiday hours — or leave it as a standing line of contact details.")
+        b.close("header")
+        b.open("form", [("class", "form"), ("action", "/admin/announcement"), ("accept-charset", "UTF-8"), ("method", "post")])
+        b.void_element("input", [("type", "hidden"), ("name", "_method"), ("value", "patch"), ("autocomplete", "off")])
+        push_errors_box(mut b, errs)
+        b.open("div", [("class", "field")])
+        b.open("label", [("class", "check")])
+        b.void_element("input", [("value", "0"), ("autocomplete", "off"), ("type", "hidden"), ("name", "site[announcement_visible]")])
+        let chk_attrs: Vec<(str, str)> = [("type", "checkbox"), ("value", "1"), ("name", "site[announcement_visible]"), ("id", "site_announcement_visible")]
+        if s.announcement_visible { chk_attrs.push(("checked", "checked")) }
+        b.void_element("input", chk_attrs)
+        b.text(" Show the bar")
+        b.close("label")
+        b.element("p", [("class", "field__hint")], "Untick to hide it without losing the text.")
+        b.close("div")
+        b.open("div", [("class", "field")])
+        b.element("label", [("for", "site_announcement")], "Text")
+        b.void_element("input", [("placeholder", "Closed Thursday for the holiday — back Friday at 5am"), ("type", "text"), ("value", s.announcement.clone()), ("name", "site[announcement]"), ("id", "site_announcement")])
+        b.element("p", [("class", "field__hint")], "One line. Keep it short so it doesn't wrap on a phone.")
+        b.close("div")
+        b.open("div", [("class", "field")])
+        b.element("label", [("for", "site_announcement_url")], "Link (optional)")
+        b.void_element("input", [("placeholder", "https://…"), ("type", "text"), ("value", s.announcement_url.clone()), ("name", "site[announcement_url]"), ("id", "site_announcement_url")])
+        b.element("p", [("class", "field__hint")], "Makes the whole bar clickable. Leave blank for a plain notice.")
+        b.close("div")
+        b.open("div", [("class", "form__actions")])
+        b.void_element("input", [("type", "submit"), ("name", "commit"), ("value", "Save"), ("class", "button")])
+        b.element("a", [("target", "_blank"), ("href", "/")], "View site ↗")
+        b.close("div")
+        b.close("form")
+    }
+    render_admin_layout(assets, p, move body)
+}
+
+pub fn render_users_index_page(assets: gantry.assets.Assets, p: AdminPageMeta, users: [gantry.auth.User], me_id: i64) -> html.Html {
+    let body = html.build { mut b =>
+        b.open("header", [("class", "admin-head")])
+        b.element("h1", [], "Admins")
+        b.element("a", [("class", "button"), ("href", "/admin/users/new")], "Add admin")
+        b.close("header")
+        b.open("table", [("class", "table")])
+        b.open("thead", [])
+        b.open("tr", [])
+        b.element("th", [], "Email")
+        b.element("th", [], "")
+        b.close("tr")
+        b.close("thead")
+        b.open("tbody", [])
+        for u in users {
+            b.open("tr", [])
+            b.open("td", [])
+            b.element("a", [("href", "/admin/users/${u.id}/edit")], u.email_address.clone())
+            if u.id == me_id { b.text(" (you)") }
+            b.close("td")
+            b.open("td", [("class", "table__actions")])
+            b.element("a", [("href", "/admin/users/${u.id}/edit")], "Edit")
+            if u.id != me_id {
+                push_delete_button(mut b, "/admin/users/${u.id}", "Remove", "Remove ${u.email_address}?")
+            }
+            b.close("td")
+            b.close("tr")
+        }
+        b.close("tbody")
+        b.close("table")
+    }
+    render_admin_layout(assets, p, move body)
+}
+
+pub fn render_user_form_page(assets: gantry.assets.Assets, p: AdminPageMeta, heading: str, action: str, editing: bool, email: str, errs: [str]) -> html.Html {
+    let body = html.build { mut b =>
+        b.open("header", [("class", "admin-head")])
+        b.element("h1", [], heading)
+        b.close("header")
+        b.open("form", [("class", "form"), ("action", action.clone()), ("accept-charset", "UTF-8"), ("method", "post")])
+        if editing {
+            b.void_element("input", [("type", "hidden"), ("name", "_method"), ("value", "patch"), ("autocomplete", "off")])
+        }
+        push_errors_box(mut b, errs)
+        b.open("div", [("class", "field")])
+        b.element("label", [("for", "user_email_address")], "Email")
+        b.void_element("input", [("required", "required"), ("type", "email"), ("value", email.clone()), ("name", "user[email_address]"), ("id", "user_email_address")])
+        b.close("div")
+        b.open("div", [("class", "field")])
+        b.element("label", [("for", "user_password")], "Password")
+        let pw_attrs: Vec<(str, str)> = [("autocomplete", "new-password"), ("type", "password"), ("name", "user[password]"), ("id", "user_password")]
+        if !editing { pw_attrs.push(("required", "required")) }
+        b.void_element("input", pw_attrs)
+        if editing {
+            b.element("p", [("class", "field__hint")], "Leave blank to keep the current password.")
+        }
+        b.close("div")
+        b.open("div", [("class", "field")])
+        b.element("label", [("for", "user_password_confirmation")], "Password confirmation")
+        b.void_element("input", [("autocomplete", "new-password"), ("type", "password"), ("name", "user[password_confirmation]"), ("id", "user_password_confirmation")])
+        b.close("div")
+        b.open("div", [("class", "form__actions")])
+        b.void_element("input", [("type", "submit"), ("name", "commit"), ("value", "Save"), ("class", "button")])
+        b.element("a", [("href", "/admin/users")], "Cancel")
+        b.close("div")
+        b.close("form")
+    }
+    render_admin_layout(assets, p, move body)
+}
+
+pub fn render_theme_settings_page(assets: gantry.assets.Assets, p: AdminPageMeta, s: Site, errs: [str]) -> html.Html {
+    let t = s.theme()
+    let customized = !s.theme_background.is_empty()
+        || !s.theme_text.is_empty()
+        || !s.theme_accent.is_empty()
+        || !s.theme_danger.is_empty()
+        || s.theme_border_width.is_some()
+        || !s.theme_photo_style.is_empty()
+    let parts: Vec<(str, str, str, str)> = [
+        ("background", "Background", t.background.clone(), if present(s.theme_background) { s.theme_background.clone() } else { t.background.clone() }),
+        ("text", "Text", t.text.clone(), if present(s.theme_text) { s.theme_text.clone() } else { t.text.clone() }),
+        ("accent", "Accent", t.accent.clone(), if present(s.theme_accent) { s.theme_accent.clone() } else { t.accent.clone() }),
+        ("danger", "Danger", t.danger.clone(), if present(s.theme_danger) { s.theme_danger.clone() } else { t.danger.clone() }),
+    ]
+    let body = html.build { mut b =>
+        b.open("header", [("class", "admin-head")])
+        b.element("h1", [], "Theme")
+        b.close("header")
+        b.open("form", [("class", "form"), ("action", "/admin/settings/theme"), ("accept-charset", "UTF-8"), ("method", "post")])
+        b.void_element("input", [("type", "hidden"), ("name", "_method"), ("value", "patch"), ("autocomplete", "off")])
+        push_errors_box(mut b, errs)
+        b.open("fieldset", [("class", "form__section"), ("data-theme-editor", ""), ("data-preview-url", "/admin/settings/theme/preview")])
+        b.element("legend", [], "Colors")
+        b.element("p", [("class", "field__hint")], "Pick three colors and every other shade on the site is worked out from them. The sample updates as you go; nothing changes on the site until you save.")
+        b.open("div", [("class", "theme-editor")])
+        b.open("div", [("class", "theme-editor__fields")])
+        for part in parts {
+            b.open("div", [("class", "field")])
+            b.element("label", [("for", "site_theme_${part.0}")], part.1.clone())
+            b.open("div", [("class", "theme-editor__pick")])
+            b.void_element("input", [("type", "color"), ("value", part.2.clone()), ("aria-label", "${part.1} color"), ("data-theme-swatch", part.0.clone())])
+            b.void_element("input", [("maxlength", "7"), ("spellcheck", "false"), ("autocomplete", "off"), ("data-theme-hex", part.0.clone()), ("type", "text"), ("value", part.3.clone()), ("name", "site[theme_${part.0}]"), ("id", "site_theme_${part.0}")])
+            b.close("div")
+            b.close("div")
+        }
+        b.open("p", [("class", "field__hint")])
+        b.text("The defaults are the logo’s colors: black, cream ")
+        b.element("code", [], DEFAULT_TEXT)
+        b.text(" and green ")
+        b.element("code", [], DEFAULT_ACCENT)
+        b.text(". Danger colors delete links and error messages.")
+        b.close("p")
+        b.open("div", [("class", "field")])
+        b.element("label", [("for", "site_theme_border_width")], "Border width")
+        b.open("select", [("data-theme-setting", "border_width"), ("name", "site[theme_border_width]"), ("id", "site_theme_border_width")])
+        for w in MIN_BORDER_WIDTH..=MAX_BORDER_WIDTH {
+            let attrs: Vec<(str, str)> = [("value", "$w")]
+            if w == t.border_width { attrs.push(("selected", "selected")) }
+            b.element("option", attrs, "${w}px")
+        }
+        b.close("select")
+        b.element("p", [("class", "field__hint")], "Every border on the site: buttons, the schedule, cards, class slots. Default ${DEFAULT_BORDER_WIDTH}px.")
+        b.close("div")
+        b.open("div", [("class", "field")])
+        b.element("label", [("for", "site_theme_photo_style")], "Photo style")
+        b.open("select", [("data-theme-setting", "photo_style"), ("name", "site[theme_photo_style]"), ("id", "site_theme_photo_style")])
+        for st in photo_styles() {
+            let attrs: Vec<(str, str)> = [("value", st.key.clone())]
+            if st.key == t.photo_style { attrs.push(("selected", "selected")) }
+            b.element("option", attrs, st.label.clone())
+        }
+        b.close("select")
+        b.element("p", [("class", "field__hint")], "One look for every photo on the site: the hero, services, owners and coaches. Tints use the accent color.")
+        b.close("div")
+        b.close("div")
+        b.element("iframe", [("class", "theme-editor__sample"), ("title", "Color sample"), ("src", "/admin/settings/theme/preview"), ("data-theme-frame", "")], "")
+        b.close("div")
+        b.open("div", [("class", "theme-editor__status")])
+        if customized {
+            b.element("button", [("name", "reset_colors"), ("type", "submit"), ("value", "1"), ("class", "button button--ghost"), ("data-confirm", "Put the site back to the default colors?")], "Reset colors to defaults")
+        } else {
+            b.element("p", [("class", "field__hint")], "Using the default colors.")
+        }
+        b.close("div")
+        b.close("fieldset")
+        b.open("div", [("class", "form__actions")])
+        b.void_element("input", [("type", "submit"), ("name", "commit"), ("value", "Save"), ("class", "button")])
+        b.element("a", [("target", "_blank"), ("href", "/")], "View site ↗")
+        b.close("div")
+        b.close("form")
+    }
+    render_admin_layout(assets, p, move body)
+}
+
+pub fn render_theme_preview_page(
+    assets: gantry.assets.Assets,
+    store: gantry.storage.Store,
+    s: Site,
+    t: Theme,
+) -> html.Html needs { sql.Db, std.sys.Fs } {
+    let photos = load_page_photos(store, s)
+    let page = PageMeta {
+        title: "Color preview",
+        theme: t.clone(),
+        favicon_path: favicon_path(assets, t.accent),
+        noindex: true,
+    }
+    let body = html.build { mut b =>
+        b.open("div", [("class", "theme-sample")])
+        for w in t.warnings() {
+            b.open("div", [("class", "theme-warning")])
+            let label = if w.part == "text" { "Body text" } else { "The accent" }
+            b.open("p", [])
+            b.text("$label is hard to read on this background: ")
+            b.element("strong", [], "${format_ratio_1dp(w.ratio)}:1")
+            b.text(", aim for ${format_ratio_1dp(w.minimum)}:1 or more.")
+            b.close("p")
+            if !w.suggestion.is_empty() {
+                b.open("p", [("class", "theme-warning__fix")])
+                elem_styled(mut b, "span", [("class", "theme-warning__swatch")], "background: ${w.suggestion}", "")
+                b.text(" Closest readable: ")
+                b.element("code", [], w.suggestion.clone())
+                b.text(" (${format_ratio_1dp(contrast(w.suggestion, t.background))}:1) ")
+                b.element("button", [("type", "button"), ("data-theme-suggestion", ""), ("data-part", w.part.clone()), ("data-color", w.suggestion.clone())], "Use this")
+                b.close("p")
+            }
+            b.close("div")
+        }
+        b.element("span", [("class", "eyebrow")], "Book a class")
+        b.open("div", [("class", "hero")])
+        b.open("h1", [("class", "theme-sample__headline")])
+        b.text("Come as you are.")
+        b.void_element("br", [])
+        b.element("span", [], "Build from here.")
+        b.close("h1")
+        b.close("div")
+        if photos.site_hero.is_some() {
+            b.open("div", [("class", "theme-sample__row")])
+            b.html(render_photo(photos, photos.site_hero, "photo theme-sample__photo", "", "280px", false))
+            b.close("div")
+        }
+        b.open("p", [])
+        b.text("Coached CrossFit classes for every body in the valley. ")
+        b.element("a", [("href", "#")], "Read more")
+        b.close("p")
+        b.element("p", [("class", "lede")], "Muted text, for the quieter parts of a page.")
+        b.open("div", [("class", "theme-sample__row")])
+        b.element("a", [("class", "btn btn--primary"), ("href", "#")], "Get Started for Free")
+        b.element("a", [("class", "btn btn--ghost"), ("href", "#")], "See the schedule")
+        b.close("div")
+        b.close("div")
+
+        b.open("section", [("class", "contrast-guide"), ("aria-labelledby", "contrast-guide-title")])
+        b.element("h2", [("id", "contrast-guide-title")], "Contrast")
+        b.element("p", [], "Every place the site puts text on a color. Normal text needs 4.5:1; large text 3:1. Disabled and decorative text has no minimum.")
+        b.open("table", [])
+        b.open("thead", [])
+        b.open("tr", [])
+        b.element("th", [], "Where")
+        b.element("th", [], "Sample")
+        b.element("th", [], "Contrast")
+        b.element("th", [], "Needs")
+        b.element("th", [], "")
+        b.close("tr")
+        b.close("thead")
+        b.open("tbody", [])
+        for pr in t.pairings() {
+            let tr_attrs: Vec<(str, str)> = if !pr.passes() { [("class", "is-failing")] } else { [] }
+            b.open("tr", tr_attrs)
+            b.element("td", [], pr.label.clone())
+            b.open("td", [])
+            elem_styled(mut b, "span", [("class", "contrast-guide__sample")], "color: ${pr.foreground}; background: ${pr.background}", "Aa")
+            b.close("td")
+            b.element("td", [], "${format_ratio_1dp(pr.ratio)}:1")
+            b.element("td", [], if pr.minimum == 0.0 { "—" } else { "${format_ratio_1dp(pr.minimum)}:1" })
+            b.element("td", [], if pr.passes() { "✓" } else { "✗" })
+            b.close("tr")
+        }
+        b.close("tbody")
+        b.close("table")
+        b.close("section")
+    }
+    render_site_layout(assets, page, move body)
+}
+
+pub fn render_photos_settings_page(assets: gantry.assets.Assets, p: AdminPageMeta, quality: str, errs: [str]) -> html.Html {
+    let body = html.build { mut b =>
+        b.open("header", [("class", "admin-head")])
+        b.element("h1", [], "Photos")
+        b.close("header")
+        b.open("form", [("class", "form"), ("action", "/admin/settings/photos"), ("accept-charset", "UTF-8"), ("method", "post")])
+        b.void_element("input", [("type", "hidden"), ("name", "_method"), ("value", "patch"), ("autocomplete", "off")])
+        push_errors_box(mut b, errs)
+        b.open("fieldset", [("class", "form__section")])
+        b.element("legend", [], "Image quality")
+        b.open("div", [("class", "field")])
+        b.element("label", [("for", "site_image_quality")], "Image quality")
+        b.void_element("input", [("min", "40"), ("max", "100"), ("step", "5"), ("type", "number"), ("value", quality.clone()), ("name", "site[image_quality]"), ("id", "site_image_quality")])
+        b.element("p", [("class", "field__hint")], "Uploaded photos are resized and converted to WebP before visitors see them; the originals are kept untouched. 80 is the sweet spot — lower means faster pages, higher means crisper photos.")
+        b.close("div")
+        b.close("fieldset")
+        b.open("div", [("class", "form__actions")])
+        b.void_element("input", [("type", "submit"), ("name", "commit"), ("value", "Save"), ("class", "button")])
+        b.close("div")
+        b.close("form")
+    }
+    render_admin_layout(assets, p, move body)
+}
+
+pub fn pushpress_admin_fields() -> Vec<AdminField> {
+    [
+        af("pushpress_subdomain", "string", "", "e.g. valleybuiltcrossfit for valleybuiltcrossfit.pushpress.com"),
+        af("class_capacity", "number", "", "Spots per class, used to show how many are open."),
+        af("uncapped_class_types", "string", "", "Comma-separated PushPress class types with no cap, e.g. General"),
+        af("chat_location_id", "string", "Chat", "The 20-character Grow location ID (data-location-id in the chat embed code). Leave blank for no chat."),
+        af("intro_booking_id", "string", "Free intro calendar", "PushPress Grow calendar Share link or ID at its end. Leave blank to leave it out."),
+        af("trial_booking_id", "string", "Free trial class calendar", "PushPress Grow free trial calendar link or ID."),
+        af("contact_form_id", "string", "Contact form", "PushPress Grow contact form link or ID. Leave blank to email instead."),
+        af("pause_form_id", "string", "Membership pause form", "PushPress Grow pause form link or ID. Leave blank to leave it out."),
+        af("cancel_form_id", "string", "Membership cancellation form", "PushPress Grow cancellation form link or ID."),
+        af("membership_form_id", "string", "Membership rates form", "PushPress Grow membership rates form link or ID."),
+    ]
+}
+
+pub fn render_pushpress_settings_page(assets: gantry.assets.Assets, store: gantry.storage.Store, p: AdminPageMeta, values: Map<str, str>, errs: [str]) -> html.Html {
+    let body = html.build { mut b =>
+        b.open("header", [("class", "admin-head")])
+        b.element("h1", [], "PushPress")
+        b.element("p", [("class", "admin-head__note")], "The class schedule on the home page comes from PushPress.")
+        b.close("header")
+        b.open("form", [("class", "form"), ("action", "/admin/settings/pushpress"), ("accept-charset", "UTF-8"), ("method", "post")])
+        b.void_element("input", [("type", "hidden"), ("name", "_method"), ("value", "patch"), ("autocomplete", "off")])
+        push_errors_box(mut b, errs)
+        b.open("fieldset", [("class", "form__section")])
+        b.element("legend", [], "Connection")
+        for fld in pushpress_admin_fields() {
+            push_field_input(mut b, store, "site", fld, values.lookup(fld.name) ?? "", .None)
+        }
+        b.close("fieldset")
+        b.open("div", [("class", "form__actions")])
+        b.void_element("input", [("type", "submit"), ("name", "commit"), ("value", "Save"), ("class", "button")])
+        b.close("div")
+        b.close("form")
+    }
+    render_admin_layout(assets, p, move body)
+}
+
+pub fn render_instagram_settings_page(
+    assets: gantry.assets.Assets,
+    store: gantry.storage.Store,
+    p: AdminPageMeta,
+    account: Option<InstagramAccount>,
+    post_count: u64,
+    feed_value: str,
+    errs: [str],
+    now_secs: i64,
+) -> html.Html {
+    let f_vals = Map.new<str, str>()
+    f_vals.insert("feed_url", feed_value.clone())
+    let feed_field = af("feed_url", "string", "Behold feed URL", "From behold.so, with the gym's Instagram connected there: the feed's JSON feed URL, https://feeds.behold.so/ and its ID.")
+    let body = html.build { mut b =>
+        b.open("header", [("class", "admin-head")])
+        b.element("h1", [], "Instagram")
+        b.element("p", [("class", "admin-head__note")], "The home page's gallery shows the connected account's latest posts.")
+        b.close("header")
+        b.open("div", [("class", "form")])
+        b.open("fieldset", [("class", "form__section instagram")])
+        b.element("legend", [], "Instagram account")
+        b.open("div", [("class", "instagram__status")])
+        b.open("dl", [("class", "details")])
+        match account {
+            .None => {
+                b.element("dt", [], "Status")
+                b.element("dd", [], "Not connected. Save the gym's Behold feed below.")
+            }
+            .Some(acct) => {
+                b.element("dt", [], "Account")
+                b.open("dd", [])
+                b.element("a", [("href", "https://www.instagram.com/${acct.username}/"), ("target", "_blank"), ("rel", "noopener")], "@${acct.username}")
+                b.text(", through Behold")
+                b.close("dd")
+                b.element("dt", [], "Last checked")
+                match acct.synced_at {
+                    .Some(ts) => b.element("dd", [], "${time_ago(ts, now_secs)} ago"),
+                    .None => b.element("dd", [], "Not yet"),
+                }
+                b.element("dt", [], "Posts")
+                b.element("dd", [], "$post_count on the home page")
+                if !acct.error.is_empty() {
+                    b.element("dt", [], "Error")
+                    b.element("dd", [("class", "instagram__alert")], acct.error.clone())
+                }
+            }
+        }
+        b.close("dl")
+        if account.is_some() {
+            b.open("div", [("class", "form__actions")])
+            push_delete_button(mut b, "/admin/settings/instagram", "Disconnect", "Disconnect Instagram? The home page's gallery goes until a feed is saved again.")
+            b.close("div")
+        }
+        b.close("div")
+        if account.is_some() {
+            let det_attrs: Vec<(str, str)> = [("class", "reveal")]
+            if !errs.is_empty() { det_attrs.push(("open", "open")) }
+            b.open("details", det_attrs)
+            b.element("summary", [], "Change the feed")
+            push_instagram_feed_form(mut b, store, feed_field, f_vals, errs)
+            b.close("details")
+        } else {
+            push_instagram_feed_form(mut b, store, feed_field, f_vals, errs)
+        }
+        b.close("fieldset")
+        b.close("div")
+    }
+    render_admin_layout(assets, p, move body)
+}
+
+priv fn push_instagram_feed_form(mut b: html.Buffer, store: gantry.storage.Store, fld: AdminField, vals: Map<str, str>, errs: [str]) {
+    b.open("form", [("class", "form"), ("action", "/admin/settings/instagram/feed"), ("accept-charset", "UTF-8"), ("method", "post")])
+    b.void_element("input", [("type", "hidden"), ("name", "_method"), ("value", "patch"), ("autocomplete", "off")])
+    push_errors_box(mut b, errs)
+    push_field_input(mut b, store, "instagram", fld, vals.lookup("feed_url") ?? "", .None)
+    b.open("div", [("class", "form__actions")])
+    b.void_element("input", [("type", "submit"), ("name", "commit"), ("value", "Save"), ("class", "button")])
+    b.close("div")
+    b.close("form")
+}
+
+pub fn pillar_fields() -> Vec<AdminField> {
+    [af("title"), af("body"), af("position", "number")]
+}
+
+pub fn service_fields() -> Vec<AdminField> {
+    let out: Vec<AdminField> = [
+        af("name"),
+        af("blurb", "text", "", "Short text on the service card."),
+        af("photo", "file"),
+        af("photo_alt", "string", "Photo description", "What the photo shows, for search engines. Leave blank if it's only decoration."),
+        af("what_title"), af("what", "text"), af("why_title"), af("why", "text"),
+        af("kicker", "string", "", "Optional script-font line under the details."),
+    ]
+    for f in cta_admin_fields() { out.push(f.clone()) }
+    out.push(af("key", "string", "", "URL-safe id. Leave blank to generate from the name."))
+    out.push(af("position", "number"))
+    out
+}
+
+pub fn step_fields() -> Vec<AdminField> {
+    let out: Vec<AdminField> = [af("title"), af("body", "text")]
+    for f in cta_admin_fields() { out.push(f.clone()) }
+    out.push(af("position", "number"))
+    out
+}
+
+pub fn membership_option_fields() -> Vec<AdminField> {
+    [
+        af("name"),
+        af("description", "string", "", "Simple links are allowed, e.g. <a href=\"#dropin\">See drop-in details</a>"),
+        af("position", "number"),
+    ]
+}
+
+pub fn staff_member_fields() -> Vec<AdminField> {
+    [
+        af("name", "string", "", "Owners appear together in the wide card at the top of the section."),
+        af("kind", "select", "Kind", "", [("Coach", "coach"), ("Owner", "owner")]),
+        af("role"), af("certification"), af("certification_label"),
+        af("bio", "text"), af("photo", "file"),
+        af("photo_alt", "string", "Photo description", "$PHOTO_ALT_READERS Leave blank to use their name."),
+        af("position", "number"),
+    ]
+}
+
+pub fn faq_fields() -> Vec<AdminField> {
+    [
+        af("question"),
+        af("answer", "text", "", "Simple links are allowed."),
+        af("position", "number"),
+    ]
+}
+
+pub fn pillar_rows(list: [Pillar]) -> Vec<AdminRow> {
+    let out: Vec<AdminRow> = []
+    for x in list { out.push(AdminRow { id: x.id, cells: [list_text_snippet(x.title), list_text_snippet(x.body)] }) }
+    out
+}
+
+pub fn service_rows(list: [Service]) -> Vec<AdminRow> {
+    let out: Vec<AdminRow> = []
+    for x in list { out.push(AdminRow { id: x.id, cells: [list_text_snippet(x.name), list_text_snippet(x.blurb)] }) }
+    out
+}
+
+pub fn step_rows(list: [Step]) -> Vec<AdminRow> {
+    let out: Vec<AdminRow> = []
+    for x in list { out.push(AdminRow { id: x.id, cells: [list_text_snippet(x.title), list_text_snippet(x.body)] }) }
+    out
+}
+
+pub fn membership_option_rows(list: [MembershipOption]) -> Vec<AdminRow> {
+    let out: Vec<AdminRow> = []
+    for x in list { out.push(AdminRow { id: x.id, cells: [list_text_snippet(x.name), list_text_snippet(x.description)] }) }
+    out
+}
+
+pub fn staff_member_rows(list: [StaffMember]) -> Vec<AdminRow> {
+    let out: Vec<AdminRow> = []
+    for x in list { out.push(AdminRow { id: x.id, cells: [list_text_snippet(x.name), list_text_snippet(x.kind), list_text_snippet(x.role), list_text_snippet(x.certification)] }) }
+    out
+}
+
+pub fn faq_rows(list: [Faq]) -> Vec<AdminRow> {
+    let out: Vec<AdminRow> = []
+    for x in list { out.push(AdminRow { id: x.id, cells: [list_text_snippet(x.question), list_text_snippet(x.answer)] }) }
+    out
+}
+
+pub fn pillar_values(x: Pillar) -> Map<str, str> {
+    let m = Map.new<str, str>()
+    m.insert("title", x.title.clone())
+    m.insert("body", x.body.clone())
+    m.insert("position", int_opt_str(x.position))
+    m
+}
+
+pub fn service_values(x: Service) -> Map<str, str> {
+    let m = Map.new<str, str>()
+    m.insert("name", x.name.clone())
+    m.insert("blurb", x.blurb.clone())
+    m.insert("photo_alt", x.photo_alt.clone())
+    m.insert("what_title", x.what_title.clone())
+    m.insert("what", x.what.clone())
+    m.insert("why_title", x.why_title.clone())
+    m.insert("why", x.why.clone())
+    m.insert("kicker", x.kicker.clone())
+    m.insert("cta", x.cta.clone())
+    m.insert("cta_label", x.cta_label.clone())
+    m.insert("cta_url", x.cta_url.clone())
+    m.insert("key", x.key.clone())
+    m.insert("position", int_opt_str(x.position))
+    m
+}
+
+pub fn step_values(x: Step) -> Map<str, str> {
+    let m = Map.new<str, str>()
+    m.insert("title", x.title.clone())
+    m.insert("body", x.body.clone())
+    m.insert("cta", x.cta.clone())
+    m.insert("cta_label", x.cta_label.clone())
+    m.insert("cta_url", x.cta_url.clone())
+    m.insert("position", int_opt_str(x.position))
+    m
+}
+
+pub fn membership_option_values(x: MembershipOption) -> Map<str, str> {
+    let m = Map.new<str, str>()
+    m.insert("name", x.name.clone())
+    m.insert("description", x.description.clone())
+    m.insert("position", int_opt_str(x.position))
+    m
+}
+
+pub fn staff_member_values(x: StaffMember) -> Map<str, str> {
+    let m = Map.new<str, str>()
+    m.insert("name", x.name.clone())
+    m.insert("kind", x.kind.clone())
+    m.insert("role", x.role.clone())
+    m.insert("certification", x.certification.clone())
+    m.insert("certification_label", x.certification_label.clone())
+    m.insert("bio", x.bio.clone())
+    m.insert("photo_alt", x.photo_alt.clone())
+    m.insert("position", int_opt_str(x.position))
+    m
+}
+
+pub fn faq_values(x: Faq) -> Map<str, str> {
+    let m = Map.new<str, str>()
+    m.insert("question", x.question.clone())
+    m.insert("answer", x.answer.clone())
+    m.insert("position", int_opt_str(x.position))
+    m
+}
+
+pub fn create_or_update_pillar(id: Option<i64>, v: Map<str, str>) -> Vec<str> needs { sql.Db, std.sys.Clock } fails { gantry.db.Error } {
+    let title = v.lookup("title") ?? ""
+    let body = v.lookup("body") ?? ""
+    let pos = parse_opt_int(v.lookup("position") ?? "")
+    let errs = required_errors("Title", title)
+    if !errs.is_empty() { return errs }
+    let now_s = chicago_now_secs()
+    match id {
+        .None => {
+            let final_pos = match pos { .Some(n) => n, .None => next_position("pillars")? }
+            let _ = gantry.db.exec(
+                "INSERT INTO pillars (title, body, position, created_at, updated_at) VALUES ($1, $2, $3, $4, $4)",
+                [sql.Val.Text(title), sql.Val.Text(body), sql.Val.Int(final_pos), sql.Val.Int(now_s)],
+            )?
+        }
+        .Some(pid) => {
+            let _ = gantry.db.exec(
+                "UPDATE pillars SET title = $1, body = $2, position = $3, updated_at = $4 WHERE id = $5",
+                [sql.Val.Text(title), sql.Val.Text(body), sql_opt_int(pos), sql.Val.Int(now_s), sql.Val.Int(pid)],
+            )?
+        }
+    }
+    let _ = try { gantry.db.bump_version()? } catch { _ => 0 }
+    []
+}
+
+pub fn create_or_update_service(id: Option<i64>, mut v: Map<str, str>, photo_removed: bool) -> (i64, Vec<str>) needs { sql.Db, std.sys.Clock } fails { gantry.db.Error } {
+    let name = v.lookup("name") ?? ""
+    let raw_key = (v.lookup("key") ?? "").trim()
+    let key = if raw_key.is_empty() { parameterize(name) } else { raw_key }
+    v.insert("key", key.clone())
+    let cta = v.lookup("cta") ?? ""
+    let cta_label = (v.lookup("cta_label") ?? "").trim()
+    let cta_url = (v.lookup("cta_url") ?? "").trim()
+    let photo_alt = if photo_removed { "" } else { (v.lookup("photo_alt") ?? "").trim() }
+    let errs = required_errors("Name", name)
+    if key.is_empty() {
+        errs.push("Key can't be blank")
+    } else if !is_valid_service_key(key) {
+        errs.push("Key is invalid")
+    } else if count_services_with_key(key, id ?? 0)? > 0 {
+        errs.push("Key has already been taken")
+    }
+    for e in cta_errors(cta, cta_label, cta_url) { errs.push(e.clone()) }
+    if !errs.is_empty() { return (id ?? 0, errs) }
+    let now_s = chicago_now_secs()
+    let pos = parse_opt_int(v.lookup("position") ?? "")
+    let saved_id: i64 = match id {
+        .None => {
+            let final_pos = match pos { .Some(n) => n, .None => next_position("services")? }
+            let _ = gantry.db.exec(
+                "INSERT INTO services (name, blurb, photo_alt, what_title, what, why_title, why, kicker, cta, cta_label, cta_url, key, position, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $14)",
+                [
+                    sql.Val.Text(name), sql.Val.Text(v.lookup("blurb") ?? ""), sql.Val.Text(photo_alt),
+                    sql.Val.Text(v.lookup("what_title") ?? ""), sql.Val.Text(v.lookup("what") ?? ""),
+                    sql.Val.Text(v.lookup("why_title") ?? ""), sql.Val.Text(v.lookup("why") ?? ""),
+                    sql.Val.Text(v.lookup("kicker") ?? ""), sql.Val.Text(cta), sql.Val.Text(cta_label),
+                    sql.Val.Text(cta_url), sql.Val.Text(key.clone()), sql.Val.Int(final_pos), sql.Val.Int(now_s),
+                ],
+            )?
+            let rows = gantry.db.query_rows("SELECT id FROM services WHERE key = $1 ORDER BY id DESC LIMIT 1", [sql.Val.Text(key)])?
+            if rows.items.is_empty() { 0 } else { rows.items[0].vals[0].as_i64() ?? 0 }
+        }
+        .Some(sid) => {
+            let _ = gantry.db.exec(
+                "UPDATE services SET name = $1, blurb = $2, photo_alt = $3, what_title = $4, what = $5, why_title = $6, why = $7, kicker = $8, cta = $9, cta_label = $10, cta_url = $11, key = $12, position = $13, updated_at = $14 WHERE id = $15",
+                [
+                    sql.Val.Text(name), sql.Val.Text(v.lookup("blurb") ?? ""), sql.Val.Text(photo_alt),
+                    sql.Val.Text(v.lookup("what_title") ?? ""), sql.Val.Text(v.lookup("what") ?? ""),
+                    sql.Val.Text(v.lookup("why_title") ?? ""), sql.Val.Text(v.lookup("why") ?? ""),
+                    sql.Val.Text(v.lookup("kicker") ?? ""), sql.Val.Text(cta), sql.Val.Text(cta_label),
+                    sql.Val.Text(cta_url), sql.Val.Text(key), sql_opt_int(pos), sql.Val.Int(now_s), sql.Val.Int(sid),
+                ],
+            )?
+            sid
+        }
+    }
+    let _ = try { gantry.db.bump_version()? } catch { _ => 0 }
+    (saved_id, [])
+}
+
+pub fn create_or_update_step(id: Option<i64>, v: Map<str, str>) -> Vec<str> needs { sql.Db, std.sys.Clock } fails { gantry.db.Error } {
+    let title = v.lookup("title") ?? ""
+    let body = v.lookup("body") ?? ""
+    let cta = v.lookup("cta") ?? ""
+    let cta_label = (v.lookup("cta_label") ?? "").trim()
+    let cta_url = (v.lookup("cta_url") ?? "").trim()
+    let errs = required_errors("Title", title)
+    for e in cta_errors(cta, cta_label, cta_url) { errs.push(e.clone()) }
+    if !errs.is_empty() { return errs }
+    let now_s = chicago_now_secs()
+    let pos = parse_opt_int(v.lookup("position") ?? "")
+    match id {
+        .None => {
+            let final_pos = match pos { .Some(n) => n, .None => next_position("steps")? }
+            let _ = gantry.db.exec(
+                "INSERT INTO steps (title, body, cta, cta_label, cta_url, position, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $7)",
+                [sql.Val.Text(title), sql.Val.Text(body), sql.Val.Text(cta), sql.Val.Text(cta_label), sql.Val.Text(cta_url), sql.Val.Int(final_pos), sql.Val.Int(now_s)],
+            )?
+        }
+        .Some(sid) => {
+            let _ = gantry.db.exec(
+                "UPDATE steps SET title = $1, body = $2, cta = $3, cta_label = $4, cta_url = $5, position = $6, updated_at = $7 WHERE id = $8",
+                [sql.Val.Text(title), sql.Val.Text(body), sql.Val.Text(cta), sql.Val.Text(cta_label), sql.Val.Text(cta_url), sql_opt_int(pos), sql.Val.Int(now_s), sql.Val.Int(sid)],
+            )?
+        }
+    }
+    let _ = try { gantry.db.bump_version()? } catch { _ => 0 }
+    []
+}
+
+pub fn create_or_update_membership_option(id: Option<i64>, v: Map<str, str>) -> Vec<str> needs { sql.Db, std.sys.Clock } fails { gantry.db.Error } {
+    let name = v.lookup("name") ?? ""
+    let desc = v.lookup("description") ?? ""
+    let errs = required_errors("Name", name)
+    if !errs.is_empty() { return errs }
+    let now_s = chicago_now_secs()
+    let pos = parse_opt_int(v.lookup("position") ?? "")
+    match id {
+        .None => {
+            let final_pos = match pos { .Some(n) => n, .None => next_position("membership_options")? }
+            let _ = gantry.db.exec(
+                "INSERT INTO membership_options (name, description, position, created_at, updated_at) VALUES ($1, $2, $3, $4, $4)",
+                [sql.Val.Text(name), sql.Val.Text(desc), sql.Val.Int(final_pos), sql.Val.Int(now_s)],
+            )?
+        }
+        .Some(mid) => {
+            let _ = gantry.db.exec(
+                "UPDATE membership_options SET name = $1, description = $2, position = $3, updated_at = $4 WHERE id = $5",
+                [sql.Val.Text(name), sql.Val.Text(desc), sql_opt_int(pos), sql.Val.Int(now_s), sql.Val.Int(mid)],
+            )?
+        }
+    }
+    let _ = try { gantry.db.bump_version()? } catch { _ => 0 }
+    []
+}
+
+pub fn create_or_update_staff_member(id: Option<i64>, v: Map<str, str>, photo_removed: bool) -> (i64, Vec<str>) needs { sql.Db, std.sys.Clock } fails { gantry.db.Error } {
+    let name = v.lookup("name") ?? ""
+    let kind = v.lookup("kind") ?? "coach"
+    let errs = required_errors("Name", name)
+    if kind != "coach" && kind != "owner" {
+        errs.push("Kind is not included in the list")
+    }
+    if !errs.is_empty() { return (id ?? 0, errs) }
+    let photo_alt = if photo_removed { "" } else { (v.lookup("photo_alt") ?? "").trim() }
+    let now_s = chicago_now_secs()
+    let pos = parse_opt_int(v.lookup("position") ?? "")
+    let saved_id: i64 = match id {
+        .None => {
+            let final_pos = match pos { .Some(n) => n, .None => next_position("staff_members")? }
+            let _ = gantry.db.exec(
+                "INSERT INTO staff_members (name, kind, role, certification, certification_label, bio, photo_alt, position, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)",
+                [
+                    sql.Val.Text(name), sql.Val.Text(kind), sql.Val.Text(v.lookup("role") ?? ""),
+                    sql.Val.Text(v.lookup("certification") ?? ""), sql.Val.Text(v.lookup("certification_label") ?? ""),
+                    sql.Val.Text(v.lookup("bio") ?? ""), sql.Val.Text(photo_alt), sql.Val.Int(final_pos), sql.Val.Int(now_s),
+                ],
+            )?
+            let rows = gantry.db.query_rows("SELECT MAX(id) FROM staff_members", [])?
+            if rows.items.is_empty() { 0 } else { rows.items[0].vals[0].as_i64() ?? 0 }
+        }
+        .Some(sid) => {
+            let _ = gantry.db.exec(
+                "UPDATE staff_members SET name = $1, kind = $2, role = $3, certification = $4, certification_label = $5, bio = $6, photo_alt = $7, position = $8, updated_at = $9 WHERE id = $10",
+                [
+                    sql.Val.Text(name), sql.Val.Text(kind), sql.Val.Text(v.lookup("role") ?? ""),
+                    sql.Val.Text(v.lookup("certification") ?? ""), sql.Val.Text(v.lookup("certification_label") ?? ""),
+                    sql.Val.Text(v.lookup("bio") ?? ""), sql.Val.Text(photo_alt), sql_opt_int(pos), sql.Val.Int(now_s), sql.Val.Int(sid),
+                ],
+            )?
+            sid
+        }
+    }
+    let _ = try { gantry.db.bump_version()? } catch { _ => 0 }
+    (saved_id, [])
+}
+
+pub fn create_or_update_faq(id: Option<i64>, v: Map<str, str>) -> Vec<str> needs { sql.Db, std.sys.Clock } fails { gantry.db.Error } {
+    let q = v.lookup("question") ?? ""
+    let a = v.lookup("answer") ?? ""
+    let errs = required_errors("Question", q)
+    for e in required_errors("Answer", a) { errs.push(e.clone()) }
+    if !errs.is_empty() { return errs }
+    let now_s = chicago_now_secs()
+    let pos = parse_opt_int(v.lookup("position") ?? "")
+    match id {
+        .None => {
+            let final_pos = match pos { .Some(n) => n, .None => next_position("faqs")? }
+            let _ = gantry.db.exec(
+                "INSERT INTO faqs (question, answer, position, created_at, updated_at) VALUES ($1, $2, $3, $4, $4)",
+                [sql.Val.Text(q), sql.Val.Text(a), sql.Val.Int(final_pos), sql.Val.Int(now_s)],
+            )?
+        }
+        .Some(fid) => {
+            let _ = gantry.db.exec(
+                "UPDATE faqs SET question = $1, answer = $2, position = $3, updated_at = $4 WHERE id = $5",
+                [sql.Val.Text(q), sql.Val.Text(a), sql_opt_int(pos), sql.Val.Int(now_s), sql.Val.Int(fid)],
+            )?
+        }
+    }
+    let _ = try { gantry.db.bump_version()? } catch { _ => 0 }
+    []
+}

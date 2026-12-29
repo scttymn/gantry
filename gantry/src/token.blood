@@ -1,0 +1,28 @@
+namespace gantry.token
+
+pub struct Issued {
+    pub value: str
+    pub digest: str
+}
+
+pub fn new(prefix: str) -> Issued needs { gantry.native.Native } fails { gantry.native.Error } {
+    let raw = gantry.native.Native.random_bytes(32u64)?
+    let encoded = std.enc.base64_str(raw, std.enc.Base64.UrlNoPad)
+    let value = "$prefix$encoded"
+    let d = digest(value)
+    Issued { value, digest: d }
+}
+
+pub fn digest(tok: str) -> str needs { gantry.native.Native } {
+    let sum = gantry.native.Native.sha256(std.bytes.of_str(tok))
+    std.enc.hex_32(sum)
+}
+
+pub fn equal(given: str, expected: str) -> bool needs { gantry.native.Native } {
+    if expected.is_empty() {
+        return false
+    }
+    let g = gantry.native.Native.sha256(std.bytes.of_str(given))
+    let e = gantry.native.Native.sha256(std.bytes.of_str(expected))
+    gantry.native.Native.ct_eq(g, e)
+}

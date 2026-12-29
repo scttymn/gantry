@@ -1,0 +1,54 @@
+namespace gantry.sign
+
+test "sign and verify round trip with purpose isolation" {
+    provide { gantry.native.Live } {
+        let s = Signer.from_str("0123456789abcdef0123456789abcdef")?
+        let tok = s.sign("session", "user:42")
+        assert s.verify("session", tok) == .Some("user:42")
+        assert s.verify("reset", tok) == .None
+        assert s.verify("session", "${tok}x") == .None
+        assert s.verify("session", "bad") == .None
+    }
+}
+
+test "signer rejects short keys" {
+    let res = try {
+        let _ = Signer.from_str("too-short")?
+        false
+    } catch {
+        Error.ShortKey { len } => len == 9,
+        _ => false,
+    }
+    assert res
+}
+
+test "signer signs empty value and handles tampered payload" {
+    provide { gantry.native.Live } {
+        let s = Signer.from_str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")?
+        let tok = s.sign("empty", "")
+        assert s.verify("empty", tok) == .Some("")
+        let s2 = Signer.from_str("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")?
+        assert s2.verify("empty", tok) == .None
+    }
+}
+
+test "key_from_db persists dev key and refuses blank prod secret" {
+    provide { std.sys.Clock.Fixed, gantry.native.Live, sql.sqlite.Memory } {
+        let prod_refused = try {
+            let _ = key_from_db("", false)?
+            false
+        } catch {
+            Error.BlankSecretInProd => true,
+            _ => false,
+        }
+        assert prod_refused
+
+        let k1 = key_from_db("", true)?
+        let k2 = key_from_db("", true)?
+        assert k1.len() == 32
+        assert k1 == k2
+
+        let explicit = key_from_db("0123456789abcdef0123456789abcdef", false)?
+        assert explicit.len() == 32
+    }
+}

@@ -1,0 +1,581 @@
+namespace gantry.db
+
+@derive(Copy, Eq, Show)
+pub enum Engine {
+    Sqlite
+    Postgres
+}
+
+@derive(Eq, Show)
+pub enum Target {
+    SqliteMemory
+    SqliteFile { path: str }
+    Postgres { url: str }
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    InvalidUrl { detail: str }
+    InvalidMigration { name: str, detail: str }
+    DuplicateVersion { version: i64, first: str, second: str }
+    UnknownAppliedVersion { version: i64 }
+    Irreversible { name: str }
+    InvalidTableName { table: str }
+    Stale
+    NoVersion
+    Sql(sql.Error)
+    Io(std.sys.IoError)
+    MalformedUtf8
+}
+
+pub struct MigrationSource {
+    pub name: str
+    pub sql: str
+}
+
+@derive(Eq, Show)
+pub struct MigrationStatus {
+    pub version: i64
+    pub name: str
+    pub applied: bool
+}
+
+priv struct ParsedMigration {
+    version: i64
+    name: str
+    up_sql: str
+    down_sql: str
+}
+
+pub fn engine() -> Engine needs { sql.Db } {
+    match sql.Db.dialect() {
+        .Postgres => Engine.Postgres,
+        _ => Engine.Sqlite,
+    }
+}
+
+pub fn parse_url(url: str) -> Target fails { Error } {
+    let trimmed = url.trim()
+    if trimmed.is_empty() {
+        fail Error.InvalidUrl { detail: "database URL is empty" }
+    }
+    if trimmed == "sqlite::memory:" || trimmed == "sqlite://:memory:" || trimmed == ":memory:" {
+        return Target.SqliteMemory
+    }
+    if trimmed.starts_with("sqlite:///") {
+        let path = trimmed[9..trimmed.len()].clone()
+        if path.is_empty() {
+            fail Error.InvalidUrl { detail: "sqlite URL has empty path" }
+        }
+        return Target.SqliteFile { path }
+    }
+    if trimmed.starts_with("sqlite:") {
+        let path = trimmed[7..trimmed.len()].clone()
+        if path.is_empty() {
+            fail Error.InvalidUrl { detail: "sqlite URL has empty path" }
+        }
+        return Target.SqliteFile { path }
+    }
+    if trimmed.starts_with("postgres://") || trimmed.starts_with("postgresql://") {
+        return Target.Postgres { url: trimmed.clone() }
+    }
+    fail Error.InvalidUrl { detail: "unsupported database URL scheme: $trimmed" }
+}
+
+pub fn val_str(v: sql.Val) -> str {
+    match v {
+        sql.Val.Text(s) => s.clone(),
+        _ => "",
+    }
+}
+
+pub fn query_rows(s: str, params: [sql.Val]) -> sql.Rows needs { sql.Db } fails { Error } {
+    let out = try {
+        sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Query, s, params, 0u64)?
+    } catch {
+        e => fail Error.Sql(e),
+    }
+    match out {
+        sql.BatchOut.Rows { rows } => rows,
+        sql.BatchOut.Exec { .. } => sql.Rows { columns: [], items: [] },
+    }
+}
+
+pub fn tx_query_rows(tx: sql.Tx, s: str, params: [sql.Val]) -> sql.Rows needs { sql.Db } fails { Error } {
+    let out = try {
+        sql.Db.run(sql.TxScope.In(tx.id()), sql.BatchKind.Query, s, params, 0u64)?
+    } catch {
+        e => fail Error.Sql(e),
+    }
+    match out {
+        sql.BatchOut.Rows { rows } => rows,
+        sql.BatchOut.Exec { .. } => sql.Rows { columns: [], items: [] },
+    }
+}
+
+pub fn tx_exec(tx: sql.Tx, s: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { Error } {
+    let out = try {
+        sql.Db.run(sql.TxScope.In(tx.id()), sql.BatchKind.Exec, s, params, 0u64)?
+    } catch {
+        e => fail Error.Sql(e),
+    }
+    match out {
+        sql.BatchOut.Exec { changes } => changes,
+        sql.BatchOut.Rows { .. } => 0,
+    }
+}
+
+pub fn exec(s: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { Error } {
+    try {
+        sql.exec(s, params)?
+    } catch {
+        e => fail Error.Sql(e),
+    }
+}
+
+priv fn is_valid_ident(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (i > 0 && c >= '0' && c <= '9')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_statement_line(line: str) -> bool {
+    let t = line.trim()
+    !t.is_empty() && !t.starts_with("--")
+}
+
+priv fn has_statements(s: str) -> bool {
+    for line in s.lines() {
+        if is_statement_line(line) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_migration(src: MigrationSource) -> ParsedMigration fails { Error } {
+    let name = src.name.clone()
+    let us_opt: Option<u64> = try { .Some(name.find("_")?) } catch { NotFound { .. } => .None }
+    let .Some(us) = us_opt else {
+        fail Error.InvalidMigration {
+            name,
+            detail: "name must start with '<version>_' (e.g. 20260929120000_create_posts.sql)",
+        }
+    }
+    if us == 0 {
+        fail Error.InvalidMigration { name, detail: "missing numeric version prefix" }
+    }
+    let ver_str = name[0..us].clone()
+    let version = try {
+        std.num.parse_i64(ver_str)?
+    } catch {
+        Malformed { .. } | std.Overflow { .. } => fail Error.InvalidMigration { name, detail: "invalid version number" },
+    }
+    if version < 1 {
+        fail Error.InvalidMigration { name, detail: "version must be >= 1" }
+    }
+
+    // phase: 0 = preamble, 1 = up, 2 = down
+    let phase: u64 = 0
+    let up_buf = std.bytes.Bytes.new()
+    let down_buf = std.bytes.Bytes.new()
+    let line_no: u64 = 0
+
+    for line in src.sql.lines() {
+        line_no += 1
+        let trimmed = line.trim()
+        let is_up = trimmed == "-- migrate:up" || trimmed == "-- +goose Up"
+        let is_down = trimmed == "-- migrate:down" || trimmed == "-- +goose Down"
+        if is_up {
+            if phase != 0 {
+                fail Error.InvalidMigration { name, detail: "line $line_no: -- migrate:up is out of place" }
+            }
+            phase = 1
+            continue
+        }
+        if is_down {
+            if phase != 1 {
+                fail Error.InvalidMigration { name, detail: "line $line_no: -- migrate:down is out of place" }
+            }
+            phase = 2
+            continue
+        }
+        if phase == 0 {
+            if is_statement_line(line) {
+                fail Error.InvalidMigration { name, detail: "line $line_no: SQL before -- migrate:up" }
+            }
+        } else if phase == 1 {
+            up_buf.push_str(line)
+            up_buf.push_byte('\n')
+        } else {
+            down_buf.push_str(line)
+            down_buf.push_byte('\n')
+        }
+    }
+    if phase == 0 {
+        fail Error.InvalidMigration { name, detail: "missing -- migrate:up marker" }
+    }
+    let up_sql = try { up_buf.to_str()? } catch { Malformed { .. } => fail Error.MalformedUtf8 }
+    let down_sql = try { down_buf.to_str()? } catch { Malformed { .. } => fail Error.MalformedUtf8 }
+    ParsedMigration { version, name, up_sql, down_sql }
+}
+
+priv fn parse_all(sources: [MigrationSource]) -> Vec<ParsedMigration> fails { Error } {
+    let parsed: Vec<ParsedMigration> = []
+    for s in sources {
+        parsed.push(parse_migration(s)?)
+    }
+    parsed.sort_by { a, b => a.version.cmp(b.version) }
+    for i in 1..parsed.len() {
+        if parsed[i].version == parsed[i - 1].version {
+            fail Error.DuplicateVersion {
+                version: parsed[i].version,
+                first: parsed[i - 1].name.clone(),
+                second: parsed[i].name.clone(),
+            }
+        }
+    }
+    parsed
+}
+
+priv fn split_statements(script: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let buf = std.bytes.Bytes.new()
+    let in_single = false
+    let in_double = false
+    let in_line_comment = false
+    let i: u64 = 0
+    while i < script.len() {
+        let c = script.byte(i)
+        if in_line_comment {
+            if c == '\n' {
+                in_line_comment = false
+                buf.push_byte('\n')
+            }
+            i += 1
+            continue
+        }
+        if !in_single && !in_double && c == '-' && i + 1 < script.len() && script.byte(i + 1) == '-' {
+            in_line_comment = true
+            i += 2
+            continue
+        }
+        if c == '\'' && !in_double {
+            in_single = !in_single
+            buf.push_byte(c)
+            i += 1
+            continue
+        }
+        if c == '"' && !in_single {
+            in_double = !in_double
+            buf.push_byte(c)
+            i += 1
+            continue
+        }
+        if c == ';' && !in_single && !in_double {
+            let stmt = (buf.to_str() ?? "").trim()
+            if !stmt.is_empty() {
+                out.push(move stmt)
+            }
+            buf.clear()
+            i += 1
+            continue
+        }
+        buf.push_byte(c)
+        i += 1
+    }
+    let tail = (buf.to_str() ?? "").trim()
+    if !tail.is_empty() {
+        out.push(move tail)
+    }
+    out
+}
+
+priv fn exec_section_in_tx_id(tx_id: u64, script: str) needs { sql.Db } fails { Error } {
+    for stmt in split_statements(script) {
+        let out = try {
+            sql.Db.run(sql.TxScope.In(tx_id), sql.BatchKind.Exec, stmt, [], 0u64)?
+        } catch {
+            e => fail Error.Sql(e),
+        }
+        let _ = out
+    }
+}
+
+pub fn tx_query_rows_id(tx_id: u64, s: str, params: [sql.Val]) -> sql.Rows needs { sql.Db } fails { Error } {
+    let out = try {
+        sql.Db.run(sql.TxScope.In(tx_id), sql.BatchKind.Query, s, params, 0u64)?
+    } catch {
+        e => fail Error.Sql(e),
+    }
+    match out {
+        sql.BatchOut.Rows { rows } => rows,
+        sql.BatchOut.Exec { .. } => sql.Rows { columns: [], items: [] },
+    }
+}
+
+pub fn tx_exec_id(tx_id: u64, s: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { Error } {
+    let out = try {
+        sql.Db.run(sql.TxScope.In(tx_id), sql.BatchKind.Exec, s, params, 0u64)?
+    } catch {
+        e => fail Error.Sql(e),
+    }
+    match out {
+        sql.BatchOut.Exec { changes } => changes,
+        sql.BatchOut.Rows { .. } => 0,
+    }
+}
+
+pub fn tx_write<T>(body: u64 -> T from { body } fails E) -> T needs { sql.Db } fails { Error, E } {
+    let tx_id = try {
+        sql.Db.begin(sql.TxMode.Immediate)?
+    } catch {
+        e => fail Error.Sql(e),
+    }
+    errdefer {
+        let _ = try { sql.Db.rollback(tx_id)? } catch { _ => () }
+    }
+    let res = body(tx_id)?
+    try {
+        sql.Db.commit(tx_id)?
+    } catch {
+        e => fail Error.Sql(e),
+    }
+    res
+}
+
+priv fn ensure_migrations_table(table: str) needs { sql.Db } fails { Error } {
+    if !is_valid_ident(table) {
+        fail Error.InvalidTableName { table: table.clone() }
+    }
+    let ddl = match engine() {
+        .Postgres => "CREATE TABLE IF NOT EXISTS $table (id integer PRIMARY KEY GENERATED BY DEFAULT AS IDENTITY, version_id bigint NOT NULL, is_applied boolean NOT NULL, tstamp timestamp NOT NULL DEFAULT now())",
+        .Sqlite => "CREATE TABLE IF NOT EXISTS $table (id INTEGER PRIMARY KEY AUTOINCREMENT, version_id INTEGER NOT NULL, is_applied INTEGER NOT NULL, tstamp TIMESTAMP DEFAULT (datetime('now')))",
+    }
+    let _ = exec(ddl, [])?
+    let rows = query_rows("SELECT COUNT(*) FROM $table WHERE version_id = 0", [])?
+    let has_sentinel = if !rows.items.is_empty() && !rows.items[0].vals.is_empty() {
+        (rows.items[0].vals[0].as_i64() ?? 0) > 0
+    } else {
+        false
+    }
+    if !has_sentinel {
+        let _ = exec("INSERT INTO $table (version_id, is_applied) VALUES (0, 1)", [])?
+    }
+}
+
+priv fn table_exists(table: str) -> bool needs { sql.Db } fails { Error } {
+    let rows = match engine() {
+        .Postgres => query_rows("SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = $1", [sql.Val.Text(table.clone())])?,
+        .Sqlite => query_rows("SELECT name FROM sqlite_master WHERE type = 'table' AND name = $1", [sql.Val.Text(table.clone())])?,
+    }
+    !rows.items.is_empty()
+}
+
+priv fn applied_versions(table: str) -> Set<i64> needs { sql.Db } fails { Error } {
+    let out = Set.new<i64>()
+    if !table_exists(table)? {
+        return out
+    }
+    let q = "SELECT g.version_id FROM $table g WHERE g.version_id <> 0 AND g.is_applied = 1 AND g.id = (SELECT MAX(h.id) FROM $table h WHERE h.version_id = g.version_id)"
+    let rows = query_rows(q, [])?
+    for rec in rows.items {
+        if !rec.vals.is_empty() {
+            if rec.vals[0].as_i64() is .Some(v) {
+                let _ = out.insert(v)
+            }
+        }
+    }
+    out
+}
+
+pub fn load_migrations_dir(dir: str) -> Vec<MigrationSource> needs { std.sys.Fs } fails { Error } {
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        e => fail Error.Io(e),
+    }
+    let out: Vec<MigrationSource> = []
+    for entry in entries {
+        if !entry.name.ends_with(".sql") {
+            continue
+        }
+        let full = std.path.join(dir, entry.name)
+        let body = try {
+            std.sys.Fs.read_text(full)?
+        } catch {
+            std.sys.IoError { path, kind } => fail Error.Io(std.sys.IoError { path, kind }),
+            Malformed { .. } => fail Error.MalformedUtf8,
+        }
+        out.push(MigrationSource { name: entry.name.clone(), sql: move body })
+    }
+    out
+}
+
+pub fn migrate(sources: [MigrationSource], table: str = "app_migrations") -> u64 needs { sql.Db } fails { Error } {
+    let files = parse_all(sources)?
+    if files.is_empty() {
+        return 0u64
+    }
+    ensure_migrations_table(table)?
+    let already = applied_versions(table)?
+    let applied_count: u64 = 0u64
+    let tbl = table.clone()
+    for f in files {
+        if already.contains(f.version) {
+            continue
+        }
+        let f_ver = f.version
+        let f_up = f.up_sql.clone()
+        tx_write { tx_id =>
+            exec_section_in_tx_id(tx_id, f_up)?
+            let _ = tx_exec_id(tx_id, "INSERT INTO $tbl (version_id, is_applied) VALUES ($1, 1)", [sql.Val.Int(f_ver)])?
+        }?
+        applied_count += 1
+    }
+    applied_count
+}
+
+pub fn rollback(sources: [MigrationSource], table: str = "app_migrations", steps: u64 = 1u64) -> Vec<str> needs { sql.Db } fails { Error } {
+    let files = parse_all(sources)?
+    let undone: Vec<str> = []
+    if files.is_empty() || steps == 0u64 {
+        return undone
+    }
+    if !is_valid_ident(table) {
+        fail Error.InvalidTableName { table: table.clone() }
+    }
+    if !table_exists(table)? {
+        return undone
+    }
+    let tbl = table.clone()
+    for _ in 0..steps {
+        let q = "SELECT g.version_id FROM $table g WHERE g.version_id <> 0 AND g.is_applied = 1 AND g.id = (SELECT MAX(h.id) FROM $table h WHERE h.version_id = g.version_id) ORDER BY g.id DESC LIMIT 1"
+        let rows = query_rows(q, [])?
+        if rows.items.is_empty() {
+            break
+        }
+        let .Some(version) = rows.items[0].vals[0].as_i64() else { break }
+        let found_idx: Option<u64> = .None
+        for idx in 0..files.len() {
+            if files[idx].version == version {
+                found_idx = .Some(idx)
+                break
+            }
+        }
+        let .Some(idx) = found_idx else {
+            fail Error.UnknownAppliedVersion { version }
+        }
+        let f_name = files[idx].name.clone()
+        let f_up = files[idx].up_sql.clone()
+        let f_down = files[idx].down_sql.clone()
+        if has_statements(f_up) && !has_statements(f_down) {
+            fail Error.Irreversible { name: f_name }
+        }
+        tx_write { tx_id =>
+            exec_section_in_tx_id(tx_id, f_down)?
+            let _ = tx_exec_id(tx_id, "DELETE FROM $tbl WHERE version_id = $1", [sql.Val.Int(version)])?
+        }?
+        undone.push(move f_name)
+    }
+    undone
+}
+
+pub fn status(sources: [MigrationSource], table: str = "app_migrations") -> Vec<MigrationStatus> needs { sql.Db } fails { Error } {
+    let files = parse_all(sources)?
+    let already = applied_versions(table)?
+    let out: Vec<MigrationStatus> = []
+    for f in files {
+        out.push(MigrationStatus {
+            version: f.version,
+            name: f.name.clone(),
+            applied: already.contains(f.version),
+        })
+    }
+    out
+}
+
+pub fn ensure_version_table() needs { sql.Db } fails { Error } {
+    let _ = exec("CREATE TABLE IF NOT EXISTS gantry_data_version (id INTEGER PRIMARY KEY, version INTEGER NOT NULL DEFAULT 1)", [])?
+    let _ = exec("INSERT INTO gantry_data_version (id, version) VALUES (1, 1) ON CONFLICT (id) DO NOTHING", [])?
+}
+
+pub fn bump_version() -> i64 needs { sql.Db } fails { Error } {
+    ensure_version_table()?
+    let _ = exec("UPDATE gantry_data_version SET version = version + 1 WHERE id = 1", [])?
+    data_version()?
+}
+
+pub fn data_version() -> i64 needs { sql.Db } fails { Error } {
+    match engine() {
+        .Postgres => {
+            let rows = query_rows("SELECT pg_current_snapshot()::text", [])?
+            if rows.items.is_empty() {
+                fail Error.NoVersion
+            }
+            let snap = match rows.items[0].vals[0].as_str() {
+                .Some(s) => s.clone(),
+                .None => fail Error.NoVersion,
+            }
+            std.hash.fnv1a(std.bytes.of_str(snap)).to_i64()
+        }
+        .Sqlite => {
+            let base: i64 = if table_exists("gantry_data_version")? {
+                let vr = query_rows("SELECT version FROM gantry_data_version WHERE id = 1", [])?
+                if !vr.items.is_empty() {
+                    vr.items[0].vals[0].as_i64() ?? 0
+                } else {
+                    0
+                }
+            } else {
+                0
+            }
+            let pragma_v: i64 = try {
+                let pr = query_rows("PRAGMA data_version", [])?
+                if !pr.items.is_empty() {
+                    pr.items[0].vals[0].as_i64() ?? 0
+                } else {
+                    0
+                }
+            } catch {
+                _ => 0,
+            }
+            pragma_v * 1_000_000 + base
+        }
+    }
+}
+
+pub fn sqlite_cache_size() -> Option<i64> needs { sql.Db } {
+    if !(engine() is .Sqlite) {
+        return .None
+    }
+    try {
+        let rows = query_rows("PRAGMA cache_size", [])?
+        if rows.items.is_empty() {
+            return .None
+        }
+        rows.items[0].vals[0].as_i64()
+    } catch {
+        _ => .None,
+    }
+}
+
+pub fn tune_sqlite_cache_kib(kib: i64 = 256) needs { sql.Db } {
+    if !(engine() is .Sqlite) || kib <= 0 {
+        return
+    }
+    let _ = try {
+        let _ = exec("PRAGMA cache_size = -$kib", [])?
+        true
+    } catch {
+        _ => false,
+    }
+}

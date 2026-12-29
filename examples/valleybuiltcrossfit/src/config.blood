@@ -1,0 +1,218 @@
+namespace valleybuiltcrossfit
+
+pub struct Config {
+    pub addr: str
+    pub data_dir: str
+    pub database_path: str
+    pub secret_key: str
+    pub pushpress_api_key: str
+    pub btwb_api_key: str
+    pub btwb_tracks: str
+    pub mail_from: str
+    pub site_host: str
+    pub assets_dir: str
+    pub seed_photos_dir: str
+    pub gantry_env: str
+    pub dev_reload: bool
+    pub dev_warnings: bool
+}
+
+priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    let v = std.sys.Env.var(name) ?? ""
+    if v.is_empty() { fallback.clone() } else { v }
+}
+
+pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } {
+    let gantry_env = env_or("GANTRY_ENV", "production")
+    let dev_mode = gantry_env == "development"
+    let data_dir = env_or("DATA_DIR", if dev_mode { ".gantry/data" } else { "/data" })
+    let db_path = env_or("DATABASE_PATH", std.path.join(data_dir, "valleybuiltcrossfit.sqlite3"))
+    let raw_secret = std.sys.Env.var("SECRET_KEY") ?? ""
+    let secret_key = if raw_secret.is_empty() && dev_mode {
+        "dev-vbc-secret-key-0123456789abcdef0123456789"
+    } else {
+        raw_secret
+    }
+    let assets_dir = env_or("ASSETS_DIR", if (try { std.sys.Fs.exists("assets")? } catch { _ => false }) { "assets" } else { "/assets" })
+    let seed_photos_dir = env_or("SEED_PHOTOS_DIR", if (try { std.sys.Fs.exists("db/seeds/photos")? } catch { _ => false }) { "db/seeds/photos" } else { "/db/seeds/photos" })
+    let site_host = env_or("SITE_HOST", if dev_mode { "valleybuiltcrossfit.localhost" } else { "valleybuiltcrossfit.com" })
+    Config {
+        addr: env_or("ADDR", "0.0.0.0:8080"),
+        data_dir,
+        database_path: db_path,
+        secret_key,
+        pushpress_api_key: std.sys.Env.var("PUSHPRESS_API_KEY") ?? "",
+        btwb_api_key: std.sys.Env.var("BTWB_API_KEY") ?? "",
+        btwb_tracks: std.sys.Env.var("BTWB_TRACKS") ?? "",
+        mail_from: env_or("MAILER_FROM", "Valley Built CrossFit <no-reply@valleybuiltcrossfit.com>"),
+        site_host,
+        assets_dir,
+        seed_photos_dir,
+        gantry_env,
+        dev_reload: dev_mode && (std.sys.Env.var("GANTRY_DEV_RELOAD") ?? "true") != "false",
+        dev_warnings: dev_mode && (std.sys.Env.var("GANTRY_DEV_WARNINGS") ?? "true") != "false",
+    }
+}
+
+pub fn Config.is_dev(c: Config) -> bool {
+    c.gantry_env == "development"
+}
+
+pub fn site_url(site_host: str, path: str) -> str {
+    let scheme = if site_host.ends_with("localhost") || site_host.contains("localhost:") {
+        "http"
+    } else {
+        "https"
+    }
+    "$scheme://$site_host$path"
+}
+
+pub fn weekday_sunday_index(w: std.time.Weekday) -> i64 {
+    match w {
+        .Sun => 0,
+        .Mon => 1,
+        .Tue => 2,
+        .Wed => 3,
+        .Thu => 4,
+        .Fri => 5,
+        .Sat => 6,
+    }
+}
+
+priv fn nth_sunday(year: i32, month: u8, n: u8) -> u8 {
+    let m = std.time.Month.check(month) ?? std.time.Month(1u8)
+    let first = try { std.time.date(year, m, std.time.Day(1u8))? } catch { _ => return 1u8 }
+    let wd = weekday_sunday_index(std.time.weekday(first))
+    let first_sun = if wd == 0 { 1 } else { 8 - wd }
+    (first_sun + (n.to_i64() - 1) * 7).to_u8()
+}
+
+pub fn chicago_offset_secs(unix_secs: i64) -> i64 {
+    let utc_dt = std.time.utc(std.time.Timestamp { ns: unix_secs * 1_000_000_000 })
+    let y = utc_dt.date.year
+    let mar_sun = nth_sunday(y, 3u8, 2u8)
+    let nov_sun = nth_sunday(y, 11u8, 1u8)
+    let d_mar = std.time.Day.check(mar_sun) ?? std.time.Day(1u8)
+    let d_nov = std.time.Day.check(nov_sun) ?? std.time.Day(1u8)
+    let dst_start_date = try { std.time.date(y, std.time.Month(3u8), d_mar)? } catch { _ => return -21_600 }
+    let dst_end_date = try { std.time.date(y, std.time.Month(11u8), d_nov)? } catch { _ => return -21_600 }
+    let dst_start = std.time.days_from_civil(dst_start_date) * 86_400 + 8 * 3_600
+    let dst_end = std.time.days_from_civil(dst_end_date) * 86_400 + 7 * 3_600
+    if unix_secs >= dst_start && unix_secs < dst_end {
+        -18_000
+    } else {
+        -21_600
+    }
+}
+
+pub fn chicago_datetime(unix_secs: i64) -> std.time.DateTime {
+    let off = chicago_offset_secs(unix_secs)
+    std.time.at_offset(std.time.Timestamp { ns: unix_secs * 1_000_000_000 }, off)
+}
+
+pub fn chicago_now_secs() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1_000_000_000
+}
+
+pub fn chicago_today(unix_secs: i64) -> std.time.Date {
+    chicago_datetime(unix_secs).date
+}
+
+pub fn chicago_midnight_unix(d: std.time.Date) -> i64 {
+    let approx = std.time.days_from_civil(d) * 86_400 + 21_600
+    let off = chicago_offset_secs(approx)
+    std.time.days_from_civil(d) * 86_400 - off
+}
+
+pub fn format_jan_2(d: std.time.Date) -> str {
+    let m = std.time.month_short(d.month)
+    let dn: u8 = d.day
+    "$m $dn"
+}
+
+pub fn format_january_2(d: std.time.Date) -> str {
+    let m = std.time.month_long(d.month)
+    let dn: u8 = d.day
+    "$m $dn"
+}
+
+pub fn format_monday_jan_2(d: std.time.Date) -> str {
+    let wd = std.time.weekday_long(std.time.weekday(d))
+    let m = std.time.month_short(d.month)
+    let dn: u8 = d.day
+    "$wd, $m $dn"
+}
+
+pub fn format_mon_jan_2(d: std.time.Date) -> str {
+    let wd = std.time.weekday_short(std.time.weekday(d))
+    let m = std.time.month_short(d.month)
+    let dn: u8 = d.day
+    "$wd, $m $dn"
+}
+
+pub fn format_clock_12h(dt: std.time.DateTime) -> str {
+    let h24 = dt.time.hour.to_i64()
+    let m = dt.time.minute.to_i64()
+    let ampm = if h24 < 12 { "am" } else { "pm" }
+    let h12 = h24 % 12
+    let h = if h12 == 0 { 12 } else { h12 }
+    let ms = if m < 10 { "0$m" } else { "$m" }
+    "$h:$ms $ampm"
+}
+
+pub fn parse_db_timestamp_secs(v: sql.Val) -> Option<i64> {
+    if v.as_i64() is .Some(n) {
+        return .Some(n)
+    }
+    let raw = gantry.db.val_str(v).trim().clone()
+    if raw.is_empty() {
+        return .None
+    }
+    let int_opt: Option<i64> = try { .Some(std.num.parse_i64(raw)?) } catch { _ => .None }
+    if int_opt is .Some(n) {
+        return .Some(n)
+    }
+    let normalized = if raw.len() >= 19 && raw.byte(10) == ' ' {
+        "${raw[0..10]}T${raw[11..raw.len()]}"
+    } else {
+        raw.clone()
+    }
+    let with_tz = if normalized.len() == 19 {
+        "${normalized}Z"
+    } else if normalized.len() >= 24 && (normalized.byte(normalized.len() - 5) == '+' || normalized.byte(normalized.len() - 5) == '-') {
+        let cut = normalized.len() - 2
+        "${normalized[0..cut]}:${normalized[cut..normalized.len()]}"
+    } else {
+        normalized
+    }
+    try {
+        .Some(std.time.parse_rfc3339(with_tz)?.ns / 1_000_000_000)
+    } catch {
+        _ => .None,
+    }
+}
+
+pub fn url_encode_component(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() * 2)
+    let hex = "0123456789ABCDEF"
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let unreserved = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '_'
+            || b == '.'
+            || b == '~'
+        if unreserved {
+            out.push_byte(b)
+        } else if b == ' ' {
+            out.push_byte('+')
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((b >> 4u8).to_u64()))
+            out.push_byte(hex.byte((b & 0x0Fu8).to_u64()))
+        }
+    }
+    out.to_str() ?? s.clone()
+}

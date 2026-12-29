@@ -1,0 +1,24 @@
+{
+  "exceptions": [
+    {
+      "rule": "raw-html",
+      "file": "src/shared/layout.blood",
+      "reason": "Renders trusted static brand SVG logos and derived :root theme CSS variables in shared layout."
+    },
+    {
+      "rule": "js-timer",
+      "file": "assets/js/admin.js",
+      "reason": "Debounces theme color-picker input events by 150ms so dragging <input type=\"color\"> does not reload the preview iframe on every frame (#17)."
+    },
+    {
+      "rule": "js-timer",
+      "file": "assets/js/site.js",
+      "reason": "Defers loading the third-party PushPress Grow chat widget until first interaction or a 6-second post-load fallback so initial paint is unblocked (#17)."
+    },
+    {
+      "rule": "js-timer",
+      "file": "assets/js/wod.js",
+      "reason": "The unattended gym TV kiosk runs 60-second setInterval timers for OLED burn-in pixel drift and offline-resilient /wod polling for BTWB updates and midnight rollover (#17)."
+    }
+  ]
+}

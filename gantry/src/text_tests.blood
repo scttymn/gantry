@@ -1,0 +1,48 @@
+namespace gantry.text
+
+test "pluralize and singularize follow rails inflections" {
+    assert pluralize("post") == "posts"
+    assert pluralize("person") == "people"
+    assert pluralize("Person") == "People"
+    assert pluralize("category") == "categories"
+    assert pluralize("address") == "addresses"
+    assert pluralize("box") == "boxes"
+    assert pluralize("sheep") == "sheep"
+    assert pluralize("status") == "statuses"
+    assert pluralize("knife") == "knives"
+    assert pluralize("child") == "children"
+
+    assert singularize("posts") == "post"
+    assert singularize("people") == "person"
+    assert singularize("categories") == "category"
+    assert singularize("addresses") == "address"
+    assert singularize("statuses") == "status"
+    assert singularize("sheep") == "sheep"
+    assert singularize("databases") == "database"
+}
+
+test "count formats singular and plural" {
+    assert count(0, "person") == "0 people"
+    assert count(1, "person") == "1 person"
+    assert count(2, "person") == "2 people"
+}
+
+test "distance_of_time_in_words matches rails ranges" {
+    assert distance_of_time_in_words(0, 10) == "less than a minute"
+    assert distance_of_time_in_words(0, 60) == "1 minute"
+    assert distance_of_time_in_words(0, 5 * 60) == "5 minutes"
+    assert distance_of_time_in_words(0, 50 * 60) == "about 1 hour"
+    assert distance_of_time_in_words(0, 3 * 3600) == "about 3 hours"
+    assert distance_of_time_in_words(0, 26 * 3600) == "1 day"
+    assert distance_of_time_in_words(0, 3 * 86400) == "3 days"
+    assert distance_of_time_in_words(0, 800 * 86400) == "about 2 years"
+}
+
+test "byte_size formats human sizes with 3 significant digits" {
+    assert byte_size(0) == "0 Bytes"
+    assert byte_size(1) == "1 Byte"
+    assert byte_size(123) == "123 Bytes"
+    assert byte_size(1024) == "1 KB"
+    assert byte_size(1239) == "1.21 KB"
+    assert byte_size(123_731_968) == "118 MB"
+}

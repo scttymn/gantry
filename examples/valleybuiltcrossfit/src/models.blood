@@ -1,0 +1,1229 @@
+namespace valleybuiltcrossfit
+
+@derive(Eq, Show)
+pub struct Site {
+    pub id: i64 = 0
+    pub announcement: str = ""
+    pub announcement_url: str = ""
+    pub announcement_visible: bool = false
+    pub phone: str = ""
+    pub email: str = ""
+    pub instagram_url: str = ""
+    pub facebook_url: str = ""
+    pub google_review_url: str = ""
+    pub address_line1: str = ""
+    pub address_line2: str = ""
+    pub city_state_zip: str = ""
+    pub opening_note: str = ""
+    pub hero_eyebrow: str = ""
+    pub hero_title: str = ""
+    pub hero_title_accent: str = ""
+    pub hero_body: str = ""
+    pub hero_tags: str = ""
+    pub hero_photo_alt: str = ""
+    pub services_intro: str = ""
+    pub steps_eyebrow: str = ""
+    pub steps_title: str = ""
+    pub schedule_intro: str = ""
+    pub dropin_title: str = ""
+    pub dropin_body: str = ""
+    pub dropin_why_title: str = ""
+    pub dropin_why_body: str = ""
+    pub dropin_price: str = ""
+    pub dropin_price_note: str = ""
+    pub dropin_url: str = ""
+    pub membership_title: str = ""
+    pub membership_body: str = ""
+    pub membership_rate_note: str = ""
+    pub price_range: str = ""
+    pub faq_intro: str = ""
+    pub visit_title: str = ""
+    pub visit_script: str = ""
+    pub areas_served: str = ""
+    pub google_maps_url: str = ""
+    pub opening_hours: str = ""
+    pub pushpress_subdomain: str = ""
+    pub uncapped_class_types: str = ""
+    pub chat_location_id: str = ""
+    pub class_capacity: Option<i64> = .None
+    pub image_quality: i64 = 80
+    pub theme_background: str = ""
+    pub theme_text: str = ""
+    pub theme_accent: str = ""
+    pub theme_danger: str = ""
+    pub theme_photo_style: str = ""
+    pub theme_border_width: Option<i64> = .None
+    pub intro_booking_id: str = ""
+    pub intro_booking_body: str = ""
+    pub trial_booking_id: str = ""
+    pub trial_booking_body: str = ""
+    pub pause_form_id: str = ""
+    pub cancel_form_id: str = ""
+    pub contact_form_id: str = ""
+    pub membership_form_id: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Pillar {
+    pub id: i64 = 0
+    pub title: str = ""
+    pub body: str = ""
+    pub position: Option<i64> = .None
+}
+
+@derive(Eq, Show)
+pub struct Service {
+    pub id: i64 = 0
+    pub key: str = ""
+    pub name: str = ""
+    pub blurb: str = ""
+    pub what_title: str = ""
+    pub what: str = ""
+    pub why_title: str = ""
+    pub why: str = ""
+    pub kicker: str = ""
+    pub cta: str = ""
+    pub cta_label: str = ""
+    pub cta_url: str = ""
+    pub photo_alt: str = ""
+    pub position: Option<i64> = .None
+}
+
+@derive(Eq, Show)
+pub struct Step {
+    pub id: i64 = 0
+    pub title: str = ""
+    pub body: str = ""
+    pub cta: str = ""
+    pub cta_label: str = ""
+    pub cta_url: str = ""
+    pub position: Option<i64> = .None
+}
+
+@derive(Eq, Show)
+pub struct MembershipOption {
+    pub id: i64 = 0
+    pub name: str = ""
+    pub description: str = ""
+    pub position: Option<i64> = .None
+}
+
+@derive(Eq, Show)
+pub struct StaffMember {
+    pub id: i64 = 0
+    pub kind: str = "coach"
+    pub name: str = ""
+    pub role: str = ""
+    pub certification: str = ""
+    pub certification_label: str = ""
+    pub bio: str = ""
+    pub photo_alt: str = ""
+    pub position: Option<i64> = .None
+}
+
+@derive(Eq, Show)
+pub struct Faq {
+    pub id: i64 = 0
+    pub question: str = ""
+    pub answer: str = ""
+    pub position: Option<i64> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct WodLink {
+    pub title: str = ""
+    pub url: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Wod {
+    pub id: i64 = 0
+    pub date: str = ""
+    pub position: i64 = 0
+    pub track_name: str = ""
+    pub wod_section: str = ""
+    pub wod_title: str = ""
+    pub wod_instructions: str = ""
+    pub wod_links: str = "[]"
+    pub workout_name: str = ""
+    pub workout_description: str = ""
+}
+
+@derive(Eq, Show)
+pub struct InstagramAccount {
+    pub id: i64 = 1
+    pub username: str = ""
+    pub feed_url: str = ""
+    pub synced_at: Option<i64> = .None
+    pub error: str = ""
+}
+
+@derive(Eq, Show)
+pub struct InstagramPost {
+    pub id: i64 = 0
+    pub media_id: str = ""
+    pub permalink: str = ""
+    pub caption: str = ""
+    pub posted_at: i64 = 0
+}
+
+@derive(Eq, Show)
+pub struct OpeningHoursSpec {
+    pub days: Vec<str>
+    pub opens: str
+    pub closes: str
+}
+
+pub fn present(s: str) -> bool {
+    !s.trim().is_empty()
+}
+
+pub fn str_or(s: str, fallback: str) -> str {
+    if s.is_empty() { fallback.clone() } else { s.clone() }
+}
+
+pub fn StaffMember.is_owner(s: StaffMember) -> bool {
+    s.kind == "owner"
+}
+
+pub fn StaffMember.photo_description(s: StaffMember) -> str {
+    let alt = s.photo_alt.trim()
+    if !alt.is_empty() { alt } else { s.name.clone() }
+}
+
+pub fn Wod.title(w: Wod) -> str {
+    let t = w.wod_title.trim()
+    if !t.is_empty() { t } else { w.workout_name.trim() }
+}
+
+pub fn Wod.links(w: Wod) -> Vec<WodLink> {
+    let parsed = try { std.json.decode<Vec<WodLink>>(w.wod_links)? } catch { _ => [] }
+    let out: Vec<WodLink> = []
+    for l in parsed {
+        if l.url.starts_with("https://") || l.url.starts_with("http://") {
+            let title = if l.title.trim().is_empty() { l.url.clone() } else { l.title.clone() }
+            out.push(WodLink { title, url: l.url.clone() })
+        }
+    }
+    out
+}
+
+pub fn Site.theme(s: Site) -> Theme {
+    let p = default_picks()
+    if is_hex_color(s.theme_background) { p.background = s.theme_background.clone() }
+    if is_hex_color(s.theme_text) { p.text = s.theme_text.clone() }
+    if is_hex_color(s.theme_accent) { p.accent = s.theme_accent.clone() }
+    if is_hex_color(s.theme_danger) { p.danger = s.theme_danger.clone() }
+    if s.theme_border_width is .Some(w) {
+        if w >= MIN_BORDER_WIDTH && w <= MAX_BORDER_WIDTH {
+            p.border_width = w
+        }
+    }
+    if photo_style_named(s.theme_photo_style).is_some() {
+        p.photo_style = s.theme_photo_style.clone()
+    }
+    build_theme(p)
+}
+
+pub fn Site.announcement_showing(s: Site) -> bool {
+    s.announcement_visible && present(s.announcement)
+}
+
+pub fn Site.phone_href(s: Site) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.phone.len() + 4)
+    b.push_str("tel:")
+    for i in 0..s.phone.len() {
+        let c = s.phone.byte(i)
+        if c >= '0' && c <= '9' {
+            b.push_byte(c)
+        }
+    }
+    b.to_str() ?? "tel:"
+}
+
+pub fn Site.street_line(s: Site) -> str {
+    if present(s.address_line2) {
+        "${s.address_line1}, ${s.address_line2}"
+    } else {
+        s.address_line1.clone()
+    }
+}
+
+pub fn Site.full_address(s: Site) -> str {
+    let parts: Vec<str> = []
+    if present(s.address_line1) { parts.push(s.address_line1.clone()) }
+    if present(s.address_line2) { parts.push(s.address_line2.clone()) }
+    if present(s.city_state_zip) { parts.push(s.city_state_zip.clone()) }
+    std.text.join(parts, ", ")
+}
+
+pub fn Site.hero_tag_list(s: Site) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in s.hero_tags.split("/") {
+        let t = part.trim()
+        if !t.is_empty() {
+            out.push(move t)
+        }
+    }
+    out
+}
+
+pub fn Site.areas_served_list(s: Site) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in s.areas_served.split(",") {
+        let t = part.trim()
+        if !t.is_empty() {
+            out.push(move t)
+        }
+    }
+    out
+}
+
+pub fn Site.quality(s: Site) -> u32 {
+    if s.image_quality >= 40 && s.image_quality <= 100 {
+        s.image_quality.to_u32()
+    } else {
+        80u32
+    }
+}
+
+pub fn Site.google_maps_point(s: Site) -> Option<(str, str)> {
+    let idx_opt: Option<u64> = try { .Some(s.google_maps_url.find("!3d")?) } catch { NotFound { .. } => .None }
+    let .Some(i1) = idx_opt else { return .None }
+    let rest = s.google_maps_url[(i1 + 3)..s.google_maps_url.len()].clone()
+    let i2_opt: Option<u64> = try { .Some(rest.find("!4d")?) } catch { NotFound { .. } => .None }
+    let .Some(i2) = i2_opt else { return .None }
+    let lat = rest[0..i2].clone()
+    let after = rest[(i2 + 3)..rest.len()].clone()
+    let end: u64 = 0u64
+    while end < after.len() {
+        let c = after.byte(end)
+        if (c >= '0' && c <= '9') || c == '-' || c == '.' {
+            end += 1
+        } else {
+            break
+        }
+    }
+    let lng = after[0..end].clone()
+    if lat.is_empty() || lng.is_empty() {
+        return .None
+    }
+    .Some((lat, lng))
+}
+
+pub fn Site.google_maps_cid(s: Site) -> str {
+    let u = s.google_maps_url
+    let pos_opt: Option<u64> = try { .Some(u.find(":0x")?) } catch { NotFound { .. } => .None }
+    if pos_opt is .Some(pos) {
+        let start = pos + 3
+        let end = start
+        while end < u.len() {
+            let c = u.byte(end)
+            let is_hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+            if is_hex { end += 1 } else { break }
+        }
+        if end > start {
+            let hex_part = u[start..end].clone()
+            let parsed_opt: Option<u64> = try { .Some(std.num.parse_u64_radix(hex_part, 16u8)?) } catch { _ => .None }
+            if parsed_opt is .Some(cid) {
+                return "$cid"
+            }
+        }
+    }
+    let cid_opt: Option<u64> = try { .Some(u.find("cid=")?) } catch { NotFound { .. } => .None }
+    if cid_opt is .Some(pos) {
+        let start = pos + 4
+        let end = start
+        while end < u.len() && u.byte(end) >= '0' && u.byte(end) <= '9' {
+            end += 1
+        }
+        if end > start {
+            return u[start..end].clone()
+        }
+    }
+    ""
+}
+
+pub fn Site.opening_hours_specs(s: Site) -> Vec<OpeningHoursSpec> {
+    parse_opening_hours(s.opening_hours) ?? []
+}
+
+pub fn is_http_url(raw: str) -> bool {
+    let t = raw.trim()
+    let rest = if t.starts_with("https://") {
+        t[8..t.len()].clone()
+    } else if t.starts_with("http://") {
+        t[7..t.len()].clone()
+    } else {
+        return false
+    }
+    let host_end: u64 = try { rest.find("/")? } catch { NotFound { .. } => rest.len() }
+    let host = rest[0..host_end].clone()
+    !host.is_empty() && !host.contains(" ")
+}
+
+pub fn required_errors(label: str, value: str) -> Vec<str> {
+    if value.trim().is_empty() {
+        ["$label can't be blank"]
+    } else {
+        []
+    }
+}
+
+pub fn cta_errors(cta: str, label: str, link: str) -> Vec<str> {
+    let valid = cta == "" || cta == "get_started" || cta == "schedule" || cta == "personal_training" || cta == "link"
+    if !valid {
+        return ["Cta is not included in the list"]
+    }
+    let errs: Vec<str> = []
+    if cta == "link" {
+        for e in required_errors("Button text", label) { errs.push(e.clone()) }
+        if !is_http_url(link) {
+            errs.push("Button link must be a web address, starting https://")
+        }
+    }
+    errs
+}
+
+pub fn parameterize(s: str) -> str {
+    let lower = std.text.ascii_lower_str(s)
+        .replace("&", "-")
+    let b = std.bytes.Bytes.with_capacity(lower.len())
+    let dash = false
+    for i in 0..lower.len() {
+        let c = lower.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+            b.push_byte(c)
+            dash = false
+        } else if !dash && !b.is_empty() {
+            b.push_byte('-')
+            dash = true
+        }
+    }
+    let out = b.to_str() ?? ""
+    if out.ends_with("-") { out[0..(out.len() - 1)].clone() } else { out }
+}
+
+pub fn is_valid_service_key(k: str) -> bool {
+    if k.is_empty() {
+        return false
+    }
+    for i in 0..k.len() {
+        let c = k.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+pub fn password_errors(password: str, confirmation: str) -> Vec<str> {
+    if password.is_empty() {
+        return ["Password can't be blank"]
+    }
+    let errs: Vec<str> = []
+    if password.len() > 72 {
+        errs.push("Password is too long (maximum is 72 bytes)")
+    }
+    if confirmation != password {
+        errs.push("Password confirmation doesn't match Password")
+    }
+    let char_count: u64 = 0u64
+    let has_upper = false
+    let has_digit = false
+    let has_special = false
+    let ch_ua: u32 = 'A'
+    let ch_uz: u32 = 'Z'
+    let ch_0: u32 = '0'
+    let ch_9: u32 = '9'
+    let ch_la: u32 = 'a'
+    let ch_lz: u32 = 'z'
+    for ch in password.chars() {
+        char_count += 1
+        if ch >= ch_ua && ch <= ch_uz {
+            has_upper = true
+        } else if ch >= ch_0 && ch <= ch_9 {
+            has_digit = true
+        } else if !(ch >= ch_la && ch <= ch_lz) {
+            has_special = true
+        }
+    }
+    if char_count < 7u64 {
+        errs.push("Password is too short (minimum is 7 characters)")
+    }
+    let missing: Vec<str> = []
+    if !has_upper { missing.push("a capital letter") }
+    if !has_digit { missing.push("a number") }
+    if !has_special { missing.push("a special character") }
+    if !missing.is_empty() {
+        errs.push("Password must include ${join_sentence(missing)}")
+    }
+    errs
+}
+
+pub fn join_sentence(items: [str]) -> str {
+    let n = items.len()
+    if n == 0 { return "" }
+    if n == 1 { return items[0].clone() }
+    if n == 2 { return "${items[0]} and ${items[1]}" }
+    let head: Vec<str> = []
+    for i in 0..(n - 1) {
+        head.push(items[i].clone())
+    }
+    "${std.text.join(head, ", ")}, and ${items[n - 1]}"
+}
+
+priv fn day_index_of(name: str) -> Option<u64> {
+    match std.text.ascii_lower_str(name.trim()) {
+        "mo" | "mon" | "monday" => .Some(0u64),
+        "tu" | "tue" | "tues" | "tuesday" => .Some(1u64),
+        "we" | "wed" | "wednesday" => .Some(2u64),
+        "th" | "thu" | "thur" | "thurs" | "thursday" => .Some(3u64),
+        "fr" | "fri" | "friday" => .Some(4u64),
+        "sa" | "sat" | "saturday" => .Some(5u64),
+        "su" | "sun" | "sunday" => .Some(6u64),
+        _ => .None,
+    }
+}
+
+priv fn weekday_full_name(idx: u64) -> str {
+    match idx {
+        0u64 => "Monday",
+        1u64 => "Tuesday",
+        2u64 => "Wednesday",
+        3u64 => "Thursday",
+        4u64 => "Friday",
+        5u64 => "Saturday",
+        _ => "Sunday",
+    }
+}
+
+priv fn parse_days_spec(raw: str) -> Option<Vec<str>> {
+    let trimmed = raw.trim()
+    if trimmed.ends_with(":") {
+        trimmed = trimmed[0..(trimmed.len() - 1)].trim().clone()
+    }
+    if trimmed.is_empty() {
+        return .None
+    }
+    let out: Vec<str> = []
+    for part in trimmed.split(",") {
+        let p = part.trim()
+        if p.is_empty() {
+            return .None
+        }
+        if p.contains("-") {
+            let bounds = p.split("-")
+            if bounds.len() != 2 {
+                return .None
+            }
+            let .Some(start) = day_index_of(bounds[0]) else { return .None }
+            let .Some(end) = day_index_of(bounds[1]) else { return .None }
+            let cur = start
+            while true {
+                let dname = weekday_full_name(cur)
+                if !out.contains(dname) {
+                    out.push(dname)
+                }
+                if cur == end { break }
+                cur = (cur + 1) % 7
+            }
+        } else {
+            let .Some(idx) = day_index_of(p) else { return .None }
+            let dname = weekday_full_name(idx)
+            if !out.contains(dname) {
+                out.push(dname)
+            }
+        }
+    }
+    .Some(out)
+}
+
+priv fn parse_clock_time(raw: str) -> Option<(i64, str, bool)> {
+    let t = std.text.ascii_lower_str(raw.trim())
+    if t.is_empty() {
+        return .None
+    }
+    let meridiem = ""
+    let core = t.clone()
+    if core.ends_with("am") {
+        meridiem = "am"
+        core = core[0..(core.len() - 2)].trim().clone()
+    } else if core.ends_with("pm") {
+        meridiem = "pm"
+        core = core[0..(core.len() - 2)].trim().clone()
+    }
+    let has_min = core.contains(":")
+    let hour: i64 = 0
+    let min: i64 = 0
+    if has_min {
+        let parts = core.split(":")
+        if parts.len() != 2 || parts[1].len() != 2 {
+            return .None
+        }
+        hour = try { std.num.parse_i64(parts[0])? } catch { _ => return .None }
+        min = try { std.num.parse_i64(parts[1])? } catch { _ => return .None }
+        if min < 0 || min > 59 {
+            return .None
+        }
+    } else {
+        hour = try { std.num.parse_i64(core)? } catch { _ => return .None }
+    }
+    let has_m = !meridiem.is_empty()
+    if has_m {
+        if hour < 1 || hour > 12 {
+            return .None
+        }
+        if meridiem == "am" {
+            if hour == 12 { hour = 0 }
+        } else if hour != 12 {
+            hour += 12
+        }
+    } else {
+        if !has_min || hour < 0 || hour > 23 {
+            return .None
+        }
+    }
+    let hh = if hour < 10 { "0$hour" } else { "$hour" }
+    let mm = if min < 10 { "0$min" } else { "$min" }
+    .Some((hour * 60 + min, "$hh:$mm", has_m))
+}
+
+pub fn parse_opening_hours(raw: str) -> Option<Vec<OpeningHoursSpec>> {
+    let out: Vec<OpeningHoursSpec> = []
+    let norm = raw.replace("\r\n", "\n").replace("\u{2013}", "-").replace("\u{2014}", "-")
+    for line in norm.lines() {
+        let t = line.trim()
+        if t.is_empty() {
+            continue
+        }
+        let digit_pos: Option<u64> = .None
+        for i in 0..t.len() {
+            let c = t.byte(i)
+            if c >= '0' && c <= '9' {
+                digit_pos = .Some(i)
+                break
+            }
+        }
+        let .Some(dp) = digit_pos else { return .None }
+        let days_part = t[0..dp].trim().clone()
+        let time_part = t[dp..t.len()].trim().clone()
+        let .Some(days) = parse_days_spec(days_part) else { return .None }
+        let lower_tp = std.text.ascii_lower_str(time_part)
+        let open_raw = ""
+        let close_raw = ""
+        let to_opt: Option<u64> = try { .Some(lower_tp.find(" to ")?) } catch { NotFound { .. } => .None }
+        if to_opt is .Some(ti) {
+            open_raw = time_part[0..ti].trim().clone()
+            close_raw = time_part[(ti + 4)..time_part.len()].trim().clone()
+        } else {
+            let dash_opt: Option<u64> = try { .Some(time_part.find("-")?) } catch { NotFound { .. } => .None }
+            let .Some(di) = dash_opt else { return .None }
+            open_raw = time_part[0..di].trim().clone()
+            close_raw = time_part[(di + 1)..time_part.len()].trim().clone()
+        }
+        let .Some(o) = parse_clock_time(open_raw) else { return .None }
+        let .Some(c) = parse_clock_time(close_raw) else { return .None }
+        if o.2 != c.2 || c.0 <= o.0 {
+            return .None
+        }
+        out.push(OpeningHoursSpec { days, opens: o.1, closes: c.1 })
+    }
+    .Some(out)
+}
+
+priv fn is_alnum_ascii(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn extract_after_prefix(raw: str, marker: str) -> Option<str> {
+    let pos_opt: Option<u64> = try { .Some(raw.find(marker)?) } catch { NotFound { .. } => .None }
+    let .Some(pos) = pos_opt else { return .None }
+    let start = pos + marker.len()
+    let end = start
+    while end < raw.len() {
+        let c = raw.byte(end)
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        if ok { end += 1 } else { break }
+    }
+    if end > start { .Some(raw[start..end].clone()) } else { .None }
+}
+
+pub fn validate_site_fields(mut v: Map<str, str>) -> Vec<str> {
+    let errs: Vec<str> = []
+    if v.lookup("pushpress_subdomain") is .Some(s) {
+        if s.trim().is_empty() {
+            errs.push("Pushpress subdomain can't be blank")
+        }
+    }
+    if v.lookup("image_quality") is .Some(s) {
+        let n_opt: Option<i64> = try { .Some(std.num.parse_i64(s.trim())?) } catch { _ => .None }
+        let ok = match n_opt {
+            .Some(n) => n >= 40 && n <= 100,
+            .None => false,
+        }
+        if !ok {
+            errs.push("Image quality is not included in the list")
+        }
+    }
+    if v.lookup("class_capacity") is .Some(s) {
+        let trimmed = s.trim()
+        if !trimmed.is_empty() {
+            let n_opt: Option<i64> = try { .Some(std.num.parse_i64(trimmed)?) } catch { _ => .None }
+            match n_opt {
+                .Some(n) => {
+                    if n <= 0 { errs.push("Class capacity must be greater than 0") }
+                }
+                .None => {
+                    let is_float = try { let _ = std.num.parse_f64(trimmed)?; true } catch { _ => false }
+                    if is_float {
+                        errs.push("Class capacity must be an integer")
+                    } else {
+                        errs.push("Class capacity is not a number")
+                    }
+                }
+            }
+        }
+    }
+    if v.lookup("hero_photo_alt") is .Some(s) {
+        v.insert("hero_photo_alt", s.trim())
+    }
+    let url_fields: Vec<(str, str)> = [
+        ("facebook_url", "Facebook URL"),
+        ("google_review_url", "Google review URL"),
+    ]
+    for lf in url_fields {
+        if v.lookup(lf.0) is .Some(s) {
+            let t = s.trim()
+            v.insert(lf.0.clone(), t.clone())
+            if !t.is_empty() && !is_http_url(t) {
+                errs.push("${lf.1} must be a web address, starting https://")
+            }
+        }
+    }
+    if v.lookup("opening_hours") is .Some(s) {
+        let norm = s.replace("\r\n", "\n").trim()
+        v.insert("opening_hours", norm.clone())
+        if parse_opening_hours(norm).is_none() {
+            errs.push("Opening hours should be one line per block, like \"Mon-Fri 5:00am-7:30pm\" or \"Sat 8:00am-11:00am\"")
+        }
+    }
+    if v.lookup("price_range") is .Some(s) {
+        let t = s.trim()
+        v.insert("price_range", t.clone())
+        let count: u64 = 0u64
+        for _ in t.chars() { count += 1 }
+        if count >= 100u64 {
+            errs.push("Price range must be under 100 characters")
+        }
+    }
+    if v.lookup("chat_location_id") is .Some(s) {
+        let id = s.trim()
+        if extract_after_prefix(id, "data-location-id=\"") is .Some(found) {
+            id = found
+        }
+        v.insert("chat_location_id", id.clone())
+        if !id.is_empty() && (id.len() != 20 || !is_alnum_ascii(id)) {
+            errs.push("Chat should be the gym's 20-character Grow location ID, the data-location-id in the chat's embed code")
+        }
+    }
+    let grow_fields: Vec<(str, str, str, str)> = [
+        ("intro_booking_id", "Free intro calendar", "calendar's booking link", "/widget/booking/"),
+        ("trial_booking_id", "Free trial class calendar", "calendar's booking link", "/widget/booking/"),
+        ("contact_form_id", "Contact form", "form's link", "/widget/form/"),
+        ("pause_form_id", "Membership pause form", "form's link", "/widget/form/"),
+        ("cancel_form_id", "Membership cancellation form", "form's link", "/widget/form/"),
+        ("membership_form_id", "Membership rates form", "form's link", "/widget/form/"),
+    ]
+    for gf in grow_fields {
+        if v.lookup(gf.0) is .Some(s) {
+            let id = s.trim()
+            if extract_after_prefix(id, gf.3) is .Some(found) {
+                id = found
+            }
+            v.insert(gf.0.clone(), id.clone())
+            if !id.is_empty() && (id.len() < 10 || id.len() > 40 || !is_alnum_ascii(id)) {
+                errs.push("${gf.1} should be the ${gf.2} from PushPress Grow, or the ID at its end")
+            }
+        }
+    }
+    let color_fields: Vec<(str, str, str)> = [
+        ("theme_background", "Theme background", DEFAULT_BACKGROUND),
+        ("theme_text", "Theme text", DEFAULT_TEXT),
+        ("theme_accent", "Theme accent", DEFAULT_ACCENT),
+        ("theme_danger", "Theme danger", DEFAULT_DANGER),
+    ]
+    for cf in color_fields {
+        if v.lookup(cf.0) is .Some(s) {
+            let (c, is_pres) = normalize_color(s)
+            if !is_pres || c == cf.2 {
+                v.insert(cf.0.clone(), "")
+            } else {
+                v.insert(cf.0.clone(), c.clone())
+                if !is_hex_color(c) {
+                    errs.push("${cf.1} must be a color like #607248")
+                }
+            }
+        }
+    }
+    if v.lookup("theme_border_width") is .Some(s) {
+        let t = s.trim()
+        if t.is_empty() || t == "$DEFAULT_BORDER_WIDTH" {
+            v.insert("theme_border_width", "")
+        } else {
+            let n_opt: Option<i64> = try { .Some(std.num.parse_i64(t)?) } catch { _ => .None }
+            let ok = match n_opt {
+                .Some(n) => n >= MIN_BORDER_WIDTH && n <= MAX_BORDER_WIDTH,
+                .None => false,
+            }
+            if !ok {
+                errs.push("Theme border width must be 1 to 4 pixels")
+            }
+        }
+    }
+    if v.lookup("theme_photo_style") is .Some(s) {
+        let t = s.trim()
+        if t.is_empty() || t == DEFAULT_PHOTO_STYLE {
+            v.insert("theme_photo_style", "")
+        } else if photo_style_named(t).is_none() {
+            errs.push("Theme photo style isn't one of the photo styles")
+        }
+    }
+    errs
+}
+
+priv fn val_opt_i64(v: sql.Val) -> Option<i64> {
+    match v {
+        .Null => .None,
+        .Int(n) => .Some(n),
+        _ => .None,
+    }
+}
+
+priv const SITE_SELECT_COLS: str = "id, announcement, announcement_url, announcement_visible, phone, email, instagram_url, facebook_url, google_review_url, address_line1, address_line2, city_state_zip, opening_note, hero_eyebrow, hero_title, hero_title_accent, hero_body, hero_tags, hero_photo_alt, services_intro, steps_eyebrow, steps_title, schedule_intro, dropin_title, dropin_body, dropin_why_title, dropin_why_body, dropin_price, dropin_price_note, dropin_url, membership_title, membership_body, membership_rate_note, price_range, faq_intro, visit_title, visit_script, areas_served, google_maps_url, opening_hours, pushpress_subdomain, uncapped_class_types, chat_location_id, class_capacity, image_quality, theme_background, theme_text, theme_accent, theme_danger, theme_photo_style, theme_border_width, intro_booking_id, intro_booking_body, trial_booking_id, trial_booking_body, pause_form_id, cancel_form_id, contact_form_id, membership_form_id"
+
+priv fn site_from_row(rec: sql.Record) -> Site {
+    Site {
+        id: rec.vals[0].as_i64() ?? 0,
+        announcement: gantry.db.val_str(rec.vals[1]),
+        announcement_url: gantry.db.val_str(rec.vals[2]),
+        announcement_visible: (rec.vals[3].as_i64() ?? 0) != 0,
+        phone: gantry.db.val_str(rec.vals[4]),
+        email: gantry.db.val_str(rec.vals[5]),
+        instagram_url: gantry.db.val_str(rec.vals[6]),
+        facebook_url: gantry.db.val_str(rec.vals[7]),
+        google_review_url: gantry.db.val_str(rec.vals[8]),
+        address_line1: gantry.db.val_str(rec.vals[9]),
+        address_line2: gantry.db.val_str(rec.vals[10]),
+        city_state_zip: gantry.db.val_str(rec.vals[11]),
+        opening_note: gantry.db.val_str(rec.vals[12]),
+        hero_eyebrow: gantry.db.val_str(rec.vals[13]),
+        hero_title: gantry.db.val_str(rec.vals[14]),
+        hero_title_accent: gantry.db.val_str(rec.vals[15]),
+        hero_body: gantry.db.val_str(rec.vals[16]),
+        hero_tags: gantry.db.val_str(rec.vals[17]),
+        hero_photo_alt: gantry.db.val_str(rec.vals[18]),
+        services_intro: gantry.db.val_str(rec.vals[19]),
+        steps_eyebrow: gantry.db.val_str(rec.vals[20]),
+        steps_title: gantry.db.val_str(rec.vals[21]),
+        schedule_intro: gantry.db.val_str(rec.vals[22]),
+        dropin_title: gantry.db.val_str(rec.vals[23]),
+        dropin_body: gantry.db.val_str(rec.vals[24]),
+        dropin_why_title: gantry.db.val_str(rec.vals[25]),
+        dropin_why_body: gantry.db.val_str(rec.vals[26]),
+        dropin_price: gantry.db.val_str(rec.vals[27]),
+        dropin_price_note: gantry.db.val_str(rec.vals[28]),
+        dropin_url: gantry.db.val_str(rec.vals[29]),
+        membership_title: gantry.db.val_str(rec.vals[30]),
+        membership_body: gantry.db.val_str(rec.vals[31]),
+        membership_rate_note: gantry.db.val_str(rec.vals[32]),
+        price_range: gantry.db.val_str(rec.vals[33]),
+        faq_intro: gantry.db.val_str(rec.vals[34]),
+        visit_title: gantry.db.val_str(rec.vals[35]),
+        visit_script: gantry.db.val_str(rec.vals[36]),
+        areas_served: gantry.db.val_str(rec.vals[37]),
+        google_maps_url: gantry.db.val_str(rec.vals[38]),
+        opening_hours: gantry.db.val_str(rec.vals[39]),
+        pushpress_subdomain: gantry.db.val_str(rec.vals[40]),
+        uncapped_class_types: gantry.db.val_str(rec.vals[41]),
+        chat_location_id: gantry.db.val_str(rec.vals[42]),
+        class_capacity: val_opt_i64(rec.vals[43]),
+        image_quality: rec.vals[44].as_i64() ?? 80,
+        theme_background: gantry.db.val_str(rec.vals[45]),
+        theme_text: gantry.db.val_str(rec.vals[46]),
+        theme_accent: gantry.db.val_str(rec.vals[47]),
+        theme_danger: gantry.db.val_str(rec.vals[48]),
+        theme_photo_style: gantry.db.val_str(rec.vals[49]),
+        theme_border_width: val_opt_i64(rec.vals[50]),
+        intro_booking_id: gantry.db.val_str(rec.vals[51]),
+        intro_booking_body: gantry.db.val_str(rec.vals[52]),
+        trial_booking_id: gantry.db.val_str(rec.vals[53]),
+        trial_booking_body: gantry.db.val_str(rec.vals[54]),
+        pause_form_id: gantry.db.val_str(rec.vals[55]),
+        cancel_form_id: gantry.db.val_str(rec.vals[56]),
+        contact_form_id: gantry.db.val_str(rec.vals[57]),
+        membership_form_id: gantry.db.val_str(rec.vals[58]),
+    }
+}
+
+pub fn get_or_create_site() -> Site needs { sql.Db, std.sys.Clock } fails { gantry.db.Error } {
+    let rows = gantry.db.query_rows("SELECT $SITE_SELECT_COLS FROM sites ORDER BY id LIMIT 1", [])?
+    if !rows.items.is_empty() {
+        return site_from_row(rows.items[0])
+    }
+    let now_s = chicago_now_secs()
+    let _ = gantry.db.exec("INSERT INTO sites (created_at, updated_at) VALUES ($1, $2)", [sql.Val.Int(now_s), sql.Val.Int(now_s)])?
+    let rows2 = gantry.db.query_rows("SELECT $SITE_SELECT_COLS FROM sites ORDER BY id LIMIT 1", [])?
+    if !rows2.items.is_empty() {
+        return site_from_row(rows2.items[0])
+    }
+    Site {}
+}
+
+priv fn site_column_kind(name: str) -> Option<str> {
+    match name {
+        "announcement" | "announcement_url" | "phone" | "email" | "instagram_url" | "facebook_url"
+        | "google_review_url" | "address_line1" | "address_line2" | "city_state_zip"
+        | "hero_eyebrow" | "hero_title" | "hero_title_accent" | "hero_body" | "hero_tags" | "hero_photo_alt"
+        | "services_intro" | "steps_eyebrow" | "steps_title" | "schedule_intro"
+        | "dropin_title" | "dropin_body" | "dropin_why_title" | "dropin_why_body"
+        | "dropin_price" | "dropin_price_note" | "dropin_url"
+        | "membership_title" | "membership_body" | "membership_rate_note" | "price_range"
+        | "visit_title" | "visit_script" | "areas_served" | "google_maps_url" | "opening_hours"
+        | "pushpress_subdomain" | "uncapped_class_types" | "chat_location_id"
+        | "intro_booking_id" | "intro_booking_body" | "trial_booking_id" | "trial_booking_body"
+        | "contact_form_id" | "pause_form_id" | "cancel_form_id" | "membership_form_id"
+        | "theme_photo_style" | "theme_background" | "theme_text" | "theme_accent" | "theme_danger" => .Some("text"),
+        "announcement_visible" => .Some("bool"),
+        "image_quality" => .Some("int"),
+        "class_capacity" | "theme_border_width" => .Some("opt_int"),
+        _ => .None,
+    }
+}
+
+pub fn save_site_columns(id: i64, values: Map<str, str>) needs { sql.Db, std.sys.Clock } fails { gantry.db.Error } {
+    if values.len() == 0 {
+        return
+    }
+    let keys: Vec<str> = []
+    values.for_each { k, _ =>
+        if site_column_kind(k).is_some() {
+            keys.push(k.clone())
+        }
+    }
+    if keys.is_empty() {
+        return
+    }
+    keys.sort()
+    let sets: Vec<str> = []
+    let args: Vec<sql.Val> = []
+    for k in keys {
+        let kind = site_column_kind(k) ?? "text"
+        let raw = values.lookup(k) ?? ""
+        let val: sql.Val = match kind {
+            "bool" => sql.Val.Int(if raw == "1" || raw == "true" { 1 } else { 0 }),
+            "int" => sql.Val.Int(try { std.num.parse_i64(raw.trim())? } catch { _ => 80 }),
+            "opt_int" => {
+                if raw.trim().is_empty() {
+                    sql.Val.Null
+                } else {
+                    sql.Val.Int(try { std.num.parse_i64(raw.trim())? } catch { _ => 0 })
+                }
+            }
+            _ => sql.Val.Text(raw),
+        }
+        args.push(val)
+        let idx = args.len()
+        sets.push("\"$k\" = $$$idx")
+    }
+    let now_s = chicago_now_secs()
+    args.push(sql.Val.Int(now_s))
+    let p_now = args.len()
+    args.push(sql.Val.Int(id))
+    let p_id = args.len()
+    let q = "UPDATE sites SET ${std.text.join(sets, ", ")}, updated_at = $$$p_now WHERE id = $$$p_id"
+    let _ = gantry.db.exec(q, args)?
+    let _ = try { gantry.db.bump_version()? } catch { _ => 0 }
+}
+
+pub fn read_site_column_values(id: i64, cols: [str]) -> Map<str, str> needs { sql.Db } fails { gantry.db.Error } {
+    let out = Map.new<str, str>()
+    let safe_cols: Vec<str> = []
+    let exprs: Vec<str> = []
+    for c in cols {
+        if site_column_kind(c).is_some() {
+            safe_cols.push(c.clone())
+            exprs.push("COALESCE(CAST(\"$c\" AS TEXT), '')")
+        }
+    }
+    if safe_cols.is_empty() {
+        return out
+    }
+    let q = "SELECT ${std.text.join(exprs, ", ")} FROM sites WHERE id = $1"
+    let rows = gantry.db.query_rows(q, [sql.Val.Int(id)])?
+    if rows.items.is_empty() {
+        return out
+    }
+    let rec = rows.items[0]
+    for i in 0..safe_cols.len() {
+        out.insert(safe_cols[i].clone(), gantry.db.val_str(rec.vals[i]))
+    }
+    out
+}
+
+pub fn list_pillars() -> Vec<Pillar> needs { sql.Db } fails { gantry.db.Error } {
+    let rows = gantry.db.query_rows("SELECT id, title, body, position FROM pillars ORDER BY COALESCE(position, 999999), id", [])?
+    let out: Vec<Pillar> = []
+    for rec in rows.items {
+        out.push(Pillar {
+            id: rec.vals[0].as_i64() ?? 0,
+            title: gantry.db.val_str(rec.vals[1]),
+            body: gantry.db.val_str(rec.vals[2]),
+            position: val_opt_i64(rec.vals[3]),
+        })
+    }
+    out
+}
+
+pub fn get_pillar(id: i64) -> Option<Pillar> needs { sql.Db } fails { gantry.db.Error } {
+    let rows = gantry.db.query_rows("SELECT id, title, body, position FROM pillars WHERE id = $1", [sql.Val.Int(id)])?
+    if rows.items.is_empty() { return .None }
+    let rec = rows.items[0]
+    .Some(Pillar {
+        id: rec.vals[0].as_i64() ?? 0,
+        title: gantry.db.val_str(rec.vals[1]),
+        body: gantry.db.val_str(rec.vals[2]),
+        position: val_opt_i64(rec.vals[3]),
+    })
+}
+
+pub fn next_position(table: str) -> i64 needs { sql.Db } fails { gantry.db.Error } {
+    let rows = gantry.db.query_rows("SELECT COALESCE(MAX(position), 0) + 1 FROM $table", [])?
+    if rows.items.is_empty() { 1 } else { rows.items[0].vals[0].as_i64() ?? 1 }
+}
+
+pub fn list_services() -> Vec<Service> needs { sql.Db } fails { gantry.db.Error } {
+    let rows = gantry.db.query_rows("SELECT id, key, name, blurb, what_title, what, why_title, why, kicker, cta, cta_label, cta_url, photo_alt, position FROM services ORDER BY COALESCE(position, 999999), id", [])?
+    let out: Vec<Service> = []
+    for rec in rows.items {
+        out.push(service_from_row(rec))
+    }
+    out
+}
+
+pub fn get_service(id: i64) -> Option<Service> needs { sql.Db } fails { gantry.db.Error } {
+    let rows = gantry.db.query_rows("SELECT id, key, name, blurb, what_title, what, why_title, why, kicker, cta, cta_label, cta_url, photo_alt, position FROM services WHERE id = $1", [sql.Val.Int(id)])?
+    if rows.items.is_empty() { return .None }
+    .Some(service_from_row(rows.items[0]))
+}
+
+priv fn service_from_row(rec: sql.Record) -> Service {
+    Service {
+        id: rec.vals[0].as_i64() ?? 0,
+        key: gantry.db.val_str(rec.vals[1]),
+        name: gantry.db.val_str(rec.vals[2]),
+        blurb: gantry.db.val_str(rec.vals[3]),
+        what_title: gantry.db.val_str(rec.vals[4]),
+        what: gantry.db.val_str(rec.vals[5]),
+        why_title: gantry.db.val_str(rec.vals[6]),
+        why: gantry.db.val_str(rec.vals[7]),
+        kicker: gantry.db.val_str(rec.vals[8]),
+        cta: gantry.db.val_str(rec.vals[9]),
+        cta_label: gantry.db.val_str(rec.vals[10]),
+        cta_url: gantry.db.val_str(rec.vals[11]),
+        photo_alt: gantry.db.val_str(rec.vals[12]),
+        position: val_opt_i64(rec.vals[13]),
+    }
+}
+
+pub fn count_services_with_key(key: str, exclude_id: i64) -> i64 needs { sql.Db } fails { gantry.db.Error } {
+    let rows = gantry.db.query_rows("SELECT COUNT(*) FROM services WHERE key = $1 AND id != $2", [sql.Val.Text(key.clone()), sql.Val.Int(exclude_id)])?
+    if rows.items.is_empty() { 0 } else { rows.items[0].vals[0].as_i64() ?? 0 }
+}
+
+pub fn list_steps() -> Vec<Step> needs { sql.Db } fails { gantry.db.Error } {
+    let rows = gantry.db.query_rows("SELECT id, title, body, cta, cta_label, cta_url, position FROM steps ORDER BY COALESCE(position, 999999), id", [])?
+    let out: Vec<Step> = []
+    for rec in rows.items {
+        out.push(Step {
+            id: rec.vals[0].as_i64() ?? 0,
+            title: gantry.db.val_str(rec.vals[1]),
+            body: gantry.db.val_str(rec.vals[2]),
+            cta: gantry.db.val_str(rec.vals[3]),
+            cta_label: gantry.db.val_str(rec.vals[4]),
+            cta_url: gantry.db.val_str(rec.vals[5]),
+            position: val_opt_i64(rec.vals[6]),
+        })
+    }
+    out
+}
+
+pub fn get_step(id: i64) -> Option<Step> needs { sql.Db } fails { gantry.db.Error } {
+    let rows = gantry.db.query_rows("SELECT id, title, body, cta, cta_label, cta_url, position FROM steps WHERE id = $1", [sql.Val.Int(id)])?
+    if rows.items.is_empty() { return .None }
+    let rec = rows.items[0]
+    .Some(Step {
+        id: rec.vals[0].as_i64() ?? 0,
+        title: gantry.db.val_str(rec.vals[1]),
+        body: gantry.db.val_str(rec.vals[2]),
+        cta: gantry.db.val_str(rec.vals[3]),
+        cta_label: gantry.db.val_str(rec.vals[4]),
+        cta_url: gantry.db.val_str(rec.vals[5]),
+        position: val_opt_i64(rec.vals[6]),
+    })
+}
+
+pub fn list_membership_options() -> Vec<MembershipOption> needs { sql.Db } fails { gantry.db.Error } {
+    let rows = gantry.db.query_rows("SELECT id, name, description, position FROM membership_options ORDER BY COALESCE(position, 999999), id", [])?
+    let out: Vec<MembershipOption> = []
+    for rec in rows.items {
+        out.push(MembershipOption {
+            id: rec.vals[0].as_i64() ?? 0,
+            name: gantry.db.val_str(rec.vals[1]),
+            description: gantry.db.val_str(rec.vals[2]),
+            position: val_opt_i64(rec.vals[3]),
+        })
+    }
+    out
+}
+
+pub fn get_membership_option(id: i64) -> Option<MembershipOption> needs { sql.Db } fails { gantry.db.Error } {
+    let rows = gantry.db.query_rows("SELECT id, name, description, position FROM membership_options WHERE id = $1", [sql.Val.Int(id)])?
+    if rows.items.is_empty() { return .None }
+    let rec = rows.items[0]
+    .Some(MembershipOption {
+        id: rec.vals[0].as_i64() ?? 0,
+        name: gantry.db.val_str(rec.vals[1]),
+        description: gantry.db.val_str(rec.vals[2]),
+        position: val_opt_i64(rec.vals[3]),
+    })
+}
+
+pub fn list_staff_members() -> Vec<StaffMember> needs { sql.Db } fails { gantry.db.Error } {
+    let rows = gantry.db.query_rows("SELECT id, kind, name, role, certification, certification_label, bio, photo_alt, position FROM staff_members ORDER BY CASE kind WHEN 'owner' THEN 0 ELSE 1 END, COALESCE(position, 999999), id", [])?
+    let out: Vec<StaffMember> = []
+    for rec in rows.items {
+        out.push(staff_from_row(rec))
+    }
+    out
+}
+
+pub fn get_staff_member(id: i64) -> Option<StaffMember> needs { sql.Db } fails { gantry.db.Error } {
+    let rows = gantry.db.query_rows("SELECT id, kind, name, role, certification, certification_label, bio, photo_alt, position FROM staff_members WHERE id = $1", [sql.Val.Int(id)])?
+    if rows.items.is_empty() { return .None }
+    .Some(staff_from_row(rows.items[0]))
+}
+
+priv fn staff_from_row(rec: sql.Record) -> StaffMember {
+    StaffMember {
+        id: rec.vals[0].as_i64() ?? 0,
+        kind: gantry.db.val_str(rec.vals[1]),
+        name: gantry.db.val_str(rec.vals[2]),
+        role: gantry.db.val_str(rec.vals[3]),
+        certification: gantry.db.val_str(rec.vals[4]),
+        certification_label: gantry.db.val_str(rec.vals[5]),
+        bio: gantry.db.val_str(rec.vals[6]),
+        photo_alt: gantry.db.val_str(rec.vals[7]),
+        position: val_opt_i64(rec.vals[8]),
+    }
+}
+
+pub fn list_faqs() -> Vec<Faq> needs { sql.Db } fails { gantry.db.Error } {
+    let rows = gantry.db.query_rows("SELECT id, question, answer, position FROM faqs ORDER BY COALESCE(position, 999999), id", [])?
+    let out: Vec<Faq> = []
+    for rec in rows.items {
+        out.push(Faq {
+            id: rec.vals[0].as_i64() ?? 0,
+            question: gantry.db.val_str(rec.vals[1]),
+            answer: gantry.db.val_str(rec.vals[2]),
+            position: val_opt_i64(rec.vals[3]),
+        })
+    }
+    out
+}
+
+pub fn get_faq(id: i64) -> Option<Faq> needs { sql.Db } fails { gantry.db.Error } {
+    let rows = gantry.db.query_rows("SELECT id, question, answer, position FROM faqs WHERE id = $1", [sql.Val.Int(id)])?
+    if rows.items.is_empty() { return .None }
+    let rec = rows.items[0]
+    .Some(Faq {
+        id: rec.vals[0].as_i64() ?? 0,
+        question: gantry.db.val_str(rec.vals[1]),
+        answer: gantry.db.val_str(rec.vals[2]),
+        position: val_opt_i64(rec.vals[3]),
+    })
+}
+
+pub fn list_users() -> Vec<gantry.auth.User> needs { sql.Db } fails { gantry.db.Error } {
+    let rows = gantry.db.query_rows("SELECT id, email_address, password_digest FROM users ORDER BY email_address ASC", [])?
+    let out: Vec<gantry.auth.User> = []
+    for rec in rows.items {
+        out.push(gantry.auth.User {
+            id: rec.vals[0].as_i64() ?? 0,
+            email_address: gantry.db.val_str(rec.vals[1]),
+            password_digest: gantry.db.val_str(rec.vals[2]),
+        })
+    }
+    out
+}
+
+pub fn list_wods_between(first: str, last: str) -> Map<str, Vec<Wod>> needs { sql.Db } fails { gantry.db.Error } {
+    let rows = gantry.db.query_rows(
+        "SELECT id, date, position, track_name, wod_section, wod_title, wod_instructions, wod_links, workout_name, workout_description FROM wods WHERE date >= $1 AND date <= $2 ORDER BY date ASC, position ASC",
+        [sql.Val.Text(first.clone()), sql.Val.Text(last.clone())],
+    )?
+    let out = Map.new<str, Vec<Wod>>()
+    for rec in rows.items {
+        let w = Wod {
+            id: rec.vals[0].as_i64() ?? 0,
+            date: gantry.db.val_str(rec.vals[1]),
+            position: rec.vals[2].as_i64() ?? 0,
+            track_name: gantry.db.val_str(rec.vals[3]),
+            wod_section: gantry.db.val_str(rec.vals[4]),
+            wod_title: gantry.db.val_str(rec.vals[5]),
+            wod_instructions: gantry.db.val_str(rec.vals[6]),
+            wod_links: gantry.db.val_str(rec.vals[7]),
+            workout_name: gantry.db.val_str(rec.vals[8]),
+            workout_description: gantry.db.val_str(rec.vals[9]),
+        }
+        let d = w.date.clone()
+        let existing = out.lookup(d) ?? []
+        existing.push(move w)
+        out.insert(move d, move existing)
+    }
+    out
+}
+
+pub fn get_instagram_account() -> Option<InstagramAccount> needs { sql.Db } fails { gantry.db.Error } {
+    let rows = gantry.db.query_rows("SELECT id, username, feed_url, synced_at, error FROM instagram_accounts WHERE id = 1", [])?
+    if rows.items.is_empty() { return .None }
+    let rec = rows.items[0]
+    .Some(InstagramAccount {
+        id: rec.vals[0].as_i64() ?? 1,
+        username: gantry.db.val_str(rec.vals[1]),
+        feed_url: gantry.db.val_str(rec.vals[2]),
+        synced_at: parse_db_timestamp_secs(rec.vals[3]),
+        error: gantry.db.val_str(rec.vals[4]),
+    })
+}
+
+pub fn list_instagram_posts() -> Vec<InstagramPost> needs { sql.Db } fails { gantry.db.Error } {
+    let rows = gantry.db.query_rows("SELECT id, media_id, permalink, caption, posted_at FROM instagram_posts ORDER BY posted_at DESC, id DESC", [])?
+    let out: Vec<InstagramPost> = []
+    for rec in rows.items {
+        out.push(InstagramPost {
+            id: rec.vals[0].as_i64() ?? 0,
+            media_id: gantry.db.val_str(rec.vals[1]),
+            permalink: gantry.db.val_str(rec.vals[2]),
+            caption: gantry.db.val_str(rec.vals[3]),
+            posted_at: parse_db_timestamp_secs(rec.vals[4]) ?? 0,
+        })
+    }
+    out
+}

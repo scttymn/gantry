@@ -1,0 +1,1798 @@
+namespace gantry.web
+
+pub const MAX_COOKIE: u64 = 4096u64
+pub const FLASH_COOKIE: str = "flash"
+pub const TURBO_PROGRESS_BAR_HASH: str = "'sha256-WAyOw4V+FqDc35lQPyRADLBWbuNK8ahvYEaQIYF1+Ps='"
+
+@derive(Eq, Show, std.Json)
+pub struct FieldError {
+    pub field: str
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub enum Error {
+    Status { code: u16, message: str }
+    NotFound
+    Unauthorized
+    Forbidden
+    Invalid { fields: Vec<FieldError> }
+    TooLarge
+    Stale
+    TooManyRequests
+    BadRequest { message: str }
+    Internal { message: str }
+}
+
+pub fn Error.status_code(e: Error) -> u16 {
+    match e {
+        .Status { code, .. } => code,
+        .NotFound => 404u16,
+        .Unauthorized => 401u16,
+        .Forbidden => 403u16,
+        .Invalid { .. } => 422u16,
+        .TooLarge => 413u16,
+        .Stale => 409u16,
+        .TooManyRequests => 429u16,
+        .BadRequest { .. } => 400u16,
+        .Internal { .. } => 500u16,
+    }
+}
+
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Status { code, message } => if message.is_empty() { status_text(code) } else { message.clone() },
+        .NotFound => "Not Found",
+        .Unauthorized => "Unauthorized",
+        .Forbidden => "Forbidden",
+        .Invalid { .. } => "Unprocessable Entity",
+        .TooLarge => "Payload Too Large",
+        .Stale => "Conflict",
+        .TooManyRequests => "Too Many Requests",
+        .BadRequest { message } => if message.is_empty() { "Bad Request" } else { message.clone() },
+        .Internal { .. } => "Internal Server Error",
+    }
+}
+
+pub fn status_text(code: u16) -> str {
+    match code {
+        200u16 => "OK",
+        201u16 => "Created",
+        204u16 => "No Content",
+        302u16 => "Found",
+        303u16 => "See Other",
+        304u16 => "Not Modified",
+        400u16 => "Bad Request",
+        401u16 => "Unauthorized",
+        403u16 => "Forbidden",
+        404u16 => "Not Found",
+        405u16 => "Method Not Allowed",
+        409u16 => "Conflict",
+        413u16 => "Payload Too Large",
+        422u16 => "Unprocessable Entity",
+        429u16 => "Too Many Requests",
+        500u16 => "Internal Server Error",
+        503u16 => "Service Unavailable",
+        _ => "Error",
+    }
+}
+
+@derive(std.Json)
+priv struct JsonErrorBody {
+    status: u16
+    error: str
+    fields: Vec<FieldError>
+}
+
+pub fn method_name(m: http.Method) -> str {
+    match m {
+        .Get => "GET",
+        .Head => "HEAD",
+        .Post => "POST",
+        .Put => "PUT",
+        .Delete => "DELETE",
+        .Patch => "PATCH",
+        .Options => "OPTIONS",
+        .Connect => "CONNECT",
+        .Trace => "TRACE",
+        .Query => "QUERY",
+    }
+}
+
+pub fn parse_method(s: str) -> Option<http.Method> {
+    match std.text.ascii_upper_str(s.trim()) {
+        "GET" => .Some(http.Method.Get),
+        "HEAD" => .Some(http.Method.Head),
+        "POST" => .Some(http.Method.Post),
+        "PUT" => .Some(http.Method.Put),
+        "DELETE" => .Some(http.Method.Delete),
+        "PATCH" => .Some(http.Method.Patch),
+        "OPTIONS" => .Some(http.Method.Options),
+        _ => .None,
+    }
+}
+
+@derive(Copy)
+pub struct BodyLimits {
+    pub form: u64 = 1_048_576u64
+    pub data: u64 = 26_214_400u64
+}
+
+pub struct Security {
+    pub hsts_seconds: u64 = 0u64
+    pub csp: str = ""
+    pub csp_report_only: bool = false
+    pub csp_nonce: bool = false
+}
+
+pub fn generate_csp_nonce() -> str needs { gantry.native.Native } {
+    let raw = try {
+        gantry.native.Native.random_bytes(16u64)?
+    } catch {
+        _ => [],
+    }
+    std.enc.base64_str(raw, std.enc.Base64.StandardNoPad)
+}
+
+pub fn content_security_policy(scripts: str = "", styles: str = "") -> str {
+    let script_src = join_non_empty(["'self'", scripts.clone()])
+    let style_src = join_non_empty(["'self'", styles.clone(), TURBO_PROGRESS_BAR_HASH])
+    "default-src 'self'; script-src $script_src; style-src $style_src; img-src 'self' data:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
+}
+
+pub fn content_security_policy_strict(
+    nonce: str,
+    extra_scripts: str = "",
+    extra_styles: str = "",
+    extra_img: str = "",
+) -> str {
+    let script_src = join_non_empty(["'nonce-$nonce'", "'strict-dynamic'", extra_scripts.clone()])
+    let style_src = join_non_empty(["'self'", "'nonce-$nonce'", extra_styles.clone(), TURBO_PROGRESS_BAR_HASH])
+    let img_src = join_non_empty(["'self'", "data:", extra_img.clone()])
+    "default-src 'self'; script-src $script_src; style-src $style_src; img-src $img_src; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
+}
+
+priv fn join_non_empty(parts: [str]) -> str {
+    let out: Vec<str> = []
+    for p in parts {
+        let t = p.trim()
+        if !t.is_empty() {
+            out.push(move t)
+        }
+    }
+    std.text.join(out, " ")
+}
+
+pub fn apply_security_headers(
+    s: Security,
+    is_https: bool,
+    move resp: http.Response,
+    nonce: str = "",
+) -> http.Response {
+    let has_csp = resp.header("Content-Security-Policy").is_some()
+        || resp.header("Content-Security-Policy-Report-Only").is_some()
+    let has_referrer = resp.header("Referrer-Policy").is_some()
+    let out = resp
+        .with_header("X-Frame-Options", "SAMEORIGIN")
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("X-XSS-Protection", "0")
+        .with_header("X-Permitted-Cross-Domain-Policies", "none")
+    if !has_referrer {
+        out = out.with_header("Referrer-Policy", "strict-origin-when-cross-origin")
+    }
+    if s.hsts_seconds > 0u64 && is_https {
+        out = out.with_header("Strict-Transport-Security", "max-age=${s.hsts_seconds}")
+    }
+    if !has_csp {
+        let effective_csp = if s.csp_nonce && !nonce.is_empty() {
+            if s.csp.is_empty() {
+                content_security_policy_strict(nonce)
+            } else {
+                s.csp.replace("{nonce}", nonce)
+            }
+        } else {
+            s.csp.clone()
+        }
+        if !effective_csp.is_empty() {
+            let header_name = if s.csp_report_only {
+                "Content-Security-Policy-Report-Only"
+            } else {
+                "Content-Security-Policy"
+            }
+            out = out.with_header(header_name, effective_csp)
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub struct Cidr {
+    pub addr: u32
+    pub bits: u8
+}
+
+pub fn parse_ipv4(s: str) -> Option<u32> {
+    let parts = s.trim().split(".")
+    if parts.len() != 4 {
+        return .None
+    }
+    let acc: u32 = 0u32
+    for p in parts {
+        let v = try {
+            std.num.parse_u64(p)?
+        } catch {
+            Malformed { .. } | std.Overflow { .. } => return .None,
+        }
+        if v > 255u64 {
+            return .None
+        }
+        acc = (acc << 8u32) | v.to_u32()
+    }
+    .Some(acc)
+}
+
+pub fn parse_cidr(s: str) -> Option<Cidr> {
+    let trimmed = s.trim()
+    let slash_opt: Option<u64> = try { .Some(trimmed.find("/")?) } catch { NotFound { .. } => .None }
+    if slash_opt is .Some(idx) {
+        let ip_part = trimmed[0..idx].clone()
+        let bits_part = trimmed[(idx + 1)..trimmed.len()].clone()
+        let .Some(addr) = parse_ipv4(ip_part) else { return .None }
+        let bits = try {
+            std.num.parse_u64(bits_part)?
+        } catch {
+            Malformed { .. } | std.Overflow { .. } => return .None,
+        }
+        if bits > 32u64 {
+            return .None
+        }
+        return .Some(Cidr { addr, bits: bits.to_u8() })
+    }
+    let .Some(addr) = parse_ipv4(trimmed) else { return .None }
+    .Some(Cidr { addr, bits: 32u8 })
+}
+
+pub fn Cidr.contains(c: Cidr, ip: u32) -> bool {
+    if c.bits == 0u8 {
+        return true
+    }
+    let shift: u32 = 32u32 - c.bits.to_u32()
+    (c.addr >> shift) == (ip >> shift)
+}
+
+pub fn private_networks() -> Vec<Cidr> {
+    let out: Vec<Cidr> = []
+    let specs: Vec<str> = [
+        "127.0.0.0/8",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "169.254.0.0/16",
+    ]
+    for s in specs {
+        if parse_cidr(s) is .Some(c) {
+            out.push(c)
+        }
+    }
+    out
+}
+
+pub struct Proxies {
+    pub trusted: Option<Vec<Cidr>> = .None
+    pub trust_ipv6_local: bool = true
+    pub client_ip_header: str = ""
+    pub forwarded_host: bool = false
+}
+
+pub fn parse_proxies(s: str) -> Option<Vec<Cidr>> fails { Error } {
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if std.text.ascii_lower_str(trimmed) == "none" {
+        return .Some([])
+    }
+    let out: Vec<Cidr> = []
+    for part in trimmed.split(",") {
+        for piece in part.trim().split(" ") {
+            let p = piece.trim()
+            if p.is_empty() {
+                continue
+            }
+            let .Some(cidr) = parse_cidr(p) else {
+                fail Error.BadRequest { message: "invalid trusted proxy: $p" }
+            }
+            out.push(cidr)
+        }
+    }
+    .Some(move out)
+}
+
+pub fn Proxies.trusts_ip(p: Proxies, ip: str) -> bool {
+    let clean = strip_port(ip)
+    let lower = std.text.ascii_lower_str(clean)
+    if lower == "::1" || lower.starts_with("fc") || lower.starts_with("fd") || lower.starts_with("fe80:") {
+        if p.trusted is .Some(list) {
+            return !list.is_empty() && p.trust_ipv6_local
+        }
+        return p.trust_ipv6_local
+    }
+    let .Some(v4) = parse_ipv4(clean) else { return false }
+    let nets = match p.trusted {
+        .Some(ref_nets) => ref_nets.clone(),
+        .None => private_networks(),
+    }
+    for n in nets {
+        if n.contains(v4) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn clean_host(host: str) -> str {
+    let h = strip_port(host)
+    let lower = std.text.ascii_lower_str(h)
+    if lower.ends_with(".") {
+        lower[0..(lower.len() - 1)].clone()
+    } else {
+        lower
+    }
+}
+
+priv fn strip_port(host: str) -> str {
+    let t = host.trim()
+    if t.starts_with("[") {
+        let rb_opt: Option<u64> = try { .Some(t.find("]")?) } catch { NotFound { .. } => .None }
+        if rb_opt is .Some(rb) {
+            return t[1..rb].clone()
+        }
+    }
+    let first_colon: Option<u64> = try { .Some(t.find(":")?) } catch { NotFound { .. } => .None }
+    if first_colon is .Some(c1) {
+        let second_colon: Option<u64> = try { .Some(t.find_from(":", c1 + 1)?) } catch { NotFound { .. } => .None }
+        if second_colon.is_none() {
+            return t[0..c1].clone()
+        }
+    }
+    t
+}
+
+pub fn allowed_host(hosts: [str], host: str) -> bool {
+    let target = clean_host(host)
+    for h in hosts {
+        let rule = clean_host(h)
+        if rule == target {
+            return true
+        }
+        if rule.starts_with(".") && rule.len() > 1 {
+            let bare = rule[1..rule.len()].clone()
+            if target == bare || target.ends_with(rule) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub struct Origin {
+    pub ip: str
+    pub scheme: str
+    pub host: str
+    pub trusted_proxy: bool
+}
+
+pub fn Proxies.resolve_origin(p: Proxies, req: http.Request, peer_ip: str) -> Origin {
+    let peer = strip_port(peer_ip)
+    let host_hdr = req.header("Host") ?? ""
+    let origin_ip = peer.clone()
+    let scheme = "http"
+    let host = clean_host(host_hdr)
+    if !p.trusts_ip(peer) {
+        return Origin { ip: origin_ip, scheme, host, trusted_proxy: false }
+    }
+    if !p.client_ip_header.is_empty() {
+        if req.header(p.client_ip_header) is .Some(val) {
+            let trimmed = val.trim()
+            if !trimmed.is_empty() {
+                origin_ip = strip_port(trimmed)
+            }
+        }
+    } else if req.header("X-Forwarded-For") is .Some(xff) {
+        let parts = xff.split(",")
+        let i = parts.len()
+        while i > 0 {
+            i -= 1
+            let cand = parts[i].trim()
+            if !cand.is_empty() && !p.trusts_ip(cand) {
+                origin_ip = strip_port(cand)
+                break
+            }
+        }
+    }
+    if req.header("X-Forwarded-Proto") is .Some(proto) {
+        let parts = proto.split(",")
+        let last = std.text.ascii_lower_str(parts[parts.len() - 1].trim())
+        if last == "https" || last == "http" {
+            scheme = last
+        }
+    }
+    if p.forwarded_host {
+        if req.header("X-Forwarded-Host") is .Some(fh) {
+            let parts = fh.split(",")
+            let last = parts[parts.len() - 1].trim()
+            if !last.is_empty() {
+                host = clean_host(last)
+            }
+        }
+    }
+    Origin { ip: origin_ip, scheme, host, trusted_proxy: true }
+}
+
+pub fn check_cross_origin(method: http.Method, req: http.Request, host: str) -> bool {
+    let safe = method is .Get | .Head | .Options
+    if safe {
+        return true
+    }
+    if req.header("Sec-Fetch-Site") is .Some(sfs) {
+        let v = std.text.ascii_lower_str(sfs.trim())
+        return v == "same-origin" || v == "none"
+    }
+    if req.header("Origin") is .Some(orig) {
+        let trimmed = orig.trim()
+        if trimmed.is_empty() || trimmed == "null" {
+            return false
+        }
+        let orig_host = extract_url_host(trimmed)
+        return !orig_host.is_empty() && clean_host(orig_host) == clean_host(host)
+    }
+    true
+}
+
+priv fn extract_url_host(url: str) -> str {
+    let rest = if url.starts_with("https://") {
+        url[8..url.len()].clone()
+    } else if url.starts_with("http://") {
+        url[7..url.len()].clone()
+    } else {
+        return ""
+    }
+    let slash: Option<u64> = try { .Some(rest.find("/")?) } catch { NotFound { .. } => .None }
+    if slash is .Some(i) {
+        rest[0..i].clone()
+    } else {
+        rest
+    }
+}
+
+pub fn percent_decode(s: str, plus_as_space: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if plus_as_space && b == '+' {
+            out.push_byte(' ')
+            i += 1
+        } else if b == '%' && i + 2 < s.len() {
+            let hi = std.enc.hex_nibble(s.byte(i + 1))
+            let lo = std.enc.hex_nibble(s.byte(i + 2))
+            match (hi, lo) {
+                (.Some(h), .Some(l)) => {
+                    out.push_byte((h << 4u8) | l)
+                    i += 3
+                }
+                _ => {
+                    out.push_byte(b)
+                    i += 1
+                }
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn parse_urlencoded(s: str) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    if s.is_empty() {
+        return out
+    }
+    for pair in s.split("&") {
+        if pair.is_empty() {
+            continue
+        }
+        let eq: Option<u64> = try { .Some(pair.find("=")?) } catch { NotFound { .. } => .None }
+        if eq is .Some(i) {
+            let k = percent_decode(pair[0..i].clone(), true)
+            let v = percent_decode(pair[(i + 1)..pair.len()].clone(), true)
+            out.insert(move k, move v)
+        } else {
+            let k = percent_decode(pair, true)
+            out.insert(move k, "")
+        }
+    }
+    out
+}
+
+@derive(Eq, Show)
+pub struct FlashMessage {
+    pub kind: str
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct UploadedFile {
+    pub filename: str
+    pub content_type: str
+    pub data: Vec<u8>
+}
+
+pub fn parse_multipart(content_type: str, body: [u8]) -> (Map<str, str>, Map<str, UploadedFile>) {
+    let fields = Map.new<str, str>()
+    let uploads = Map.new<str, UploadedFile>()
+    let .Some(boundary) = extract_boundary(content_type) else {
+        return (move fields, move uploads)
+    }
+    let delim = std.bytes.of_str("--$boundary")
+    let dlen = delim.len()
+    let blen = body.len()
+    if dlen == 0 || blen < dlen {
+        return (move fields, move uploads)
+    }
+    let pos: u64 = find_bytes_from(body, delim, 0u64)
+    if pos >= blen {
+        return (move fields, move uploads)
+    }
+    while pos < blen {
+        let after = pos + dlen
+        if after + 2 <= blen && body[after] == '-' && body[after + 1] == '-' {
+            break
+        }
+        let part_start = if after + 2 <= blen && body[after] == '\r' && body[after + 1] == '\n' {
+            after + 2
+        } else if after + 1 <= blen && body[after] == '\n' {
+            after + 1
+        } else {
+            break
+        }
+        let next = find_bytes_from(body, delim, part_start)
+        if next >= blen {
+            break
+        }
+        let part_end = next
+        if part_end >= part_start + 2 && body[part_end - 2] == '\r' && body[part_end - 1] == '\n' {
+            part_end -= 2
+        } else if part_end >= part_start + 1 && body[part_end - 1] == '\n' {
+            part_end -= 1
+        }
+        parse_multipart_part(body[part_start..part_end], mut fields, mut uploads)
+        pos = next
+    }
+    (move fields, move uploads)
+}
+
+priv fn extract_boundary(content_type: str) -> Option<str> {
+    for part in content_type.split(";") {
+        let t = part.trim()
+        let lower = std.text.ascii_lower_str(t)
+        if lower.starts_with("boundary=") {
+            let raw = t[9..t.len()].trim().clone()
+            if raw.len() >= 2 && raw.byte(0) == '"' && raw.byte(raw.len() - 1) == '"' {
+                return .Some(raw[1..(raw.len() - 1)].clone())
+            }
+            if !raw.is_empty() {
+                return .Some(move raw)
+            }
+        }
+    }
+    .None
+}
+
+priv fn find_bytes_from(hay: [u8], needle: [u8], start: u64) -> u64 {
+    let hlen = hay.len()
+    let nlen = needle.len()
+    if nlen == 0 || start + nlen > hlen {
+        return hlen
+    }
+    let first = needle[0]
+    let i = start
+    let limit = hlen - nlen
+    while i <= limit {
+        if hay[i] == first {
+            let ok = true
+            for j in 1..nlen {
+                if hay[i + j] != needle[j] {
+                    ok = false
+                    break
+                }
+            }
+            if ok {
+                return i
+            }
+        }
+        i += 1
+    }
+    hlen
+}
+
+priv fn parse_multipart_part(part: [u8], mut fields: Map<str, str>, mut uploads: Map<str, UploadedFile>) {
+    let sep = find_bytes_from(part, b"\r\n\r\n", 0u64)
+    let hdr_end = sep
+    let val_start = sep + 4u64
+    if sep >= part.len() {
+        let sep2 = find_bytes_from(part, b"\n\n", 0u64)
+        if sep2 >= part.len() {
+            return
+        }
+        hdr_end = sep2
+        val_start = sep2 + 2u64
+    }
+    let hdr_str = std.text.from_utf8_slice(part[0..hdr_end]) ?? ""
+    let name = ""
+    let filename: Option<str> = .None
+    let ct = "application/octet-stream"
+    for line in hdr_str.lines() {
+        let lower = std.text.ascii_lower_str(line)
+        if lower.starts_with("content-disposition:") {
+            name = extract_cd_param(line, "name") ?? ""
+            filename = extract_cd_param(line, "filename")
+        } else if lower.starts_with("content-type:") {
+            ct = line[13..line.len()].trim().clone()
+        }
+    }
+    if name.is_empty() {
+        return
+    }
+    let payload = part[val_start..part.len()]
+    if filename is .Some(fname) {
+        if !fname.is_empty() && !payload.is_empty() {
+            let owned: Vec<u8> = []
+            for b in payload {
+                owned.push(b)
+            }
+            uploads.insert(move name, UploadedFile { filename: move fname, content_type: move ct, data: move owned })
+        }
+    } else {
+        let val = std.text.from_utf8_slice(payload) ?? ""
+        fields.insert(move name, move val)
+    }
+}
+
+priv fn extract_cd_param(line: str, key: str) -> Option<str> {
+    let want = "$key=\""
+    let pos_opt: Option<u64> = try { .Some(line.find(want)?) } catch { NotFound { .. } => .None }
+    let .Some(pos) = pos_opt else { return .None }
+    let start = pos + want.len()
+    let end_opt: Option<u64> = try { .Some(line.find_from("\"", start)?) } catch { NotFound { .. } => .None }
+    let .Some(end) = end_opt else { return .None }
+    .Some(line[start..end].clone())
+}
+
+pub struct Context {
+    pub req: http.Request
+    pub method: http.Method
+    pub path: str
+    pub query: str
+    pub params: Map<str, str>
+    pub query_params: Map<str, str>
+    pub form: Map<str, str>
+    pub uploads: Map<str, UploadedFile>
+    pub client_ip: str
+    pub scheme: str
+    pub host: str
+    pub csp_nonce: str = ""
+    pub values: Map<str, str>
+    pub out_headers: Vec<(str, str)>
+}
+
+pub fn Context.header(ctx: Context, name: str) -> Option<str> {
+    ctx.req.header(name)
+}
+
+pub fn Context.is_https(ctx: Context) -> bool {
+    ctx.scheme == "https"
+}
+
+pub fn Context.param(ctx: Context, name: str) -> str {
+    ctx.params.lookup(name) ?? ""
+}
+
+pub fn Context.param_i64(ctx: Context, name: str) -> i64 fails { Error } {
+    let raw = ctx.param(name)
+    if raw.is_empty() {
+        fail Error.NotFound
+    }
+    try {
+        std.num.parse_i64(raw)?
+    } catch {
+        Malformed { .. } | std.Overflow { .. } => fail Error.NotFound,
+    }
+}
+
+pub fn Context.query_value(ctx: Context, name: str) -> Option<str> {
+    ctx.query_params.lookup(name)
+}
+
+pub fn Context.form_value(ctx: Context, name: str) -> str {
+    ctx.form.lookup(name) ?? ""
+}
+
+pub fn Context.upload(ctx: Context, name: str) -> Option<UploadedFile> {
+    ctx.uploads.lookup(name)
+}
+
+pub fn Context.sent(ctx: Context, prefix: str) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    let head = "$prefix["
+    ctx.form.for_each { k, v =>
+        if k.starts_with(head) && k.ends_with("]") && k.len() > head.len() + 1 {
+            let field = k[head.len()..(k.len() - 1)].clone()
+            out.insert(move field, v.clone())
+        }
+    }
+    out
+}
+
+pub fn Context.redirect_permanent(_ctx: Context, to: str) -> http.Response {
+    http.Response.empty(301u16).with_header("Location", to)
+}
+
+pub fn Context.redirect_see_other(_ctx: Context, to: str) -> http.Response {
+    http.Response.empty(303u16).with_header("Location", to)
+}
+
+pub fn Context.set_value(mut ctx: Context, key: str, value: str) {
+    ctx.values.insert(key.clone(), value.clone())
+}
+
+pub fn Context.get_value(ctx: Context, key: str) -> Option<str> {
+    ctx.values.lookup(key)
+}
+
+pub fn Context.add_header(mut ctx: Context, name: str, value: str) {
+    ctx.out_headers.push((name.clone(), value.clone()))
+}
+
+pub fn Context.cookie(ctx: Context, name: str) -> Option<str> {
+    let .Some(hdr) = ctx.req.header("Cookie") else { return .None }
+    http.Cookie.get(hdr, name)
+}
+
+pub fn Context.signed_cookie(ctx: Context, signer: gantry.sign.Signer, name: str) -> Option<str> needs { gantry.native.Native } {
+    let .Some(raw) = ctx.cookie(name) else { return .None }
+    signer.verify(name, raw)
+}
+
+pub fn Context.set_cookie(mut ctx: Context, name: str, value: str, max_age_secs: Option<u64> = .None) {
+    let opts = http.CookieOptions {
+        http_only: true,
+        secure: ctx.is_https(),
+        same_site: http.SameSite.Lax,
+        path: "/",
+        max_age: max_age_secs,
+    }
+    if http.Cookie.format(name, value, opts) is .Some(formatted) {
+        ctx.out_headers.push(("Set-Cookie", move formatted))
+    }
+}
+
+pub fn Context.clear_cookie(mut ctx: Context, name: str) {
+    ctx.out_headers.push(("Set-Cookie", "$name=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"))
+}
+
+pub fn Context.set_signed_cookie(mut ctx: Context, signer: gantry.sign.Signer, name: str, value: str, max_age_secs: Option<u64> = .None) needs { gantry.native.Native } {
+    let signed = signer.sign(name, value)
+    ctx.set_cookie(name, signed, max_age_secs)
+}
+
+pub fn Context.set_flash(mut ctx: Context, signer: gantry.sign.Signer, kind: str, message: str) needs { gantry.native.Native } {
+    let payload = "$kind|$message"
+    let signed = signer.sign(FLASH_COOKIE, payload)
+    let opts = http.CookieOptions {
+        http_only: true,
+        secure: ctx.is_https(),
+        same_site: http.SameSite.Lax,
+        path: "/",
+        max_age: .Some(60u64),
+    }
+    let formatted = http.Cookie.format(FLASH_COOKIE, signed, opts) ?? ""
+    if formatted.len() <= MAX_COOKIE && !formatted.is_empty() {
+        ctx.out_headers.push(("Set-Cookie", move formatted))
+        return
+    }
+    // Truncate message to fit MAX_COOKIE cleanly
+    let lo: u64 = 0u64
+    let hi: u64 = message.len()
+    while hi - lo > 1u64 {
+        let mid = message.floor_char_boundary((lo + hi) / 2u64)
+        let cut = "${message[0..mid]}..."
+        let cand = signer.sign(FLASH_COOKIE, "$kind|$cut")
+        let f = http.Cookie.format(FLASH_COOKIE, cand, opts) ?? ""
+        if !f.is_empty() && f.len() <= MAX_COOKIE {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let cut = "${message[0..message.floor_char_boundary(lo)]}..."
+    let final_signed = signer.sign(FLASH_COOKIE, "$kind|$cut")
+    if http.Cookie.format(FLASH_COOKIE, final_signed, opts) is .Some(f) {
+        ctx.out_headers.push(("Set-Cookie", move f))
+    }
+}
+
+pub fn Context.take_flash(mut ctx: Context, signer: gantry.sign.Signer) -> Option<FlashMessage> needs { gantry.native.Native } {
+    let .Some(raw) = ctx.signed_cookie(signer, FLASH_COOKIE) else { return .None }
+    ctx.clear_cookie(FLASH_COOKIE)
+    let bar: Option<u64> = try { .Some(raw.find("|")?) } catch { NotFound { .. } => .None }
+    if bar is .Some(i) {
+        .Some(FlashMessage {
+            kind: raw[0..i].clone(),
+            message: raw[(i + 1)..raw.len()].clone(),
+        })
+    } else {
+        .Some(FlashMessage { kind: "notice", message: raw })
+    }
+}
+
+pub fn Context.wants_html(ctx: Context) -> bool {
+    let accept = std.text.ascii_lower_str(ctx.req.header("Accept") ?? "")
+    if accept.is_empty() {
+        return true
+    }
+    accept.contains("text/html") || accept.contains("*/*")
+}
+
+pub fn Context.wants_json(ctx: Context) -> bool {
+    let accept = std.text.ascii_lower_str(ctx.req.header("Accept") ?? "")
+    accept.contains("application/json") && !accept.contains("text/html")
+}
+
+pub fn Context.redirect(ctx: Context, to: str) -> http.Response {
+    let status: u16 = if ctx.method is .Get | .Head { 302u16 } else { 303u16 }
+    http.Response.empty(status).with_header("Location", to)
+}
+
+pub fn Context.flash_redirect(mut ctx: Context, signer: gantry.sign.Signer, to: str, kind: str, message: str) -> http.Response needs { gantry.native.Native } {
+    if !message.is_empty() {
+        ctx.set_flash(signer, kind, message)
+    }
+    ctx.redirect(to)
+}
+
+pub fn Context.html(_ctx: Context, status: u16, move doc: html.Html) -> http.Response {
+    http.Response.html(status, move doc)
+}
+
+pub fn Context.json<T: std.Json>(_ctx: Context, status: u16, value: T) -> http.Response {
+    http.Response.json<T>(status, value)
+}
+
+pub fn Context.text(_ctx: Context, status: u16, text: str) -> http.Response {
+    http.Response.text(status, text.clone())
+}
+
+pub fn Context.no_content(_ctx: Context) -> http.Response {
+    http.Response.no_content()
+}
+
+pub fn error_response(ctx: Context, e: Error) -> http.Response {
+    let code = e.status_code()
+    let msg = e.message()
+    let fields = match e {
+        .Invalid { fields } => fields.clone(),
+        _ => [],
+    }
+    if ctx.wants_json() {
+        return http.Response.json<JsonErrorBody>(code, JsonErrorBody { status: code, error: msg, fields })
+    }
+    let doc = html.build { mut b =>
+        b.doctype()
+        b.open("html", [("lang", "en")])
+        b.open("head", [])
+        b.element("title", [], "$code $msg")
+        b.close("head")
+        b.open("body", [])
+        b.element("h1", [], "$code $msg")
+        if !fields.is_empty() {
+            b.open("ul", [])
+            for f in fields {
+                b.element("li", [], "${f.field}: ${f.message}")
+            }
+            b.close("ul")
+        }
+        b.close("body")
+        b.close("html")
+    }
+    http.Response.html(code, move doc)
+}
+
+priv struct CachedPage {
+    content_type: str
+    headers: str
+    body: Vec<u8>
+    gzipped: Option<Vec<u8>>
+    etag: str
+    modified_secs: i64
+    modified_http: str
+    version: i64
+    made_ns: u64
+}
+
+pub const DEFAULT_PAGE_CACHE_BYTES: u64 = 33_554_432u64
+
+pub struct PageCache {
+    pub max_age_ns: u64 = 60_000_000_000u64
+    pub max_entries: u64 = 1000u64
+    pub max_bytes: u64 = DEFAULT_PAGE_CACHE_BYTES
+    pub session_cookie: str = "session"
+    priv used: u64
+    priv entries: std.OrderedMap<str, CachedPage>
+}
+
+pub fn PageCache.new(
+    max_age_secs: u64 = 60u64,
+    max_entries: u64 = 1000u64,
+    session_cookie: str = "session",
+    max_bytes: u64 = DEFAULT_PAGE_CACHE_BYTES,
+) -> PageCache {
+    PageCache {
+        max_age_ns: max_age_secs * 1_000_000_000u64,
+        max_entries: if max_entries == 0u64 { 1000u64 } else { max_entries },
+        max_bytes: if max_bytes == 0u64 { DEFAULT_PAGE_CACHE_BYTES } else { max_bytes },
+        session_cookie: session_cookie.clone(),
+        used: 0u64,
+        entries: std.OrderedMap.new<str, CachedPage>(),
+    }
+}
+
+pub fn PageCache.for_workers(
+    workers: u64,
+    total_bytes: u64 = DEFAULT_PAGE_CACHE_BYTES,
+    total_entries: u64 = 1000u64,
+    max_age_secs: u64 = 60u64,
+    session_cookie: str = "session",
+) -> PageCache {
+    let n = if workers <= 1u64 { 1u64 } else { workers }
+    let per_bytes = std.num.max<u64>(1_048_576u64, total_bytes / n)
+    let per_entries = std.num.max<u64>(8u64, total_entries / n)
+    PageCache.new(max_age_secs, per_entries, session_cookie, per_bytes)
+}
+
+pub fn PageCache.len(c: PageCache) -> u64 {
+    c.entries.len()
+}
+
+pub fn PageCache.used_bytes(c: PageCache) -> u64 {
+    c.used
+}
+
+pub fn PageCache.clear(mut c: PageCache) {
+    c.entries = std.OrderedMap.new<str, CachedPage>()
+    c.used = 0u64
+}
+
+priv fn cached_page_bytes(key_len: u64, p: CachedPage) -> u64 {
+    let gz_len = match p.gzipped {
+        .Some(g) => g.len(),
+        .None => 0u64,
+    }
+    key_len + p.content_type.len() + p.headers.len() + p.body.len() + gz_len
+}
+
+priv fn is_private_cache_control(cc: str) -> bool {
+    let lower = std.text.ascii_lower_str(cc)
+    for part in lower.split(",") {
+        let token = part.trim()
+        if token == "private" || token == "no-store" || token.starts_with("private=") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn PageCache.should_skip(c: PageCache, ctx: Context) -> bool {
+    if !(ctx.method is .Get | .Head) {
+        return true
+    }
+    if ctx.req.header("Authorization").is_some() {
+        return true
+    }
+    if !c.session_cookie.is_empty() && ctx.cookie(c.session_cookie).is_some() {
+        return true
+    }
+    for h in ctx.out_headers {
+        let lower = std.text.ascii_lower_str(h.0)
+        if lower == "set-cookie" {
+            return true
+        }
+        if lower == "cache-control" && is_private_cache_control(h.1) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn etag_matches(if_none_match: str, etag: str) -> bool {
+    for part in if_none_match.split(",") {
+        let t = part.trim()
+        if t == "*" || t == etag || t == "W/$etag" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn PageCache.serve_cached(c: PageCache, ctx: Context, p: CachedPage) -> http.Response {
+    let _ = c
+    let base = http.Response {
+        status: 200u16,
+        content_type: p.content_type.clone(),
+        headers: p.headers.clone(),
+        body: http.Body.Empty,
+    }
+    let resp = base
+        .with_header("ETag", p.etag)
+        .with_header("Last-Modified", p.modified_http)
+    if resp.header("Cache-Control").is_none() {
+        resp = resp.with_header("Cache-Control", "no-cache")
+    }
+    if p.gzipped.is_some() {
+        resp = resp.with_added_header("Vary", "Accept-Encoding")
+    }
+    // RFC 9110: If-None-Match takes precedence over If-Modified-Since
+    if ctx.req.header("If-None-Match") is .Some(inm) {
+        if etag_matches(inm, p.etag) {
+            return http.Response {
+                status: 304u16,
+                content_type: "",
+                headers: resp.headers,
+                body: http.Body.Empty,
+            }
+        }
+    } else if ctx.req.header("If-Modified-Since") is .Some(ims) {
+        if ims.trim() == p.modified_http {
+            return http.Response {
+                status: 304u16,
+                content_type: "",
+                headers: resp.headers,
+                body: http.Body.Empty,
+            }
+        }
+    }
+    if ctx.method is .Head {
+        return resp
+    }
+    let ae = ctx.req.header("Accept-Encoding") ?? ""
+    if p.gzipped is .Some(gz) && gantry.compress.accepts_gzip(ae) {
+        return http.Response {
+            status: 200u16,
+            content_type: resp.content_type,
+            headers: resp.headers,
+            body: http.Body.Bytes(gz.clone()),
+        }.with_header("Content-Encoding", "gzip")
+    }
+    http.Response {
+        status: 200u16,
+        content_type: resp.content_type,
+        headers: resp.headers,
+        body: http.Body.Bytes(p.body.clone()),
+    }
+}
+
+pub fn PageCache.lookup(
+    mut c: PageCache,
+    ctx: Context,
+    data_version: Option<i64>,
+    vary: [str] = [],
+) -> Option<http.Response> needs { std.sys.Clock } {
+    if c.should_skip(ctx) {
+        return .None
+    }
+    let key = cache_key(ctx, vary)
+    let .Some(entry) = c.entries.get_cloned(key) else { return .None }
+    let now = std.sys.Clock.now()
+    if now >= entry.made_ns && now - entry.made_ns >= c.max_age_ns {
+        return .None
+    }
+    if data_version is .Some(v) {
+        if entry.version != v {
+            return .None
+        }
+    }
+    .Some(c.serve_cached(ctx, entry))
+}
+
+pub fn PageCache.store_and_serve(
+    mut c: PageCache,
+    ctx: Context,
+    data_version: Option<i64>,
+    move resp: http.Response,
+    vary: [str] = [],
+) -> http.Response needs { std.sys.Clock, gantry.native.Native } {
+    if c.should_skip(ctx) {
+        return resp
+    }
+    if resp.status != 200u16 || resp.header("Set-Cookie").is_some() || resp.header("Content-Encoding").is_some() {
+        return resp
+    }
+    if resp.header("Cache-Control") is .Some(cc) {
+        if is_private_cache_control(cc) {
+            return resp
+        }
+    }
+    let body_slice = resp.body.as_bytes()
+    let body_vec: Vec<u8> = []
+    for b in body_slice {
+        body_vec.push(b)
+    }
+    let sum = gantry.native.Native.sha256(body_vec)
+    let hex20 = std.enc.hex_32(sum)[0..20].clone()
+    let etag = "\"$hex20\""
+    let ct = resp.content_type.clone()
+    let gz: Option<Vec<u8>> = if gantry.compress.compressible(ct) && !body_vec.is_empty() {
+        .Some(gantry.compress.gzip_bytes(body_vec))
+    } else {
+        .None
+    }
+    let now_ns = std.sys.Clock.now()
+    let wall_secs = std.sys.Clock.wall().ns / 1_000_000_000
+    let key = cache_key(ctx, vary)
+    let modified_secs = wall_secs
+    if c.entries.get_view(key) is .Some(prev) {
+        if prev.etag == etag {
+            modified_secs = prev.modified_secs
+        } else if modified_secs <= prev.modified_secs {
+            modified_secs = prev.modified_secs + 1
+        }
+    }
+    let modified_http = http.format_date(std.time.Timestamp { ns: modified_secs * 1_000_000_000 })
+    let version = data_version ?? 0
+    let page = CachedPage {
+        content_type: ct,
+        headers: resp.headers.clone(),
+        body: move body_vec,
+        gzipped: move gz,
+        etag,
+        modified_secs,
+        modified_http,
+        version,
+        made_ns: now_ns,
+    }
+    let served = c.serve_cached(ctx, page)
+    let entry_size = cached_page_bytes(key.len(), page)
+    if entry_size > c.max_bytes {
+        return served
+    }
+    if c.entries.remove(key) is .Some(old) {
+        let old_size = cached_page_bytes(key.len(), old)
+        if c.used >= old_size { c.used -= old_size } else { c.used = 0u64 }
+    }
+    while (c.entries.len() >= c.max_entries || c.used + entry_size > c.max_bytes) && c.entries.len() > 0 {
+        let oldest_opt: Option<str> = try { .Some(c.entries.key_at(0)?) } catch { NotFound { .. } => .None }
+        let .Some(oldest) = oldest_opt else { break }
+        if c.entries.remove(oldest) is .Some(evicted) {
+            let ev_size = cached_page_bytes(oldest.len(), evicted)
+            if c.used >= ev_size { c.used -= ev_size } else { c.used = 0u64 }
+        } else {
+            break
+        }
+    }
+    c.entries.insert(move key, move page)
+    c.used += entry_size
+    served
+}
+
+priv fn cache_key(ctx: Context, vary: [str]) -> str {
+    let base = if ctx.query.is_empty() {
+        "${ctx.host}${ctx.path}"
+    } else {
+        "${ctx.host}${ctx.path}?${ctx.query}"
+    }
+    if vary.is_empty() {
+        return base
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str(base)
+    for h in vary {
+        let v = ctx.req.header(h) ?? ""
+        b.push_str("|$h=$v")
+    }
+    b.to_str() ?? base
+}
+
+@derive(Eq, Show, std.Json)
+pub struct HeaderConstraint {
+    pub name: str
+    pub equals: Option<str> = .None
+    pub not_equals: Option<str> = .None
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RouteInfo {
+    pub id: u32
+    pub method: str
+    pub path: str
+    pub scope: str
+    pub filters: Vec<str>
+    pub cached: bool
+    pub cross_origin_bypass: bool
+    pub constraints: Vec<HeaderConstraint> = []
+    pub vary: Vec<str> = []
+}
+
+pub fn RouteInfo.line(r: RouteInfo) -> str {
+    let out = if r.method.is_empty() { r.path.clone() } else { "${r.method} ${r.path}" }
+    let notes: Vec<str> = []
+    if !r.filters.is_empty() {
+        let joined = std.text.join(r.filters, " ")
+        notes.push("[$joined]")
+    }
+    if r.cached {
+        notes.push("cached")
+    }
+    if r.cross_origin_bypass {
+        notes.push("cross-origin-callback")
+    }
+    if !notes.is_empty() {
+        let tail = std.text.join(notes, " ")
+        return "$out  $tail"
+    }
+    out
+}
+
+pub const ROUTE_UP: u32 = 0u32
+pub const ROUTE_ERROR: u32 = 4_294_967_289u32
+pub const ROUTE_DEV_RELOAD: u32 = 4_294_967_290u32
+pub const ROUTE_DEV_RELOAD_JS: u32 = 4_294_967_291u32
+
+@derive(Copy)
+pub struct ResourceIds {
+    pub index: Option<u32> = .None
+    pub new_form: Option<u32> = .None
+    pub create: Option<u32> = .None
+    pub show: Option<u32> = .None
+    pub edit: Option<u32> = .None
+    pub update: Option<u32> = .None
+    pub delete: Option<u32> = .None
+}
+
+pub struct Router {
+    pub security: Security = Security {}
+    pub proxies: Proxies = Proxies {}
+    pub limits: BodyLimits = BodyLimits {}
+    pub hosts: Vec<str> = []
+    pub dev_timing: bool = false
+    pub dev_reload: Option<ReloadState> = .None
+    pub dev_panel_html: str = ""
+    pub custom_error_pages: bool = false
+    priv routes: Vec<RouteInfo>
+}
+
+pub fn Router.new() -> Router {
+    let routes: Vec<RouteInfo> = [
+        RouteInfo {
+            id: ROUTE_UP,
+            method: "GET",
+            path: "/up",
+            scope: "",
+            filters: [],
+            cached: false,
+            cross_origin_bypass: false,
+            constraints: [],
+            vary: [],
+        },
+    ]
+    Router { routes: move routes }
+}
+
+pub fn Router.routes(rt: Router) -> Vec<RouteInfo> {
+    rt.routes.clone()
+}
+
+pub fn Router.routes_json(rt: Router) -> str {
+    std.json.encode<Vec<RouteInfo>>(rt.routes)
+}
+
+pub struct RouteOpts {
+    pub scope: str = ""
+    pub filters: Vec<str> = []
+    pub cached: bool = false
+    pub cross_origin_bypass: bool = false
+    pub constraints: Vec<HeaderConstraint> = []
+    pub vary: Vec<str> = []
+}
+
+pub fn Router.add(
+    mut rt: Router,
+    method: str,
+    path: str,
+    id: u32,
+    opts: RouteOpts = RouteOpts {},
+) {
+    let full = join_path(opts.scope, path)
+    rt.routes.push(RouteInfo {
+        id,
+        method: std.text.ascii_upper_str(method),
+        path: move full,
+        scope: opts.scope.clone(),
+        filters: opts.filters.clone(),
+        cached: opts.cached,
+        cross_origin_bypass: opts.cross_origin_bypass,
+        constraints: opts.constraints.clone(),
+        vary: opts.vary.clone(),
+    })
+}
+
+pub fn Router.get(mut rt: Router, path: str, id: u32) {
+    rt.add("GET", path, id)
+}
+
+pub fn Router.cached_get(mut rt: Router, path: str, id: u32) {
+    rt.add("GET", path, id, cached: true)
+}
+
+pub fn Router.post(mut rt: Router, path: str, id: u32) {
+    rt.add("POST", path, id)
+}
+
+pub fn Router.put(mut rt: Router, path: str, id: u32) {
+    rt.add("PUT", path, id)
+}
+
+pub fn Router.patch(mut rt: Router, path: str, id: u32) {
+    rt.add("PATCH", path, id)
+}
+
+pub fn Router.delete(mut rt: Router, path: str, id: u32) {
+    rt.add("DELETE", path, id)
+}
+
+pub fn Router.resources(mut rt: Router, base: str, ids: ResourceIds, opts: RouteOpts = RouteOpts {}) {
+    let clean_base = trim_trailing_slash(base)
+    if ids.index is .Some(id) {
+        rt.add("GET", clean_base, id, scope: opts.scope.clone(), filters: opts.filters.clone())
+    }
+    if ids.new_form is .Some(id) {
+        rt.add("GET", "$clean_base/new", id, scope: opts.scope.clone(), filters: opts.filters.clone())
+    }
+    if ids.create is .Some(id) {
+        rt.add("POST", clean_base, id, scope: opts.scope.clone(), filters: opts.filters.clone())
+    }
+    if ids.show is .Some(id) {
+        rt.add("GET", "$clean_base/{id}", id, scope: opts.scope.clone(), filters: opts.filters.clone())
+    }
+    if ids.edit is .Some(id) {
+        rt.add("GET", "$clean_base/{id}/edit", id, scope: opts.scope.clone(), filters: opts.filters.clone())
+    }
+    if ids.update is .Some(id) {
+        rt.add("PATCH", "$clean_base/{id}", id, scope: opts.scope.clone(), filters: opts.filters.clone())
+        rt.add("PUT", "$clean_base/{id}", id, scope: opts.scope.clone(), filters: opts.filters.clone())
+    }
+    if ids.delete is .Some(id) {
+        rt.add("DELETE", "$clean_base/{id}", id, scope: opts.scope.clone(), filters: opts.filters.clone())
+    }
+}
+
+priv fn trim_trailing_slash(p: str) -> str {
+    if p.len() > 1 && p.ends_with("/") {
+        p[0..(p.len() - 1)].clone()
+    } else {
+        p.clone()
+    }
+}
+
+priv fn join_path(prefix: str, path: str) -> str {
+    let clean_pre = trim_trailing_slash(prefix)
+    if clean_pre.is_empty() || clean_pre == "/" {
+        if path.is_empty() { "/" } else { path.clone() }
+    } else if path.is_empty() || path == "/" {
+        clean_pre
+    } else if path.starts_with("/") {
+        "$clean_pre$path"
+    } else {
+        "$clean_pre/$path"
+    }
+}
+
+priv fn wildcard_name(seg: str) -> Option<str> {
+    if seg.starts_with("{") && seg.ends_with("...}") && seg.len() > 5 {
+        return .Some(seg[1..(seg.len() - 4)].clone())
+    }
+    if seg.starts_with("*") && seg.len() > 1 {
+        return .Some(seg[1..seg.len()].clone())
+    }
+    .None
+}
+
+priv fn match_pattern(pattern: str, path: str) -> Option<Map<str, str>> {
+    if pattern == path {
+        return .Some(Map.new<str, str>())
+    }
+    let p_segs = split_path_segs(pattern)
+    let a_segs = split_path_segs(path)
+    let has_wild = !p_segs.is_empty() && wildcard_name(p_segs[p_segs.len() - 1]).is_some()
+    if has_wild {
+        let prefix_len = p_segs.len() - 1
+        if a_segs.len() < prefix_len {
+            return .None
+        }
+        let params = Map.new<str, str>()
+        for i in 0..prefix_len {
+            let ps = p_segs[i]
+            let actual = a_segs[i]
+            if ps.starts_with("{") && ps.ends_with("}") && ps.len() > 2 {
+                let name = ps[1..(ps.len() - 1)].clone()
+                params.insert(move name, percent_decode(actual, false))
+            } else if ps != actual {
+                return .None
+            }
+        }
+        let rest_parts: Vec<str> = []
+        for i in prefix_len..a_segs.len() {
+            let decoded = percent_decode(a_segs[i], false)
+            if decoded == ".." || decoded == "." || decoded.contains("\\") || decoded.contains("\0") {
+                return .None
+            }
+            rest_parts.push(move decoded)
+        }
+        if wildcard_name(p_segs[prefix_len]) is .Some(wname) {
+            params.insert(move wname, std.text.join(rest_parts, "/"))
+        }
+        return .Some(move params)
+    }
+    if p_segs.len() != a_segs.len() {
+        return .None
+    }
+    let params = Map.new<str, str>()
+    for i in 0..p_segs.len() {
+        let ps = p_segs[i]
+        let actual = a_segs[i]
+        if ps.starts_with("{") && ps.ends_with("}") && ps.len() > 2 {
+            let name = ps[1..(ps.len() - 1)].clone()
+            let val = percent_decode(actual, false)
+            params.insert(move name, move val)
+        } else if ps != actual {
+            return .None
+        }
+    }
+    .Some(move params)
+}
+
+priv fn split_path_segs(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for seg in path.split("/") {
+        if !seg.is_empty() {
+            out.push(seg.clone())
+        }
+    }
+    out
+}
+
+priv struct MatchedRoute {
+    info: RouteInfo
+    params: Map<str, str>
+}
+
+priv enum MatchOutcome {
+    Matched(MatchedRoute)
+    WrongMethod { allow: str }
+    Missing
+}
+
+priv fn matches_constraints(constraints: [HeaderConstraint], req: http.Request) -> bool {
+    for c in constraints {
+        let actual = req.header(c.name) ?? ""
+        if c.equals is .Some(want) {
+            if actual != want {
+                return false
+            }
+        }
+        if c.not_equals is .Some(forbid) {
+            if actual == forbid {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn Router.match_route(rt: Router, method: http.Method, path: str, req: http.Request) -> MatchOutcome {
+    let want_m = method_name(method)
+    let head_as_get = method is .Head
+    let allowed: Vec<str> = []
+    for r in rt.routes {
+        if !matches_constraints(r.constraints, req) {
+            continue
+        }
+        if match_pattern(r.path, path) is .Some(params) {
+            if r.method == want_m || (head_as_get && r.method == "GET") || r.method.is_empty() {
+                return MatchOutcome.Matched(MatchedRoute { info: r.clone(), params: move params })
+            }
+            if !allowed.contains(r.method) {
+                allowed.push(r.method.clone())
+            }
+        }
+    }
+    if !allowed.is_empty() {
+        return MatchOutcome.WrongMethod { allow: std.text.join(allowed, ", ") }
+    }
+    MatchOutcome.Missing
+}
+
+priv fn apply_out_headers(out_headers: [(str, str)], move resp: http.Response) -> http.Response {
+    let r = resp
+    for pair in out_headers {
+        r = r.with_added_header(pair.0, pair.1)
+    }
+    r
+}
+
+pub fn Router.dispatch(
+    rt: Router,
+    move req: http.Request,
+    peer_ip: str,
+    data_version: Option<i64>,
+    mut page_cache: PageCache,
+    handler: (u32, mut Context) -> Result<http.Response, Error> from { handler } fails E,
+) -> http.Response needs { std.sys.Clock, gantry.native.Native } fails E {
+    let start_ns = std.sys.Clock.now()
+    let origin = rt.proxies.resolve_origin(req, peer_ip)
+    let raw_path = std.text.from_utf8_slice(req.path()) ?? "/"
+    let raw_query = std.text.from_utf8_slice(req.query()) ?? ""
+    let method = req.method()
+    let body_bytes = req.body_bytes()
+
+    // Parse form + multipart + enforce body limits + apply _method override on POST
+    let raw_ct = req.header("Content-Type") ?? ""
+    let ct = std.text.ascii_lower_str(raw_ct)
+    let is_form = ct.starts_with("application/x-www-form-urlencoded")
+    let is_multipart = ct.starts_with("multipart/form-data")
+    let form = Map.new<str, str>()
+    let uploads = Map.new<str, UploadedFile>()
+    let limit_exceeded = false
+    if method is .Post && is_form {
+        if body_bytes.len() > rt.limits.form {
+            limit_exceeded = true
+        } else {
+            let body_str = std.text.from_utf8_slice(body_bytes) ?? ""
+            form = parse_urlencoded(body_str)
+            if form.lookup("_method") is .Some(ov) {
+                if parse_method(ov) is .Some(m) {
+                    if m is .Put | .Patch | .Delete {
+                        method = m
+                    }
+                }
+            }
+        }
+    } else if is_multipart && (method is .Post | .Put | .Patch) {
+        if body_bytes.len() > rt.limits.data {
+            limit_exceeded = true
+        } else {
+            let parsed = parse_multipart(raw_ct, body_bytes)
+            form = parsed.0
+            uploads = parsed.1
+            if method is .Post {
+                if form.lookup("_method") is .Some(ov) {
+                    if parse_method(ov) is .Some(m) {
+                        if m is .Put | .Patch | .Delete {
+                            method = m
+                        }
+                    }
+                }
+            }
+        }
+    } else if body_bytes.len() > rt.limits.data {
+        limit_exceeded = true
+    }
+
+    let req_nonce = if rt.security.csp_nonce {
+        generate_csp_nonce()
+    } else {
+        ""
+    }
+    let ctx = Context {
+        req: move req,
+        method,
+        path: raw_path.clone(),
+        query: raw_query.clone(),
+        params: Map.new<str, str>(),
+        query_params: parse_urlencoded(raw_query),
+        form: move form,
+        uploads: move uploads,
+        client_ip: origin.ip,
+        scheme: origin.scheme,
+        host: origin.host,
+        csp_nonce: req_nonce.clone(),
+        values: Map.new<str, str>(),
+        out_headers: [],
+    }
+
+    let is_https = ctx.is_https()
+    if limit_exceeded {
+        let r = error_response(ctx, Error.TooLarge)
+        return apply_security_headers(rt.security, is_https, move r, req_nonce)
+    }
+
+    if !rt.hosts.is_empty() && ctx.path != "/up" && !allowed_host(rt.hosts, ctx.host) {
+        let r = error_response(ctx, Error.Forbidden)
+        return apply_security_headers(rt.security, is_https, move r, req_nonce)
+    }
+
+    if rt.dev_reload is .Some(rel) {
+        if ctx.method is .Get && ctx.path == RELOAD_EVENTS_PATH {
+            return rel.event_response()
+        }
+        if (ctx.method is .Get | .Head) && ctx.path == RELOAD_SCRIPT_PATH {
+            return reload_script_response()
+        }
+    }
+    if !rt.dev_panel_html.is_empty() && (ctx.method is .Get | .Head) && ctx.path == PANEL_STYLE_PATH {
+        return panel_style_response()
+    }
+
+    let reload_ver: Option<str> = match rt.dev_reload {
+        .Some(rel) => .Some(rel.version()),
+        .None => .None,
+    }
+    let outcome = rt.match_route(ctx.method, ctx.path, ctx.req)
+    let resp = match outcome {
+        .Missing => {
+            if rt.custom_error_pages && ctx.wants_html() {
+                ctx.set_value("_error_status", "404")
+                match handler(ROUTE_ERROR, mut ctx)? {
+                    .Ok(r) => apply_out_headers(ctx.out_headers, move r),
+                    .Err(_) => error_response(ctx, Error.NotFound),
+                }
+            } else {
+                error_response(ctx, Error.NotFound)
+            }
+        }
+        .WrongMethod { allow } => http.Response.wrong_method(allow),
+        .Matched(matched) => {
+            ctx.params = matched.params
+            if !matched.info.cross_origin_bypass && !check_cross_origin(ctx.method, ctx.req, ctx.host) {
+                error_response(ctx, Error.Forbidden)
+            } else if matched.info.id == ROUTE_UP {
+                http.Response.text(200u16, "ok")
+            } else if matched.info.cached && !rt.security.csp_nonce {
+                if page_cache.lookup(ctx, data_version, matched.info.vary) is .Some(hit) {
+                    hit
+                } else {
+                    let built = match handler(matched.info.id, mut ctx)? {
+                        .Ok(r) => r,
+                        .Err(e) => {
+                            if rt.custom_error_pages && ctx.wants_html() {
+                                ctx.set_value("_error_status", "${e.status_code()}")
+                                match handler(ROUTE_ERROR, mut ctx)? {
+                                    .Ok(er) => er,
+                                    .Err(_) => error_response(ctx, e),
+                                }
+                            } else {
+                                error_response(ctx, e)
+                            }
+                        }
+                    }
+                    let with_hdrs = apply_out_headers(ctx.out_headers, move built)
+                    let with_vary = if !matched.info.vary.is_empty() {
+                        with_hdrs.with_added_header("Vary", std.text.join(matched.info.vary, ", "))
+                    } else {
+                        with_hdrs
+                    }
+                    let with_dev = if reload_ver.is_some() || !rt.dev_panel_html.is_empty() {
+                        inject_dev_tools(move with_vary, reload_ver, rt.dev_panel_html, req_nonce)
+                    } else {
+                        with_vary
+                    }
+                    page_cache.store_and_serve(ctx, data_version, move with_dev, matched.info.vary)
+                }
+            } else {
+                let built = match handler(matched.info.id, mut ctx)? {
+                    .Ok(r) => r,
+                    .Err(e) => {
+                        if rt.custom_error_pages && ctx.wants_html() {
+                            ctx.set_value("_error_status", "${e.status_code()}")
+                            match handler(ROUTE_ERROR, mut ctx)? {
+                                .Ok(er) => er,
+                                .Err(_) => error_response(ctx, e),
+                            }
+                        } else {
+                            error_response(ctx, e)
+                        }
+                    }
+                }
+                let with_hdrs = apply_out_headers(ctx.out_headers, move built)
+                let with_vary = if !matched.info.vary.is_empty() {
+                    with_hdrs.with_added_header("Vary", std.text.join(matched.info.vary, ", "))
+                } else {
+                    with_hdrs
+                }
+                let with_dev = if reload_ver.is_some() || !rt.dev_panel_html.is_empty() {
+                    inject_dev_tools(move with_vary, reload_ver, rt.dev_panel_html, req_nonce)
+                } else {
+                    with_vary
+                }
+                gantry.compress.compress_response(ctx.req, move with_dev)
+            }
+        }
+    }
+
+    let secured = apply_security_headers(rt.security, is_https, move resp, req_nonce)
+    if rt.dev_timing {
+        let elapsed_us = (std.sys.Clock.now() - start_ns) / 1000u64
+        let ms_whole = elapsed_us / 1000u64
+        let ms_frac = elapsed_us % 1000u64
+        let frac_str = if ms_frac < 10u64 {
+            "00$ms_frac"
+        } else if ms_frac < 100u64 {
+            "0$ms_frac"
+        } else {
+            "$ms_frac"
+        }
+        return secured.with_added_header("Server-Timing", "gantry;dur=$ms_whole.$frac_str;desc=\"Time to response headers\"")
+    }
+    secured
+}
+
+pub fn Router.register_http_routes(_rt: Router, mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    // Register catch-all methods so Gantry's own Router handles method overrides (_method),
+    // header-constrained routes (HTMX), wildcard paths, and custom HTML error pages.
+    b.add(http.Method.Get, "/*rest", 1u32)?
+    b.add(http.Method.Post, "/*rest", 2u32)?
+    b.add(http.Method.Put, "/*rest", 3u32)?
+    b.add(http.Method.Patch, "/*rest", 4u32)?
+    b.add(http.Method.Delete, "/*rest", 5u32)?
+    b.add(http.Method.Options, "/*rest", 6u32)?
+}
+
+pub fn Router.register_exchange_routes(rt: Router, mut b: http.RouterBuilder, stream_paths: [str] = []) fails { http.RouteConflict } {
+    let next_id: u32 = 100u32
+    for sp in stream_paths {
+        b.add_stream(http.Method.Get, sp, next_id)?
+        next_id += 1u32
+    }
+    if rt.dev_reload.is_some() {
+        b.add_stream(http.Method.Get, RELOAD_EVENTS_PATH, ROUTE_DEV_RELOAD)?
+    }
+    rt.register_http_routes(mut b)?
+}
+
+pub fn test_request(method: str, target: str, headers: [(str, str)] = [], body: str = "") -> http.Request fails { http.Rejected } {
+    test_request_bytes(method, target, headers, std.bytes.of_str(body))?
+}
+
+pub fn test_request_bytes(method: str, target: str, headers: [(str, str)] = [], body: [u8] = []) -> http.Request fails { http.Rejected } {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("$method $target HTTP/1.1\r\n")
+    let has_host = false
+    let has_cl = false
+    for h in headers {
+        let lower = std.text.ascii_lower_str(h.0)
+        if lower == "host" {
+            has_host = true
+        }
+        if lower == "content-length" {
+            has_cl = true
+        }
+        rx.push_str("${h.0}: ${h.1}\r\n")
+    }
+    if !has_host {
+        rx.push_str("Host: example.com\r\n")
+    }
+    if !body.is_empty() && !has_cl {
+        rx.push_str("Content-Length: ${body.len()}\r\n")
+    }
+    rx.push_str("\r\n")
+    let body_start = rx.len()
+    if !body.is_empty() {
+        rx.push_bytes(body)
+    }
+    let head = http.parse_head(rx.view_of(), body_start)?
+    let wire = http.WireRequest {
+        head,
+        body: std.bytes.Span { off: body_start.to_u32(), len: body.len().to_u32() },
+    }
+    http.Request.from_wire(wire, move rx)
+}

@@ -1,0 +1,363 @@
+namespace gantry_cli
+
+pub fn help_text() -> str {
+    """
+gantry (Blood full port ${gantry.version()})
+
+Usage:
+  gantry new NAME [--db sqlite|postgres] [--dir DIR]   Create a new Blood Gantry app
+  gantry dev [--local] [--port PORT] [--addr ADDR]     Check + start dev server (Houston or native live-reload)
+  gantry watch [--addr ADDR] [--entry ENTRY]           Watch files, rebuild with blood, and restart app
+  gantry check [--strict] [--json] [--rules]           Run Gantry Strict static checks
+  gantry test [--local] [ARGS...]                      Run tests (Houston or blood test)
+  gantry routes [--json] [--local]                     List routes from the app's router
+  gantry verify [--json] [--local]                     Run feature verification tests
+  gantry db migrate|rollback [N]|status [--local]      Run database migrations
+  gantry g migration NAME [FIELD:TYPE[:required]...]   Generate a SQL migration
+  gantry g resource TABLE FIELD:TYPE[:required]...     Generate a migration + resource module
+  gantry g auth [--email-code] [--signup] [--social]   Generate authentication tables + config
+  gantry g api-tokens                                  Generate Bearer API token helper
+  gantry g storage                                     Generate Active Storage migration
+  gantry g error-pages                                 Generate 400/404/422/500 HTML pages
+  gantry g features                                    Add unmapped routes to test/features.yaml
+  gantry hooks install                                 Install git pre-push hook (check --strict + test)
+  gantry secret                                        Generate a 32-byte hex SECRET_KEY
+  gantry key                                           Generate a 32-byte base64 ENCRYPTION_KEYS entry
+  gantry console|exec|status|deploy [ARGS...]          Houston container & deployment commands
+  gantry version                                       Print version
+"""
+}
+
+priv fn write_out_status(s: str) -> u8 needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(s)?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => 1u8,
+    }
+}
+
+priv fn run_check(root: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let strict = false
+    let as_json = false
+    let show_rules = false
+    for a in args {
+        if a == "--strict" { strict = true }
+        else if a == "--json" { as_json = true }
+        else if a == "--rules" { show_rules = true }
+    }
+    if show_rules {
+        return write_out_status(gantry.devcheck.format_rules())
+    }
+    let report = gantry.devcheck.check_dir(root)
+    let out = if as_json { "${report.to_json()}\n" } else { report.format_text() }
+    let wrote = write_out_status(out)
+    if wrote != 0u8 {
+        return wrote
+    }
+    if strict && report.strict_failed() {
+        return 1u8
+    }
+    0u8
+}
+
+priv fn run_generate(root: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("usage: gantry g <migration|resource|auth|api-tokens|storage|error-pages|features> ...")
+        return 2u8
+    }
+    let kind = args[0]
+    let rest: Vec<str> = []
+    for i in 1..args.len() {
+        rest.push(args[i].clone())
+    }
+    match kind {
+        "migration" => {
+            if rest.is_empty() {
+                std.sys.Stdio.eprintln("usage: gantry g migration NAME [FIELD:TYPE[:required]...]")
+                return 2u8
+            }
+            let fields: Vec<str> = []
+            for i in 1..rest.len() { fields.push(rest[i].clone()) }
+            try {
+                let rel = generate_migration(root, rest[0], fields)?
+                write_out_status("created $rel\n")
+            } catch {
+                std.sys.IoError { .. } => 1u8,
+            }
+        }
+        "resource" => {
+            if rest.is_empty() {
+                std.sys.Stdio.eprintln("usage: gantry g resource TABLE FIELD:TYPE[:required]...")
+                return 2u8
+            }
+            let fields: Vec<str> = []
+            for i in 1..rest.len() { fields.push(rest[i].clone()) }
+            try {
+                let files = generate_resource(root, rest[0], fields)?
+                let b = std.bytes.Bytes.new()
+                for f in files { b.push_str("created $f\n") }
+                write_out_status(b.to_str() ?? "")
+            } catch {
+                std.sys.IoError { .. } => 1u8,
+            }
+        }
+        "auth" => {
+            let email_code = false
+            let signup = false
+            let social = false
+            for a in rest {
+                if a == "--email-code" { email_code = true }
+                else if a == "--signup" { signup = true }
+                else if a == "--social" { social = true }
+            }
+            try {
+                let files = generate_auth(root, email_code, signup, social)?
+                let b = std.bytes.Bytes.new()
+                for f in files { b.push_str("created $f\n") }
+                write_out_status(b.to_str() ?? "")
+            } catch {
+                std.sys.IoError { .. } => 1u8,
+            }
+        }
+        "api-tokens" => {
+            try {
+                let files = generate_api_tokens(root)?
+                write_out_status("created ${files[0]}\n")
+            } catch {
+                std.sys.IoError { .. } => 1u8,
+            }
+        }
+        "storage" => {
+            try {
+                let files = generate_storage(root)?
+                write_out_status("created ${files[0]}\n")
+            } catch {
+                std.sys.IoError { .. } => 1u8,
+            }
+        }
+        "error-pages" => {
+            try {
+                let files = generate_error_pages(root)?
+                let b = std.bytes.Bytes.new()
+                for f in files { b.push_str("created $f\n") }
+                write_out_status(b.to_str() ?? "")
+            } catch {
+                std.sys.IoError { .. } => 1u8,
+            }
+        }
+        "features" => {
+            let meta_opt = parse_package_meta(root)
+            let .Some(meta) = meta_opt else {
+                std.sys.Stdio.eprintln("gantry g features: no package.blood in $root")
+                return 1u8
+            }
+            let out_bytes = try {
+                std.sys.Process.run(std.sys.Command {
+                    program: "blood",
+                    args: ["run", meta.entry, "--", "--routes"],
+                    cwd: root.clone(),
+                    stdout: std.sys.Stream.Capture,
+                    stderr: std.sys.Stream.Inherit,
+                    timeout_ns: 0u64,
+                })?
+            } catch {
+                _ => {
+                    std.sys.Stdio.eprintln("gantry g features: failed to run app --routes")
+                    return 1u8
+                }
+            }
+            let routes = try {
+                std.json.decode<Vec<gantry.web.RouteInfo>>(out_bytes.stdout)?
+            } catch {
+                std.json.Bad { .. } => {
+                    std.sys.Stdio.eprintln("gantry g features: invalid routes JSON")
+                    return 1u8
+                }
+            }
+            try {
+                let msg = generate_features_from_routes(root, routes)?
+                write_out_status("$msg\n")
+            } catch {
+                std.sys.IoError { .. } => 1u8,
+            }
+        }
+        _ => {
+            std.sys.Stdio.eprintln("unknown generator: $kind")
+            2u8
+        }
+    }
+}
+
+pub fn run(
+    root: str,
+    args: [str],
+) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Signals, gantry.native.Native } {
+    if args.is_empty() {
+        return write_out_status(help_text())
+    }
+    let cmd = args[0]
+    let rest: Vec<str> = []
+    for i in 1..args.len() {
+        rest.push(args[i].clone())
+    }
+    match cmd {
+        "houston-release" => {
+            if !rest.is_empty() && rest[0] == "--sha256" {
+                write_out_status(HOUSTON_SHA256SUMS)
+            } else {
+                write_out_status("$HOUSTON_RELEASE\n")
+            }
+        }
+        "version" | "--version" | "-v" => write_out_status("gantry ${gantry.version()}\n"),
+        "help" | "--help" | "-h" => write_out_status(help_text()),
+        "secret" => {
+            try {
+                let s = generate_secret()?
+                write_out_status("$s\n")
+            } catch {
+                std.os.Errno { .. } => 1u8,
+            }
+        }
+        "key" => {
+            try {
+                let k = gantry.crypt.new_key()?
+                write_out_status("$k\n")
+            } catch {
+                _ => 1u8,
+            }
+        }
+        "check" => run_check(root, rest),
+        "g" | "generate" => run_generate(root, rest),
+        "new" => {
+            if rest.is_empty() {
+                std.sys.Stdio.eprintln("usage: gantry new NAME [--db sqlite|postgres] [--dir DIR]")
+                return 2u8
+            }
+            let name = ""
+            let dir = root.clone()
+            let postgres = false
+            let i: u64 = 0u64
+            while i < rest.len() {
+                let a = rest[i]
+                if a == "--db" && i + 1 < rest.len() {
+                    i += 1
+                    postgres = std.text.ascii_lower_str(rest[i]) == "postgres"
+                } else if a == "--dir" && i + 1 < rest.len() {
+                    i += 1
+                    dir = rest[i].clone()
+                } else if name.is_empty() {
+                    name = a.clone()
+                } else {
+                    dir = a.clone()
+                }
+                i += 1
+            }
+            if name.is_empty() {
+                std.sys.Stdio.eprintln("usage: gantry new NAME [--db sqlite|postgres] [--dir DIR]")
+                return 2u8
+            }
+            try {
+                let created = scaffold_app(name, dir, postgres)?
+                let _ = run_inherited("chmod", ["+x", std.path.join(created, "bin/gantry"), std.path.join(created, ".githooks/pre-push")])
+                write_out_status("created $name in $created\n")
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("gantry new: failed to write app files")
+                    1u8
+                }
+            }
+        }
+        "hooks" => {
+            if rest.is_empty() || rest[0] != "install" {
+                std.sys.Stdio.eprintln("usage: gantry hooks install")
+                return 2u8
+            }
+            try {
+                let hook = install_hooks(root)?
+                let _ = run_inherited("chmod", ["+x", hook.clone()])
+                let _ = run_inherited("git", ["config", "core.hooksPath", ".githooks"], root)
+                write_out_status("installed pre-push hook at $hook\n")
+            } catch {
+                std.sys.IoError { .. } => 1u8,
+            }
+        }
+        "dev" => run_dev(root, rest),
+        "watch" => {
+            let addr = "0.0.0.0:8080"
+            let entry = ""
+            let i: u64 = 0u64
+            while i < rest.len() {
+                if rest[i] == "--addr" && i + 1 < rest.len() {
+                    i += 1
+                    addr = rest[i].clone()
+                } else if rest[i] == "--entry" && i + 1 < rest.len() {
+                    i += 1
+                    entry = rest[i].clone()
+                }
+                i += 1
+            }
+            run_watch(root, addr, entry)
+        }
+        "routes" => {
+            let meta_opt = parse_package_meta(root)
+            let .Some(meta) = meta_opt else {
+                std.sys.Stdio.eprintln("gantry routes: no package.blood in $root")
+                return 1u8
+            }
+            run_inherited("blood", ["run", meta.entry, "--", "--routes"], root)
+        }
+        "test" => {
+            let local = false
+            let pass: Vec<str> = []
+            for a in rest {
+                if a == "--local" { local = true } else { pass.push(a.clone()) }
+            }
+            let has_compose = try { std.sys.Fs.exists(std.path.join(root, "compose.yml"))? } catch { std.sys.IoError { .. } => false }
+            if !local && has_compose && has_program("houston") {
+                let hargs: Vec<str> = ["test"]
+                for p in pass { hargs.push(p.clone()) }
+                return run_inherited("houston", hargs, root)
+            }
+            let bargs: Vec<str> = ["test"]
+            for p in pass { bargs.push(p.clone()) }
+            run_inherited("blood", bargs, root)
+        }
+        "verify" => {
+            let bargs: Vec<str> = ["test", "-k", "feature"]
+            run_inherited("blood", bargs, root)
+        }
+        "db" => {
+            let meta_opt = parse_package_meta(root)
+            let .Some(meta) = meta_opt else {
+                std.sys.Stdio.eprintln("gantry db: no package.blood in $root")
+                return 1u8
+            }
+            let bargs: Vec<str> = ["run", meta.entry, "--", "--db"]
+            for a in rest {
+                if a != "--local" { bargs.push(a.clone()) }
+            }
+            run_inherited("blood", bargs, root)
+        }
+        "console" | "exec" | "status" | "deploy" => {
+            if !has_program("houston") {
+                std.sys.Stdio.eprintln("gantry $cmd requires Houston (https://github.com/scttymn/houston)")
+                return 1u8
+            }
+            let hargs: Vec<str> = [cmd.clone()]
+            for a in rest { hargs.push(a.clone()) }
+            run_inherited("houston", hargs, root)
+        }
+        _ => {
+            std.sys.Stdio.eprintln("unknown command: $cmd")
+            2u8
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, gantry.native.Live } {
+        let args = std.os.args()
+        run(".", args)
+    }
+}

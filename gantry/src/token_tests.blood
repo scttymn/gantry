@@ -1,0 +1,20 @@
+namespace gantry.token
+
+test "token new produces prefixed token and sha256 digest" {
+    provide { gantry.native.Live } {
+        let issued = new("gnt_")?
+        assert issued.value.starts_with("gnt_")
+        assert issued.value.len() == 4 + 43
+        assert issued.digest.len() == 64
+        assert issued.digest == digest(issued.value)
+    }
+}
+
+test "token equal compares in constant time and rejects empty expected" {
+    provide { gantry.native.Live } {
+        assert equal("secret-value", "secret-value")
+        assert !equal("secret-value", "secret-valu")
+        assert !equal("", "")
+        assert !equal("anything", "")
+    }
+}

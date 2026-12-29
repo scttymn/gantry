@@ -1,0 +1,788 @@
+namespace gantry.mail
+
+pub const INBOX_LIMIT: i64 = 200
+pub const INBOX_MAX_BYTES: u64 = 2_097_152u64
+
+@derive(Eq, Show)
+pub enum Error {
+    InvalidAddress { field: str, value: str }
+    MessageTooLarge { size: u64, max: u64 }
+    Db(gantry.db.Error)
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Message {
+    pub from: str
+    pub to: str
+    pub reply_to: str = ""
+    pub subject: str
+    pub text: str
+    pub html: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Captured {
+    pub id: i64
+    pub received_at_ms: i64
+    pub message: Message
+}
+
+pub fn validate(m: Message) fails { Error } {
+    if m.from.trim().is_empty() || !m.from.contains("@") {
+        fail Error.InvalidAddress { field: "from", value: m.from.clone() }
+    }
+    if m.to.trim().is_empty() || !m.to.contains("@") {
+        fail Error.InvalidAddress { field: "to", value: m.to.clone() }
+    }
+    if !m.reply_to.is_empty() && !m.reply_to.contains("@") {
+        fail Error.InvalidAddress { field: "reply_to", value: m.reply_to.clone() }
+    }
+    let total = m.from.len() + m.to.len() + m.reply_to.len() + m.subject.len() + m.text.len() + m.html.len()
+    if total > INBOX_MAX_BYTES {
+        fail Error.MessageTooLarge { size: total, max: INBOX_MAX_BYTES }
+    }
+}
+
+pub fn Message.summary(m: Message) -> str {
+    "to ${m.to}: \"${m.subject}\""
+}
+
+pub fn format_raw(m: Message, at: std.time.Timestamp) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("From: ${m.from}\r\n")
+    b.push_str("To: ${m.to}\r\n")
+    if !m.reply_to.is_empty() {
+        b.push_str("Reply-To: ${m.reply_to}\r\n")
+    }
+    b.push_str("Subject: ${m.subject}\r\n")
+    b.push_str("Date: ${http.format_date(at)}\r\n")
+    if m.html.is_empty() {
+        b.push_str("Content-Type: text/plain; charset=utf-8\r\n\r\n")
+        b.push_str(m.text)
+    } else {
+        let boundary = "gantry-alt-boundary"
+        b.push_str("MIME-Version: 1.0\r\n")
+        b.push_str("Content-Type: multipart/alternative; boundary=\"$boundary\"\r\n\r\n")
+        b.push_str("--$boundary\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n")
+        b.push_str(m.text)
+        b.push_str("\r\n--$boundary\r\nContent-Type: text/html; charset=utf-8\r\n\r\n")
+        b.push_str(m.html)
+        b.push_str("\r\n--$boundary--\r\n")
+    }
+    b.to_str() ?? ""
+}
+
+pub service Mailer {
+    fn send(m: Message) fails { Error }
+}
+
+pub layer Mailer.Discard: Mailer {
+    fn send(m: Message) fails { Error } {
+        validate(m)?
+    }
+}
+
+pub fn ensure_inbox_table() needs { sql.Db } fails { Error } {
+    try {
+        let _ = gantry.db.exec(
+            "CREATE TABLE IF NOT EXISTS inbox_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, received_at BIGINT NOT NULL, from_address TEXT NOT NULL, to_address TEXT NOT NULL, reply_to TEXT NOT NULL, subject TEXT NOT NULL, text_body TEXT NOT NULL, html_body TEXT NOT NULL)",
+            [],
+        )?
+    } catch {
+        e => fail Error.Db(e),
+    }
+}
+
+pub fn capture_to_inbox(m: Message) needs { sql.Db, std.sys.Clock } fails { Error } {
+    validate(m)?
+    ensure_inbox_table()?
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000
+    try {
+        gantry.db.tx_write { tx_id =>
+            let _ = gantry.db.tx_exec_id(
+                tx_id,
+                "INSERT INTO inbox_messages (received_at, from_address, to_address, reply_to, subject, text_body, html_body) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                [
+                    sql.Val.Int(now_ms),
+                    sql.Val.Text(m.from.clone()),
+                    sql.Val.Text(m.to.clone()),
+                    sql.Val.Text(m.reply_to.clone()),
+                    sql.Val.Text(m.subject.clone()),
+                    sql.Val.Text(m.text.clone()),
+                    sql.Val.Text(m.html.clone()),
+                ],
+            )?
+            let _ = gantry.db.tx_exec_id(
+                tx_id,
+                "DELETE FROM inbox_messages WHERE id NOT IN (SELECT id FROM inbox_messages ORDER BY id DESC LIMIT $1)",
+                [sql.Val.Int(INBOX_LIMIT)],
+            )?
+        }?
+    } catch {
+        e => fail Error.Db(e),
+    }
+}
+
+pub layer Mailer.DbInbox: Mailer needs { sql.Db, std.sys.Clock } {
+    fn send(m: Message) fails { Error } {
+        capture_to_inbox(m)?
+    }
+}
+
+pub fn inbox_messages() -> Vec<Captured> needs { sql.Db } fails { Error } {
+    ensure_inbox_table()?
+    let rows = try {
+        gantry.db.query_rows(
+            "SELECT id, received_at, from_address, to_address, reply_to, subject, text_body, html_body FROM inbox_messages ORDER BY id DESC",
+            [],
+        )?
+    } catch {
+        e => fail Error.Db(e),
+    }
+    let out: Vec<Captured> = []
+    for rec in rows.items {
+        if rec.vals.len() < 8 {
+            continue
+        }
+        let id = rec.vals[0].as_i64() ?? 0
+        let received_at_ms = rec.vals[1].as_i64() ?? 0
+        let from = gantry.db.val_str(rec.vals[2])
+        let to = gantry.db.val_str(rec.vals[3])
+        let reply_to = gantry.db.val_str(rec.vals[4])
+        let subject = gantry.db.val_str(rec.vals[5])
+        let text = gantry.db.val_str(rec.vals[6])
+        let html_body = gantry.db.val_str(rec.vals[7])
+        out.push(Captured {
+            id,
+            received_at_ms,
+            message: Message { from, to, reply_to, subject, text, html: html_body },
+        })
+    }
+    out
+}
+
+pub fn inbox_delete(id: i64) needs { sql.Db } fails { Error } {
+    ensure_inbox_table()?
+    try {
+        let _ = gantry.db.exec("DELETE FROM inbox_messages WHERE id = $1", [sql.Val.Int(id)])?
+    } catch {
+        e => fail Error.Db(e),
+    }
+}
+
+pub fn inbox_clear() needs { sql.Db } fails { Error } {
+    ensure_inbox_table()?
+    try {
+        let _ = gantry.db.exec("DELETE FROM inbox_messages", [])?
+    } catch {
+        e => fail Error.Db(e),
+    }
+}
+
+pub fn inbox_revision() -> str needs { sql.Db } fails { Error } {
+    ensure_inbox_table()?
+    let rows = try {
+        gantry.db.query_rows("SELECT COUNT(*), COALESCE(MAX(id), 0) FROM inbox_messages", [])?
+    } catch {
+        e => fail Error.Db(e),
+    }
+    if rows.items.is_empty() || rows.items[0].vals.len() < 2 {
+        return "0:0"
+    }
+    let cnt = rows.items[0].vals[0].as_i64() ?? 0
+    let mx = rows.items[0].vals[1].as_i64() ?? 0
+    "$cnt:$mx"
+}
+
+priv fn esc_html(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '&' { out.push_str("&amp;") }
+        else if b == '<' { out.push_str("&lt;") }
+        else if b == '>' { out.push_str("&gt;") }
+        else if b == '"' { out.push_str("&quot;") }
+        else if b == '\'' { out.push_str("&#39;") }
+        else { out.push_byte(b) }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn url_encode_query(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let unreserved = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~'
+        if unreserved {
+            out.push_byte(b)
+        } else if b == ' ' {
+            out.push_byte('+')
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex.byte((b >> 4u8).to_u64()))
+            out.push_byte(hex.byte((b & 15u8).to_u64()))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn pad2(n: i64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+priv fn utc_parts(ms: i64) -> (i64, i64, i64, i64, i64, i64) {
+    let secs = if ms < 0 { 0 } else { ms / 1000 }
+    let days = secs / 86400
+    let rem = secs % 86400
+    let hh = rem / 3600
+    let mm = (rem % 3600) / 60
+    let ss = rem % 60
+    let z = days + 719468
+    let era = if z >= 0 { z } else { z - 146096 } / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = mp + (if mp < 10 { 3 } else { -9 })
+    let yr = y + (if m <= 2 { 1 } else { 0 })
+    (yr, m, d, hh, mm, ss)
+}
+
+priv fn month_short(m: i64) -> str {
+    match m {
+        1 => "Jan", 2 => "Feb", 3 => "Mar", 4 => "Apr",
+        5 => "May", 6 => "Jun", 7 => "Jul", 8 => "Aug",
+        9 => "Sep", 10 => "Oct", 11 => "Nov", _ => "Dec",
+    }
+}
+
+priv fn format_clock_utc(ms: i64) -> str {
+    let (_, _, _, hh, mm, _) = utc_parts(ms)
+    "${pad2(hh)}:${pad2(mm)}"
+}
+
+priv fn format_date_utc(ms: i64) -> str {
+    let (yr, mo, d, hh, mm, ss) = utc_parts(ms)
+    "${month_short(mo)} $d, $yr · ${pad2(hh)}:${pad2(mm)}:${pad2(ss)} UTC"
+}
+
+priv fn format_snippet(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let prev_ws = true
+    let count: u64 = 0u64
+    let truncated = false
+    for c in s.chars() {
+        let is_ws = c == 32u32 || c == 9u32 || c == 10u32 || c == 13u32
+        if is_ws {
+            if !prev_ws && count > 0 {
+                if count >= 100u64 {
+                    truncated = true
+                    break
+                }
+                out.push_byte(' ')
+                count += 1
+                prev_ws = true
+            }
+        } else {
+            if count >= 100u64 {
+                truncated = true
+                break
+            }
+            if c < 128u32 {
+                out.push_byte(c.to_u8())
+            } else {
+                // Keep non-ASCII UTF-8 bytes cleanly
+                if c < 0x800u32 {
+                    out.push_byte((0xC0u32 | (c >> 6u32)).to_u8())
+                    out.push_byte((0x80u32 | (c & 0x3Fu32)).to_u8())
+                } else if c < 0x10000u32 {
+                    out.push_byte((0xE0u32 | (c >> 12u32)).to_u8())
+                    out.push_byte((0x80u32 | ((c >> 6u32) & 0x3Fu32)).to_u8())
+                    out.push_byte((0x80u32 | (c & 0x3Fu32)).to_u8())
+                } else {
+                    out.push_byte((0xF0u32 | (c >> 18u32)).to_u8())
+                    out.push_byte((0x80u32 | ((c >> 12u32) & 0x3Fu32)).to_u8())
+                    out.push_byte((0x80u32 | ((c >> 6u32) & 0x3Fu32)).to_u8())
+                    out.push_byte((0x80u32 | (c & 0x3Fu32)).to_u8())
+                }
+            }
+            count += 1
+            prev_ws = false
+        }
+    }
+    let trimmed = (out.to_str() ?? "").trim()
+    if truncated { "$trimmed…" } else { trimmed }
+}
+
+priv struct InboxSnapshot {
+    base: str
+    query: str
+    total: u64
+    messages: Vec<Captured>
+    selected: Option<Captured>
+    selected_url: str
+    show_html: bool
+}
+
+priv fn make_snapshot(base: str, query_raw: str, view: str, selected_id: i64, all: [Captured]) -> InboxSnapshot {
+    let query = query_raw.trim()
+    let q_lower = std.text.ascii_lower_str(query)
+    let filtered: Vec<Captured> = []
+    let sel: Option<Captured> = .None
+    for m in all {
+        if selected_id != 0 && m.id == selected_id {
+            sel = .Some(m.clone())
+        }
+        if q_lower.is_empty() {
+            filtered.push(m.clone())
+        } else {
+            let hay = std.text.ascii_lower_str("${m.message.from}\n${m.message.to}\n${m.message.subject}\n${m.message.text}\n${m.message.html}")
+            if hay.contains(q_lower) {
+                filtered.push(m.clone())
+            }
+        }
+    }
+    if sel.is_none() && selected_id == 0 && !filtered.is_empty() {
+        sel = .Some(filtered[0].clone())
+    }
+    let selected_url = match sel {
+        .Some(s) => "$base/${s.id}",
+        .None => "",
+    }
+    let show_html = match sel {
+        .Some(s) => !s.message.html.is_empty() && (view == "html" || (view.is_empty() && s.message.text.is_empty())),
+        .None => false,
+    }
+    InboxSnapshot {
+        base: base.clone(),
+        query,
+        total: all.len(),
+        messages: move filtered,
+        selected: move sel,
+        selected_url,
+        show_html,
+    }
+}
+
+priv fn render_list_fragment(snap: InboxSnapshot) -> str {
+    let out = std.bytes.Bytes.new()
+    let heading = if snap.query.is_empty() { "Newest first" } else { "Search results" }
+    out.push_str("<div class=\"list-heading\">$heading</div>")
+    let q_enc = url_encode_query(snap.query)
+    let sel_id: i64 = match snap.selected { .Some(s) => s.id, .None => 0 }
+    if snap.messages.is_empty() {
+        out.push_str("<div class=\"empty-list\">")
+        if !snap.query.is_empty() {
+            out.push_str("No messages match “${esc_html(snap.query)}”. <a href=\"${esc_html(snap.base)}\">Clear search</a>")
+        } else {
+            out.push_str("Your app's emails will appear here.")
+        }
+        out.push_str("</div>")
+    } else {
+        for m in snap.messages {
+            let active = sel_id != 0 && m.id == sel_id
+            let cls = if active { "message active" } else { "message" }
+            let aria = if active { " aria-current=\"page\"" } else { "" }
+            let subj = if m.message.subject.is_empty() { "(No subject)" } else { m.message.subject.clone() }
+            let snip = if m.message.text.is_empty() { "HTML message" } else { format_snippet(m.message.text) }
+            out.push_str("<a class=\"$cls\" href=\"${esc_html(snap.base)}/${m.id}?q=$q_enc\"$aria>")
+            out.push_str("<div class=\"message-top\"><span class=\"recipient\">${esc_html(m.message.to)}</span><time class=\"time\" title=\"${esc_html(format_date_utc(m.received_at_ms))}\">${esc_html(format_clock_utc(m.received_at_ms))}</time></div>")
+            out.push_str("<div class=\"subject\">${esc_html(subj)}</div>")
+            out.push_str("<div class=\"snippet\">${esc_html(snip)}</div>")
+            out.push_str("</a>")
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn render_reader_fragment(snap: InboxSnapshot) -> str {
+    let out = std.bytes.Bytes.new()
+    let q_enc = url_encode_query(snap.query)
+    out.push_str("<a class=\"back\" href=\"${esc_html(snap.base)}?q=$q_enc\">← All messages</a>")
+    match snap.selected {
+        .Some(sel) => {
+            let su = esc_html(snap.selected_url)
+            let subj = if sel.message.subject.is_empty() { "(No subject)" } else { sel.message.subject.clone() }
+            out.push_str("<div class=\"reader-top\"><span class=\"date\">${esc_html(format_date_utc(sel.received_at_ms))}</span><a class=\"button\" href=\"$su/raw\">Download .eml</a><form method=\"post\" action=\"$su/delete\"><button class=\"clear\" type=\"submit\">Delete</button></form></div>")
+            out.push_str("<h2>${esc_html(subj)}</h2>")
+            out.push_str("<dl class=\"meta\"><dt>From</dt><dd>${esc_html(sel.message.from)}</dd><dt>To</dt><dd>${esc_html(sel.message.to)}</dd>")
+            if !sel.message.reply_to.is_empty() {
+                out.push_str("<dt>Reply to</dt><dd>${esc_html(sel.message.reply_to)}</dd>")
+            }
+            out.push_str("</dl>")
+            let text_cls = if !snap.show_html { " class=\"active\" aria-current=\"page\"" } else { "" }
+            out.push_str("<nav class=\"tabs\" aria-label=\"Message format\"><a$text_cls href=\"$su?q=$q_enc&amp;view=text\">Plain text</a>")
+            if !sel.message.html.is_empty() {
+                let html_cls = if snap.show_html { " class=\"active\" aria-current=\"page\"" } else { "" }
+                out.push_str("<a$html_cls href=\"$su?q=$q_enc&amp;view=html\">HTML preview</a>")
+            }
+            out.push_str("</nav>")
+            if snap.show_html {
+                out.push_str("<iframe class=\"html-body\" title=\"HTML email preview\" sandbox=\"\" src=\"$su/html\"></iframe><p class=\"hint\">Remote images, links and active content are blocked in previews.</p>")
+            } else {
+                out.push_str("<pre class=\"body\">${esc_html(sel.message.text)}</pre>")
+            }
+        }
+        .None => {
+            let h = if !snap.query.is_empty() { "No matching messages" } else { "Your inbox is ready" }
+            let p = if !snap.query.is_empty() { "Try a different recipient, subject or phrase." } else { "Send an email from your app to see it here." }
+            out.push_str("<div class=\"empty\"><h2>$h</h2><p>$p</p></div>")
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv const INBOX_CSS: str = """
+:root{color-scheme:light dark;--bg:#f5f6f8;--panel:#fff;--ink:#202735;--muted:#687386;--line:#e3e7ee;--accent:#315fca;--selected:#edf2ff;--danger:#a83b36}
+@media(prefers-color-scheme:dark){:root{--bg:#101318;--panel:#171c24;--ink:#edf1f8;--muted:#98a5ba;--line:#2a3341;--accent:#96b5ff;--selected:#202f4c;--danger:#ffaba5}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.5 system-ui,-apple-system,sans-serif}a{color:var(--accent)}button,input{font:inherit}button,.button{cursor:pointer;border:1px solid var(--line);border-radius:7px;padding:7px 12px;background:var(--panel);color:var(--ink);text-decoration:none;white-space:nowrap}button:hover,.button:hover{border-color:var(--accent)}button:focus-visible,a:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:3px}header{height:76px;padding:0 28px;display:flex;align-items:center;gap:16px;border-bottom:1px solid var(--line);background:var(--panel)}.brand{font-size:17px;font-weight:700;letter-spacing:-.4px}.badge{font-size:11px;font-weight:650;color:var(--accent);padding:3px 8px;background:var(--selected);border-radius:5px}.spacer{flex:1}.app-link{text-decoration:none;font-size:13px}.toolbar{display:flex;gap:10px;align-items:center;padding:18px 28px}.toolbar h1{font-size:22px;margin:0;letter-spacing:-.5px}.count{color:var(--muted);font-size:13px}.search{flex:1;max-width:420px;margin-left:auto;display:flex;gap:7px}.search input{width:100%;min-width:80px;padding:8px 12px;background:var(--panel);border:1px solid var(--line);border-radius:7px;color:var(--ink)}.clear{color:var(--danger)}.mailbox{display:grid;grid-template-columns:minmax(265px,340px) minmax(0,1fr);margin:0 28px 24px;border:1px solid var(--line);border-radius:10px;overflow:hidden;background:var(--panel);min-height:calc(100vh - 220px)}.list{border-right:1px solid var(--line);max-height:calc(100vh - 220px);overflow:auto}.list-heading{padding:14px 18px;border-bottom:1px solid var(--line);font-size:11px;font-weight:650;text-transform:uppercase;letter-spacing:.08em;color:var(--muted)}.message{display:block;color:var(--ink);padding:18px;text-decoration:none;border-bottom:1px solid var(--line);border-left:3px solid transparent}.message:hover{background:var(--bg)}.message.active{background:var(--selected);border-left-color:var(--accent)}.message-top{display:flex;align-items:baseline;gap:8px}.recipient{font-size:13px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}.time{font-size:11px;color:var(--muted);white-space:nowrap}.subject{font-weight:650;margin:6px 0 4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.snippet{font-size:12px;color:var(--muted);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}.reader{min-width:0;padding:28px 32px}.reader-top{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:20px}.reader-top .date{color:var(--muted);font-size:12px;flex:1}.reader h2{font-size:25px;letter-spacing:-.6px;line-height:1.25;margin:0 0 20px;overflow-wrap:anywhere}.meta{display:grid;grid-template-columns:64px minmax(0,1fr);gap:6px;margin:0 0 24px;font-size:13px}.meta dt{color:var(--muted)}.meta dd{margin:0;overflow-wrap:anywhere}.tabs{display:flex;gap:20px;border-bottom:1px solid var(--line);margin-bottom:24px}.tabs a{padding:8px 0 12px;text-decoration:none;color:var(--muted);border-bottom:2px solid transparent}.tabs a.active{color:var(--accent);border-bottom-color:var(--accent)}.body{white-space:pre-wrap;overflow-wrap:anywhere;font:15px/1.75 ui-monospace,SFMono-Regular,Consolas,monospace;margin:0}.html-body{width:100%;min-height:480px;border:1px solid var(--line);background:white;border-radius:6px}.hint{font-size:12px;color:var(--muted)}.empty{padding:56px 24px;text-align:center;color:var(--muted)}.empty h2{color:var(--ink);font-size:20px}.footer{padding:0 28px 20px;color:var(--muted);font-size:12px}.back{display:none}.empty-list{padding:32px 18px;color:var(--muted)}
+@media(max-width:760px){header{height:64px;padding:0 16px;gap:10px}.app-link{font-size:12px}.toolbar{padding:18px 16px;flex-wrap:wrap}.search{order:5;flex-basis:100%;max-width:none;margin:4px 0 0}.mailbox{display:block;margin:0 16px 20px;min-height:420px}.list{border:0;max-height:none}.reader{display:none;padding:22px 20px}.mailbox.detail .list{display:none}.mailbox.detail .reader{display:block}.reader h2{font-size:23px}.back{display:inline-block;margin-bottom:20px;text-decoration:none}.footer{padding:0 16px 20px}.reader-top .date{flex-basis:100%}.toolbar .count{flex:1}}
+"""
+
+pub const INBOX_JS: str = """
+(() => {
+  const root = document.body;
+  const base = root.dataset.inbox;
+  const list = document.querySelector('.list');
+  const reader = document.querySelector('.reader');
+  const status = document.querySelector('.refresh-status');
+  const params = new URLSearchParams(location.search);
+  let revision = root.dataset.revision;
+  let selected = root.dataset.selected;
+  let timer, pending;
+  let retry = 2000;
+  let stopped = false;
+
+  function replaceList(markup) {
+    const focused = list.contains(document.activeElement) ? document.activeElement.getAttribute('href') : null;
+    const scroll = list.scrollTop;
+    const anchor = scroll > 0 ? Array.from(list.querySelectorAll('.message')).find(node => node.offsetTop >= list.offsetTop + scroll) : null;
+    const href = anchor ? anchor.getAttribute('href') : null;
+    const offset = anchor ? anchor.offsetTop - scroll : 0;
+    list.innerHTML = markup;
+    const links = Array.from(list.querySelectorAll('a'));
+    const replacement = href && links.find(node => node.getAttribute('href') === href);
+    list.scrollTop = replacement ? replacement.offsetTop - offset : scroll;
+    if (focused) {
+      const f = links.find(node => node.getAttribute('href') === focused);
+      if (f) f.focus({preventScroll: true});
+    }
+  }
+
+  function schedule(delay) {
+    clearTimeout(timer);
+    if (!document.hidden && !stopped) timer = setTimeout(refresh, delay === undefined ? retry : delay);
+  }
+
+  async function refresh() {
+    if (pending || document.hidden || stopped) return;
+    const controller = new AbortController();
+    pending = controller;
+    const timeout = setTimeout(() => controller.abort(), 8000);
+    try {
+      const url = new URL(base + '/updates', location.origin);
+      url.search = new URLSearchParams({revision, selected, q: params.get('q') || '', view: params.get('view') || ''});
+      const response = await fetch(url, {cache: 'no-store', signal: controller.signal, headers: {Accept: 'application/json'}});
+      if (response.status !== 204) {
+        if (!response.ok) throw new Error('Inbox unavailable');
+        const update = await response.json();
+        if (controller.signal.aborted) return;
+        replaceList(update.list);
+        document.querySelector('.count').textContent = update.total + ' ' + (update.total === 1 ? 'message' : 'messages');
+        document.querySelector('.clear-all').hidden = update.total === 0;
+        if (update.reader !== undefined) {
+          reader.innerHTML = update.reader;
+          if (document.querySelector('.mailbox').classList.contains('detail')) {
+            const next = new URL(location.href);
+            next.pathname = update.selectedID === '0' ? base : (base + '/' + update.selectedID);
+            history.replaceState(null, '', next);
+            if (update.selectedID === '0') document.querySelector('.mailbox').classList.remove('detail');
+          }
+        }
+        revision = update.revision;
+        selected = update.selectedID;
+        root.dataset.revision = revision;
+        root.dataset.selected = selected;
+      }
+      retry = 2000;
+      status.textContent = 'Auto-refresh on';
+    } catch (_) {
+      if (!document.hidden && !stopped) {
+        status.textContent = 'Reconnecting…';
+        retry = Math.min(retry * 2, 15000);
+      }
+    } finally {
+      clearTimeout(timeout);
+      pending = null;
+      schedule();
+    }
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    clearTimeout(timer);
+    if (document.hidden) {
+      if (pending) pending.abort();
+      status.textContent = 'Auto-refresh paused';
+    } else {
+      status.textContent = 'Auto-refresh on';
+      schedule(0);
+    }
+  });
+  window.addEventListener('pagehide', () => {
+    stopped = true;
+    clearTimeout(timer);
+    if (pending) pending.abort();
+  });
+  window.addEventListener('pageshow', () => { stopped = false; schedule(0); });
+  status.textContent = document.hidden ? 'Auto-refresh paused' : 'Auto-refresh on';
+  schedule();
+})();
+"""
+
+priv fn render_inbox_page(snap: InboxSnapshot, detail: bool, revision: str) -> str {
+    let sel_id: i64 = match snap.selected { .Some(s) => s.id, .None => 0 }
+    let msg_word = if snap.total == 1 { "message" } else { "messages" }
+    let clear_hidden = if snap.total == 0 { " hidden" } else { "" }
+    let detail_cls = if detail { " detail" } else { "" }
+    let q_enc = url_encode_query(snap.query)
+    let list_html = render_list_fragment(snap)
+    let reader_html = render_reader_fragment(snap)
+    let base_esc = esc_html(snap.base)
+    let script_url = "$base_esc/assets/inbox.js"
+    """
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Inbox · Gantry Mail</title>
+<style>
+$INBOX_CSS
+</style>
+<script src="$script_url" defer></script>
+</head>
+<body data-inbox="$base_esc" data-revision="${esc_html(revision)}" data-selected="$sel_id">
+<header><div class="brand">Gantry Mail</div><span class="badge">Development</span><span class="spacer"></span><a class="app-link" href="/">Open app ↗</a></header>
+<div class="toolbar">
+<h1>Inbox</h1><span class="count" role="status">${snap.total} $msg_word</span>
+<form class="search" method="get" action="$base_esc"><input name="q" type="search" value="${esc_html(snap.query)}" placeholder="Search messages" aria-label="Search messages"><button type="submit">Search</button></form>
+<a class="button" href="$base_esc?q=$q_enc">Refresh</a>
+<form class="clear-all" method="post" action="$base_esc/clear"$clear_hidden><button class="clear" type="submit">Clear all</button></form>
+</div>
+<div class="mailbox$detail_cls">
+<aside class="list" aria-label="Messages">$list_html</aside>
+<main class="reader">$reader_html</main>
+</div>
+<p class="footer"><span class="refresh-status" role="status">Auto-refresh requires JavaScript.</span> · Development mail stays here. Nothing is sent externally. · Keeps the latest 200 messages across restarts. · Times shown in UTC.</p>
+</body></html>
+"""
+}
+
+pub fn inbox_html(messages: [Captured]) -> html.Html {
+    let snap = make_snapshot("/dev/inbox", "", "", 0, messages)
+    html.Html.raw_trusted(render_inbox_page(snap, false, "0:0"))
+}
+
+priv fn is_local_inbox_host(raw_host: str) -> bool {
+    let h = std.text.ascii_lower_str(raw_host.trim())
+    // Strip port if present (ignoring IPv6 bracketed form)
+    let host = if h.starts_with("[") {
+        let rb: Option<u64> = try { .Some(h.find("]")?) } catch { NotFound { .. } => .None }
+        match rb {
+            .Some(idx) => h[1..idx].clone(),
+            .None => h,
+        }
+    } else {
+        let col: Option<u64> = try { .Some(h.find(":")?) } catch { NotFound { .. } => .None }
+        match col {
+            .Some(idx) => h[0..idx].clone(),
+            .None => h,
+        }
+    }
+    let clean = if host.ends_with(".") { host[0..(host.len() - 1)].clone() } else { host }
+    clean == "localhost"
+        || clean.ends_with(".localhost")
+        || clean == "127.0.0.1"
+        || clean == "::1"
+        || clean.is_empty()
+}
+
+priv fn strip_tag_block(src: str, tag: str) -> str {
+    let lower = std.text.ascii_lower_str(src)
+    let open_pat = "<$tag"
+    let close_pat = "</$tag>"
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let pos: u64 = 0u64
+    let n = src.len()
+    while pos < n {
+        let start_opt: Option<u64> = try { .Some(lower.find_from(open_pat, pos)?) } catch { NotFound { .. } => .None }
+        let .Some(s) = start_opt else {
+            out.push_str(src[pos..n].clone())
+            break
+        }
+        out.push_str(src[pos..s].clone())
+        let end_opt: Option<u64> = try { .Some(lower.find_from(close_pat, s + open_pat.len())?) } catch { NotFound { .. } => .None }
+        match end_opt {
+            .Some(e) => { pos = e + close_pat.len() }
+            .None => { break }
+        }
+    }
+    out.to_str() ?? src.clone()
+}
+
+pub fn sanitize_email_html(source: str) -> str {
+    let s = strip_tag_block(source, "script")
+    s = strip_tag_block(s, "iframe")
+    s = strip_tag_block(s, "object")
+    s = strip_tag_block(s, "embed")
+    s = strip_tag_block(s, "form")
+    s
+}
+
+pub fn handle_inbox_request(
+    ctx: gantry.web.Context,
+    base_prefix: str,
+    is_dev: bool,
+) -> http.Response needs { sql.Db } {
+    let base = if base_prefix.ends_with("/") && base_prefix.len() > 1 {
+        base_prefix[0..(base_prefix.len() - 1)].clone()
+    } else {
+        base_prefix.clone()
+    }
+    if !is_dev || !is_local_inbox_host(ctx.host) {
+        return http.Response.text(404u16, "Not Found")
+            .with_header("Cache-Control", "no-store")
+            .with_header("Referrer-Policy", "no-referrer")
+    }
+    let path = ctx.path.clone()
+    let raw_suffix = if path.starts_with(base) {
+        path[base.len()..path.len()].clone()
+    } else {
+        ""
+    }
+    let suffix = raw_suffix.trim()
+    while suffix.starts_with("/") {
+        suffix = suffix[1..suffix.len()].clone()
+    }
+    while suffix.ends_with("/") {
+        suffix = suffix[0..(suffix.len() - 1)].clone()
+    }
+    let parts: Vec<str> = if suffix.is_empty() { [] } else { suffix.split("/") }
+
+    if ctx.req.head.method is .Post {
+        if suffix == "clear" {
+            let _ = try { inbox_clear()?; true } catch { _ => return http.Response.text(500u16, "Unable to clear inbox.") }
+            return http.Response.empty(303u16)
+                .with_header("Location", base)
+                .with_header("Cache-Control", "no-store")
+                .with_header("Referrer-Policy", "no-referrer")
+        }
+        if parts.len() == 2 && parts[1] == "delete" {
+            let id = std.num.parse_i64(parts[0]) catch { _ => return http.Response.text(404u16, "Not Found") }
+            if id < 1 { return http.Response.text(404u16, "Not Found") }
+            let _ = try { inbox_delete(id)?; true } catch { _ => return http.Response.text(500u16, "Unable to delete message.") }
+            return http.Response.empty(303u16)
+                .with_header("Location", base)
+                .with_header("Cache-Control", "no-store")
+                .with_header("Referrer-Policy", "no-referrer")
+        }
+        return http.Response.text(404u16, "Not Found")
+    }
+
+    if !(ctx.req.head.method is .Get | .Head) {
+        return http.Response.empty(405u16).with_header("Allow", "GET, HEAD, POST")
+    }
+
+    if suffix == "assets/inbox.js" {
+        return http.Response.text(200u16, INBOX_JS.clone())
+            .with_content_type("text/javascript; charset=utf-8")
+            .with_header("Cache-Control", "no-store")
+            .with_header("Referrer-Policy", "no-referrer")
+    }
+
+    let rev = inbox_revision() catch { _ => "0:0" }
+    let q_val = ctx.query_value("q") ?? ""
+    let view_val = ctx.query_value("view") ?? ""
+
+    if suffix == "updates" {
+        let sel_str = ctx.query_value("selected") ?? "0"
+        let sel_id = std.num.parse_i64(sel_str) catch { _ => 0 }
+        let client_rev = ctx.query_value("revision") ?? ""
+        if !client_rev.is_empty() && client_rev == rev {
+            return http.Response.empty(204u16)
+                .with_header("Cache-Control", "no-store")
+                .with_header("Referrer-Policy", "no-referrer")
+        }
+        let msgs = inbox_messages() catch { _ => [] }
+        let snap = make_snapshot(base, q_val, view_val, sel_id, msgs)
+        let out_sel_id: i64 = match snap.selected { .Some(s) => s.id, .None => 0 }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("revision", rev)
+        w.field_u64("total", snap.total)
+        w.field_str("list", render_list_fragment(snap))
+        w.field_str("selectedID", "$out_sel_id")
+        if out_sel_id != sel_id {
+            w.field_str("reader", render_reader_fragment(snap))
+        }
+        w.end_object()
+        return http.Response.text(200u16, w.finish())
+            .with_content_type("application/json; charset=utf-8")
+            .with_header("Cache-Control", "no-store")
+            .with_header("Referrer-Policy", "no-referrer")
+    }
+
+    let id: i64 = if !parts.is_empty() {
+        if parts.len() > 2 {
+            return http.Response.text(404u16, "Not Found")
+        }
+        let parsed = std.num.parse_i64(parts[0]) catch { _ => return http.Response.text(404u16, "Not Found") }
+        if parsed < 1 { return http.Response.text(404u16, "Not Found") }
+        parsed
+    } else {
+        0
+    }
+
+    let msgs = inbox_messages() catch { _ => [] }
+    let snap = make_snapshot(base, q_val, view_val, id, msgs)
+    if id != 0 {
+        let matched = match snap.selected {
+            .Some(s) => s.id == id,
+            .None => false,
+        }
+        if !matched {
+            return http.Response.text(404u16, "Not Found")
+        }
+    }
+
+    if parts.len() == 2 {
+        let .Some(sel) = snap.selected else { return http.Response.text(404u16, "Not Found") }
+        if parts[1] == "html" {
+            let safe_html = sanitize_email_html(sel.message.html)
+            return http.Response.text(200u16, safe_html)
+                .with_content_type("text/html; charset=utf-8")
+                .with_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; sandbox")
+                .with_header("Cache-Control", "no-store")
+                .with_header("Referrer-Policy", "no-referrer")
+        }
+        if parts[1] == "raw" {
+            let raw = format_raw(sel.message, std.time.Timestamp { ns: sel.received_at_ms * 1_000_000 })
+            return http.Response.text(200u16, raw)
+                .with_content_type("message/rfc822")
+                .with_header("Content-Disposition", "attachment; filename=\"message-${sel.id}.eml\"")
+                .with_header("Cache-Control", "no-store")
+                .with_header("Referrer-Policy", "no-referrer")
+        }
+        return http.Response.text(404u16, "Not Found")
+    }
+
+    let doc = render_inbox_page(snap, id != 0, rev)
+    http.Response.text(200u16, doc)
+        .with_content_type("text/html; charset=utf-8")
+        .with_header("Content-Security-Policy", "default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+        .with_header("Cache-Control", "no-store")
+        .with_header("Referrer-Policy", "no-referrer")
+}

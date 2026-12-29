@@ -1,0 +1,160 @@
+namespace gantry.crypt
+
+priv const PREFIX: str = "gantry:v1:"
+priv const AEAD_NONCE_LEN: u64 = 12u64
+priv const AEAD_TAG_LEN: u64 = 16u64
+
+@derive(Eq, Show)
+pub enum Error {
+    InvalidKeyLen { len: u64 }
+    MalformedKey
+    NoKeys
+    InvalidCiphertext
+    UnknownKey { id: str }
+    DecryptFailed
+    RandomFailed
+}
+
+pub struct SecretString {
+    priv value: str
+}
+
+pub fn SecretString.of(v: str) -> SecretString {
+    SecretString { value: v.clone() }
+}
+
+pub fn SecretString.reveal(s: SecretString) -> str {
+    s.value.clone()
+}
+
+pub fn SecretString.is_empty(s: SecretString) -> bool {
+    s.value.is_empty()
+}
+
+impl std.Show for SecretString {
+    fn show(_x: SecretString, mut s: str) {
+        s.push("[FILTERED]")
+    }
+}
+
+priv struct KeyEntry {
+    id: str
+    raw: Vec<u8>
+}
+
+pub struct KeyRing {
+    priv keys: Vec<KeyEntry>
+}
+
+pub fn KeyRing.new(raw_keys: [Vec<u8>]) -> KeyRing needs { gantry.native.Native } fails { Error } {
+    let entries: Vec<KeyEntry> = []
+    for k in raw_keys {
+        if k.len() != 32 {
+            fail Error.InvalidKeyLen { len: k.len() }
+        }
+        let sum = gantry.native.Native.sha256(k)
+        let id = std.enc.hex_str(sum[0..4])
+        entries.push(KeyEntry { id, raw: k.clone() })
+    }
+    KeyRing { keys: move entries }
+}
+
+pub fn new_key() -> str needs { gantry.native.Native } fails { Error } {
+    let raw = try {
+        gantry.native.Native.random_bytes(32u64)?
+    } catch {
+        _ => fail Error.RandomFailed,
+    }
+    std.enc.base64_str(raw, std.enc.Base64.Standard)
+}
+
+pub fn parse_keys(s: str) -> Vec<Vec<u8>> fails { Error } {
+    let out: Vec<Vec<u8>> = []
+    for part in s.split(",") {
+        let trimmed = part.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let decoded = try {
+            std.enc.base64_decode_vec(std.bytes.of_str(trimmed), std.enc.Base64.Standard)?
+        } catch {
+            Malformed { .. } => fail Error.MalformedKey,
+        }
+        out.push(move decoded)
+    }
+    out
+}
+
+pub fn KeyRing.encrypt(ring: KeyRing, secret: SecretString) -> str needs { gantry.native.Native } fails { Error } {
+    if secret.value.is_empty() {
+        return ""
+    }
+    if ring.keys.is_empty() {
+        fail Error.NoKeys
+    }
+    let entry = ring.keys[0]
+    let nonce = try {
+        gantry.native.Native.random_bytes(AEAD_NONCE_LEN)?
+    } catch {
+        _ => fail Error.RandomFailed,
+    }
+    let aad: [u8] = []
+    let ct_and_tag = try {
+        gantry.native.Native.aes256gcm_seal(entry.raw, nonce, aad, std.bytes.of_str(secret.value))?
+    } catch {
+        _ => fail Error.InvalidCiphertext,
+    }
+    let sealed = std.bytes.Bytes.with_capacity(AEAD_NONCE_LEN + ct_and_tag.len())
+    sealed.push_bytes(nonce)
+    sealed.push_bytes(ct_and_tag)
+    let b64 = std.enc.base64_str(sealed.view_of(), std.enc.Base64.Standard)
+    "${PREFIX}${entry.id}:$b64"
+}
+
+pub fn KeyRing.decrypt(ring: KeyRing, stored: str) -> SecretString needs { gantry.native.Native } fails { Error } {
+    if stored.is_empty() {
+        return SecretString.of("")
+    }
+    if !stored.starts_with(PREFIX) {
+        fail Error.InvalidCiphertext
+    }
+    let rest = stored[PREFIX.len()..stored.len()].clone()
+    let sep = try {
+        rest.find(":")?
+    } catch {
+        NotFound { .. } => fail Error.InvalidCiphertext,
+    }
+    let id = rest[0..sep].clone()
+    let data = rest[(sep + 1)..rest.len()].clone()
+    let sealed = try {
+        std.enc.base64_decode_vec(std.bytes.of_str(data), std.enc.Base64.Standard)?
+    } catch {
+        Malformed { .. } => fail Error.InvalidCiphertext,
+    }
+    if sealed.len() < AEAD_NONCE_LEN + AEAD_TAG_LEN {
+        fail Error.InvalidCiphertext
+    }
+    for entry in ring.keys {
+        if entry.id != id {
+            continue
+        }
+        let aad: [u8] = []
+        let plain = try {
+            gantry.native.Native.aes256gcm_open(
+                entry.raw,
+                sealed[0..AEAD_NONCE_LEN],
+                aad,
+                sealed[AEAD_NONCE_LEN..sealed.len()],
+            )?
+        } catch {
+            _ => fail Error.DecryptFailed,
+        }
+        let text = try {
+            std.text.from_utf8(plain)?
+        } catch {
+            Malformed { .. } => fail Error.DecryptFailed,
+        }
+        return SecretString.of(text)
+    }
+    fail Error.UnknownKey { id }
+}

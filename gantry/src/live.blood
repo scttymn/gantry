@@ -1,0 +1,201 @@
+namespace gantry.live
+
+priv const PURPOSE: str = "stream"
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    NotSigned
+    HubClosed
+}
+
+priv struct Subscriber {
+    id: u64
+    streams: Vec<str>
+    queue: Vec<str>
+    max_buffer: u64
+}
+
+pub struct Hub {
+    pub path: str = "/live"
+    pub buffer: u64 = 64u64
+    priv signer: gantry.sign.Signer
+    priv next_id: u64
+    priv closed: bool
+    priv subs: Vec<Subscriber>
+}
+
+pub fn Hub.new(signer: gantry.sign.Signer, path: str = "/live", buffer: u64 = 64u64) -> Hub {
+    Hub {
+        path: if path.is_empty() { "/live" } else { path.clone() },
+        buffer: if buffer == 0u64 { 64u64 } else { buffer },
+        signer: signer.clone(),
+        next_id: 1u64,
+        closed: false,
+        subs: [],
+    }
+}
+
+pub fn Hub.url(h: Hub, streams: [str]) -> str needs { gantry.native.Native } {
+    let list: Vec<str> = []
+    for s in streams {
+        list.push(s.clone())
+    }
+    let json = std.json.encode<Vec<str>>(list)
+    let signed = h.signer.sign(PURPOSE, json)
+    "${h.path}?s=$signed"
+}
+
+pub fn Hub.source(h: Hub, streams: [str]) -> html.Html needs { gantry.native.Native } {
+    let src = h.url(streams)
+    html.build { mut b =>
+        b.element("turbo-stream-source", [("src", src.clone())], "")
+    }
+}
+
+pub fn Hub.verify_streams(h: Hub, signed_param: str) -> Vec<str> needs { gantry.native.Native } fails { Error } {
+    let .Some(payload) = h.signer.verify(PURPOSE, signed_param) else {
+        fail Error.NotSigned
+    }
+    let names = try {
+        std.json.decode<Vec<str>>(payload)?
+    } catch {
+        std.json.Bad { .. } => fail Error.NotSigned,
+    }
+    if names.is_empty() {
+        fail Error.NotSigned
+    }
+    names
+}
+
+pub fn Hub.subscribe(mut h: Hub, signed_param: str) -> u64 needs { gantry.native.Native } fails { Error } {
+    if h.closed {
+        fail Error.HubClosed
+    }
+    let streams = h.verify_streams(signed_param)?
+    let id = h.next_id
+    h.next_id += 1
+    h.subs.push(Subscriber {
+        id,
+        streams: move streams,
+        queue: [],
+        max_buffer: h.buffer,
+    })
+    id
+}
+
+pub fn Hub.unsubscribe(mut h: Hub, sub_id: u64) {
+    h.subs.retain { s => s.id != sub_id }
+}
+
+pub fn Hub.subscriber_count(h: Hub) -> u64 {
+    h.subs.len()
+}
+
+pub fn Hub.close(mut h: Hub) {
+    h.closed = true
+    h.subs.clear()
+}
+
+pub fn format_sse_data(payload: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for line in payload.lines() {
+        b.push_str("data: $line\n")
+    }
+    b.push_byte('\n')
+    b.to_str() ?? ""
+}
+
+pub fn Hub.broadcast(mut h: Hub, stream: str, actions: [gantry.turbo.Action]) -> u64 {
+    if h.closed || actions.is_empty() {
+        return 0u64
+    }
+    let raw_html = gantry.turbo.stream_html(actions).into_str()
+    let frame = format_sse_data(raw_html)
+    let delivered: u64 = 0u64
+    let drop_ids: Vec<u64> = []
+    for sub in mut h.subs {
+        if !sub.streams.contains(stream) {
+            continue
+        }
+        if sub.queue.len() >= sub.max_buffer {
+            drop_ids.push(sub.id)
+        } else {
+            sub.queue.push(frame.clone())
+            delivered += 1
+        }
+    }
+    for id in drop_ids {
+        h.unsubscribe(id)
+    }
+    delivered
+}
+
+pub fn Hub.refresh(mut h: Hub, stream: str, request_id: str = "") -> u64 {
+    h.broadcast(stream, [gantry.turbo.refresh(request_id)])
+}
+
+pub fn Hub.drain(mut h: Hub, sub_id: u64) -> Vec<str> {
+    for sub in mut h.subs {
+        if sub.id == sub_id {
+            return std.mem.take(mut sub.queue)
+        }
+    }
+    []
+}
+
+pub fn Hub.subscribe_conn(
+    h: Hub,
+    conn: http.ConnId,
+    signed_param: str,
+) -> Vec<str> needs { http.SseHub, gantry.native.Native } fails { Error } {
+    let streams = h.verify_streams(signed_param)?
+    for name in streams {
+        let _ = http.SseHub.subscribe(conn, name)
+    }
+    streams
+}
+
+pub fn Hub.unsubscribe_conn(_h: Hub, conn: http.ConnId) needs { http.SseHub } {
+    http.SseHub.unsubscribe_all(conn)
+}
+
+pub fn Hub.publish(
+    _h: Hub,
+    stream: str,
+    actions: [gantry.turbo.Action],
+) -> u64 needs { http.SseHub } {
+    if actions.is_empty() {
+        return 0u64
+    }
+    let raw_html = gantry.turbo.stream_html(actions).into_str()
+    http.SseHub.publish(stream, http.SseFrame.data(move raw_html))
+}
+
+pub fn Hub.publish_refresh(h: Hub, stream: str, request_id: str = "") -> u64 needs { http.SseHub } {
+    h.publish(stream, [gantry.turbo.refresh(request_id)])
+}
+
+pub fn Hub.open_stream(
+    h: Hub,
+    conn: http.ConnId,
+    req: http.Request,
+    heartbeat_ms: u64 = 25_000u64,
+) -> http.Outcome needs { http.SseHub, gantry.native.Native } {
+    let raw_query = std.text.from_utf8_slice(req.query()) ?? ""
+    let q = gantry.web.parse_urlencoded(raw_query)
+    let signed = q.lookup("s") ?? ""
+    let ok = try {
+        let _ = h.subscribe_conn(conn, signed)?
+        true
+    } catch {
+        _ => false,
+    }
+    if !ok {
+        return http.Outcome.Reply(http.Response.text(403u16, "Forbidden"))
+    }
+    http.Outcome.Sse {
+        head: http.ResponseHead.sse(),
+        config: http.SseConfig { heartbeat_ms },
+        flight: http.FlightId.new(1u64),
+    }
+}

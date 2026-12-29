@@ -1,0 +1,743 @@
+#define _GNU_SOURCE
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+#include <pthread.h>
+
+#include <sodium.h>
+#include <openssl/evp.h>
+#include <crypt.h>
+#include <webp/encode.h>
+#include <avif/avif.h>
+#include <curl/curl.h>
+
+static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
+static int g_init_ok = 0;
+
+static void do_init(void) {
+    if (sodium_init() < 0) {
+        g_init_ok = 0;
+        return;
+    }
+    if (curl_global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) {
+        g_init_ok = 0;
+        return;
+    }
+    g_init_ok = 1;
+}
+
+static int ensure_init(void) {
+    pthread_once(&g_init_once, do_init);
+    return g_init_ok;
+}
+
+static const uint8_t EMPTY_BYTE = 0;
+
+/* -------------------------------------------------------------------------- */
+/* Audited Crypto (libsodium + OpenSSL libcrypto + libxcrypt)                 */
+/* -------------------------------------------------------------------------- */
+
+int32_t gantry_native_sha256(
+    const uint8_t *data, size_t data_len,
+    uint8_t *out, size_t out_len
+) {
+    if (!ensure_init() || !out || out_len < crypto_hash_sha256_BYTES) {
+        return -1;
+    }
+    const uint8_t *src = (data && data_len > 0) ? data : &EMPTY_BYTE;
+    if (crypto_hash_sha256(out, src, (unsigned long long)data_len) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+int32_t gantry_native_hmac_sha256(
+    const uint8_t *key, size_t key_len,
+    const uint8_t *data, size_t data_len,
+    uint8_t *out, size_t out_len
+) {
+    if (!ensure_init() || !out || out_len < crypto_auth_hmacsha256_BYTES) {
+        return -1;
+    }
+    const uint8_t *k = (key && key_len > 0) ? key : &EMPTY_BYTE;
+    const uint8_t *d = (data && data_len > 0) ? data : &EMPTY_BYTE;
+    crypto_auth_hmacsha256_state st;
+    crypto_auth_hmacsha256_init(&st, k, key_len);
+    crypto_auth_hmacsha256_update(&st, d, (unsigned long long)data_len);
+    crypto_auth_hmacsha256_final(&st, out);
+    sodium_memzero(&st, sizeof(st));
+    return 0;
+}
+
+int32_t gantry_native_ct_eq(
+    const uint8_t *a, size_t a_len,
+    const uint8_t *b, size_t b_len
+) {
+    if (!ensure_init()) {
+        return 0;
+    }
+    if (a_len != b_len) {
+        return 0;
+    }
+    if (a_len == 0) {
+        return 1;
+    }
+    if (!a || !b) {
+        return 0;
+    }
+    return sodium_memcmp(a, b, a_len) == 0 ? 1 : 0;
+}
+
+int32_t gantry_native_random_bytes(uint8_t *out, size_t out_len) {
+    if (!ensure_init()) {
+        return -1;
+    }
+    if (out_len == 0) {
+        return 0;
+    }
+    if (!out) {
+        return -1;
+    }
+    randombytes_buf(out, out_len);
+    return 0;
+}
+
+int32_t gantry_native_argon2id(
+    const uint8_t *pw, size_t pw_len,
+    const uint8_t *salt, size_t salt_len,
+    uint32_t mem_kib, uint32_t ops,
+    uint8_t *out, size_t out_len
+) {
+    if (!ensure_init() || !salt || !out) {
+        return -1;
+    }
+    if (salt_len != crypto_pwhash_argon2id_SALTBYTES) {
+        return -1;
+    }
+    if (out_len < crypto_pwhash_argon2id_BYTES_MIN || out_len > 1024) {
+        return -1;
+    }
+    if (ops < crypto_pwhash_argon2id_OPSLIMIT_MIN) {
+        return -1;
+    }
+    size_t memlimit = (size_t)mem_kib * 1024ULL;
+    if (memlimit < crypto_pwhash_argon2id_MEMLIMIT_MIN) {
+        return -1;
+    }
+    const char *p = (pw && pw_len > 0) ? (const char *)pw : (const char *)&EMPTY_BYTE;
+    if (crypto_pwhash(
+            out,
+            (unsigned long long)out_len,
+            p,
+            (unsigned long long)pw_len,
+            salt,
+            (unsigned long long)ops,
+            memlimit,
+            crypto_pwhash_ALG_ARGON2ID13) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+int32_t gantry_native_bcrypt_verify(
+    const uint8_t *pw, size_t pw_len,
+    const uint8_t *stored, size_t stored_len
+) {
+    if (!ensure_init() || !stored) {
+        return 0;
+    }
+    if (stored_len < 59 || stored_len >= 128) {
+        return 0;
+    }
+    if (stored[0] != '$' || stored[1] != '2' ||
+        (stored[2] != 'a' && stored[2] != 'b' && stored[2] != 'y') ||
+        stored[3] != '$') {
+        return 0;
+    }
+    /* Reject embedded NULs in password or stored hash */
+    for (size_t i = 0; i < pw_len; i++) {
+        if (pw[i] == 0) {
+            return 0;
+        }
+    }
+    for (size_t i = 0; i < stored_len; i++) {
+        if (stored[i] == 0) {
+            return 0;
+        }
+    }
+    /* bcrypt uses at most 72 bytes of password */
+    char pw_buf[80];
+    size_t copy_len = pw_len < 72 ? pw_len : 72;
+    if (copy_len > 0 && pw) {
+        memcpy(pw_buf, pw, copy_len);
+    }
+    pw_buf[copy_len] = '\0';
+
+    char hash_buf[128];
+    memcpy(hash_buf, stored, stored_len);
+    hash_buf[stored_len] = '\0';
+
+    struct crypt_data cdata;
+    memset(&cdata, 0, sizeof(cdata));
+    int32_t ok = 0;
+    char *computed = crypt_r(pw_buf, hash_buf, &cdata);
+    if (computed && computed[0] != '*') {
+        size_t comp_len = strlen(computed);
+        if (comp_len == stored_len &&
+            sodium_memcmp(computed, hash_buf, stored_len) == 0) {
+            ok = 1;
+        }
+    }
+    sodium_memzero(pw_buf, sizeof(pw_buf));
+    sodium_memzero(hash_buf, sizeof(hash_buf));
+    sodium_memzero(&cdata, sizeof(cdata));
+    return ok;
+}
+
+int32_t gantry_native_aes256gcm_seal(
+    const uint8_t *key, size_t key_len,
+    const uint8_t *nonce, size_t nonce_len,
+    const uint8_t *aad, size_t aad_len,
+    const uint8_t *plain, size_t plain_len,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len
+) {
+    if (!ensure_init() || !key || !nonce || !out || !out_len) {
+        return -1;
+    }
+    if (key_len != 32 || nonce_len != 12) {
+        return -1;
+    }
+    if (out_cap < plain_len + 16) {
+        return -1;
+    }
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    if (!ctx) {
+        return -1;
+    }
+    int ok = 0;
+    int len = 0;
+    size_t total = 0;
+    if (EVP_EncryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, NULL, NULL) == 1 &&
+        EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, NULL) == 1 &&
+        EVP_EncryptInit_ex(ctx, NULL, NULL, key, nonce) == 1) {
+        ok = 1;
+        if (aad && aad_len > 0) {
+            if (EVP_EncryptUpdate(ctx, NULL, &len, aad, (int)aad_len) != 1) {
+                ok = 0;
+            }
+        }
+        if (ok && plain && plain_len > 0) {
+            if (EVP_EncryptUpdate(ctx, out, &len, plain, (int)plain_len) != 1) {
+                ok = 0;
+            } else {
+                total += (size_t)len;
+            }
+        }
+        if (ok) {
+            if (EVP_EncryptFinal_ex(ctx, out + total, &len) != 1) {
+                ok = 0;
+            } else {
+                total += (size_t)len;
+            }
+        }
+        if (ok) {
+            if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, 16, out + total) != 1) {
+                ok = 0;
+            } else {
+                total += 16;
+            }
+        }
+    }
+    EVP_CIPHER_CTX_free(ctx);
+    if (!ok) {
+        sodium_memzero(out, out_cap);
+        *out_len = 0;
+        return -1;
+    }
+    *out_len = (uint64_t)total;
+    return 0;
+}
+
+int32_t gantry_native_aes256gcm_open(
+    const uint8_t *key, size_t key_len,
+    const uint8_t *nonce, size_t nonce_len,
+    const uint8_t *aad, size_t aad_len,
+    const uint8_t *sealed, size_t sealed_len,
+    uint8_t *out, size_t out_cap,
+    uint64_t *out_len
+) {
+    if (!ensure_init() || !key || !nonce || !sealed || !out_len) {
+        return -1;
+    }
+    if (key_len != 32 || nonce_len != 12 || sealed_len < 16) {
+        return -1;
+    }
+    size_t ct_len = sealed_len - 16;
+    if (out_cap < ct_len) {
+        return -1;
+    }
+    if (ct_len > 0 && !out) {
+        return -1;
+    }
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    if (!ctx) {
+        return -1;
+    }
+    int ok = 0;
+    int len = 0;
+    size_t total = 0;
+    uint8_t *dst = (out && out_cap > 0) ? out : (uint8_t *)&EMPTY_BYTE;
+    if (EVP_DecryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, NULL, NULL) == 1 &&
+        EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, NULL) == 1 &&
+        EVP_DecryptInit_ex(ctx, NULL, NULL, key, nonce) == 1) {
+        ok = 1;
+        if (aad && aad_len > 0) {
+            if (EVP_DecryptUpdate(ctx, NULL, &len, aad, (int)aad_len) != 1) {
+                ok = 0;
+            }
+        }
+        if (ok && ct_len > 0) {
+            if (EVP_DecryptUpdate(ctx, dst, &len, sealed, (int)ct_len) != 1) {
+                ok = 0;
+            } else {
+                total += (size_t)len;
+            }
+        }
+        if (ok) {
+            uint8_t tag[16];
+            memcpy(tag, sealed + ct_len, 16);
+            if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, 16, tag) != 1 ||
+                EVP_DecryptFinal_ex(ctx, dst + total, &len) <= 0) {
+                ok = 0;
+            } else {
+                total += (size_t)len;
+            }
+            sodium_memzero(tag, sizeof(tag));
+        }
+    }
+    EVP_CIPHER_CTX_free(ctx);
+    if (!ok) {
+        if (out && out_cap > 0) {
+            sodium_memzero(out, out_cap);
+        }
+        *out_len = 0;
+        return -1;
+    }
+    *out_len = (uint64_t)total;
+    return 0;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Lossy WebP & AVIF Image Codecs (libwebp + libavif)                         */
+/* -------------------------------------------------------------------------- */
+
+enum {
+    GANTRY_BUF_WEBP = 1,
+    GANTRY_BUF_AVIF = 2
+};
+
+typedef struct {
+    int kind;
+    uint8_t *data;
+    size_t len;
+    avifRWData avif_raw;
+} GantryBuf;
+
+uint64_t gantry_native_webp_encode_rgba(
+    const uint8_t *rgba, size_t rgba_len,
+    uint32_t w, uint32_t h,
+    uint32_t quality,
+    uint64_t *out_len
+) {
+    if (!rgba || !out_len || w == 0 || h == 0) {
+        return 0;
+    }
+    if ((uint64_t)w * (uint64_t)h * 4ULL != (uint64_t)rgba_len) {
+        return 0;
+    }
+    float q = (quality < 1) ? 1.0f : (quality > 100 ? 100.0f : (float)quality);
+    uint8_t *encoded = NULL;
+    size_t sz = WebPEncodeRGBA(rgba, (int)w, (int)h, (int)(w * 4U), q, &encoded);
+    if (sz == 0 || !encoded) {
+        if (encoded) {
+            WebPFree(encoded);
+        }
+        return 0;
+    }
+    GantryBuf *buf = (GantryBuf *)calloc(1, sizeof(GantryBuf));
+    if (!buf) {
+        WebPFree(encoded);
+        return 0;
+    }
+    buf->kind = GANTRY_BUF_WEBP;
+    buf->data = encoded;
+    buf->len = sz;
+    *out_len = (uint64_t)sz;
+    return (uint64_t)(uintptr_t)buf;
+}
+
+uint64_t gantry_native_avif_encode_rgba(
+    const uint8_t *rgba, size_t rgba_len,
+    uint32_t w, uint32_t h,
+    uint32_t quality, uint32_t speed,
+    uint64_t *out_len
+) {
+    if (!rgba || !out_len || w == 0 || h == 0) {
+        return 0;
+    }
+    if ((uint64_t)w * (uint64_t)h * 4ULL != (uint64_t)rgba_len) {
+        return 0;
+    }
+    avifImage *image = avifImageCreate(w, h, 8, AVIF_PIXEL_FORMAT_YUV420);
+    if (!image) {
+        return 0;
+    }
+    image->colorPrimaries = AVIF_COLOR_PRIMARIES_BT709;
+    image->transferCharacteristics = AVIF_TRANSFER_CHARACTERISTICS_SRGB;
+    image->matrixCoefficients = AVIF_MATRIX_COEFFICIENTS_BT601;
+
+    avifRGBImage rgb;
+    avifRGBImageSetDefaults(&rgb, image);
+    rgb.format = AVIF_RGB_FORMAT_RGBA;
+    rgb.depth = 8;
+    rgb.pixels = (uint8_t *)rgba;
+    rgb.rowBytes = w * 4U;
+
+    if (avifImageRGBToYUV(image, &rgb) != AVIF_RESULT_OK) {
+        avifImageDestroy(image);
+        return 0;
+    }
+
+    avifEncoder *encoder = avifEncoderCreate();
+    if (!encoder) {
+        avifImageDestroy(image);
+        return 0;
+    }
+    int q = (quality < 1) ? 1 : (quality > 100 ? 100 : (int)quality);
+    int sp = (speed > 10) ? 10 : (int)speed;
+    encoder->quality = q;
+    encoder->qualityAlpha = q;
+    encoder->speed = sp;
+    encoder->maxThreads = 2;
+
+    avifRWData raw = AVIF_DATA_EMPTY;
+    avifResult res = avifEncoderWrite(encoder, image, &raw);
+    avifEncoderDestroy(encoder);
+    avifImageDestroy(image);
+    if (res != AVIF_RESULT_OK || raw.size == 0 || !raw.data) {
+        avifRWDataFree(&raw);
+        return 0;
+    }
+
+    GantryBuf *buf = (GantryBuf *)calloc(1, sizeof(GantryBuf));
+    if (!buf) {
+        avifRWDataFree(&raw);
+        return 0;
+    }
+    buf->kind = GANTRY_BUF_AVIF;
+    buf->data = raw.data;
+    buf->len = raw.size;
+    buf->avif_raw = raw;
+    *out_len = (uint64_t)raw.size;
+    return (uint64_t)(uintptr_t)buf;
+}
+
+int32_t gantry_native_buf_copy_and_free(
+    uint64_t handle,
+    uint8_t *dst, size_t dst_len
+) {
+    if (handle == 0) {
+        return -1;
+    }
+    GantryBuf *buf = (GantryBuf *)(uintptr_t)handle;
+    int32_t rc = 0;
+    if (!dst || dst_len < buf->len) {
+        rc = -1;
+    } else if (buf->len > 0) {
+        memcpy(dst, buf->data, buf->len);
+    }
+    if (buf->kind == GANTRY_BUF_WEBP) {
+        WebPFree(buf->data);
+    } else if (buf->kind == GANTRY_BUF_AVIF) {
+        avifRWDataFree(&buf->avif_raw);
+    }
+    free(buf);
+    return rc;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Audited Outbound HTTP/HTTPS Client (libcurl + OpenSSL + system CAs)        */
+/* -------------------------------------------------------------------------- */
+
+typedef struct {
+    uint8_t *data;
+    size_t len;
+    size_t cap;
+    size_t max_bytes;
+    int overflow;
+} DynBuf;
+
+static int dynbuf_append(DynBuf *b, const uint8_t *src, size_t n) {
+    if (n == 0) {
+        return 1;
+    }
+    if (b->max_bytes > 0 && b->len + n > b->max_bytes) {
+        b->overflow = 1;
+        return 0;
+    }
+    if (b->len + n > b->cap) {
+        size_t next = b->cap ? b->cap * 2 : 4096;
+        while (next < b->len + n) {
+            next *= 2;
+        }
+        uint8_t *grown = (uint8_t *)realloc(b->data, next);
+        if (!grown) {
+            return 0;
+        }
+        b->data = grown;
+        b->cap = next;
+    }
+    memcpy(b->data + b->len, src, n);
+    b->len += n;
+    return 1;
+}
+
+static size_t curl_write_body(char *ptr, size_t size, size_t nmemb, void *userdata) {
+    DynBuf *b = (DynBuf *)userdata;
+    size_t n = size * nmemb;
+    if (!dynbuf_append(b, (const uint8_t *)ptr, n)) {
+        return 0;
+    }
+    return n;
+}
+
+static size_t curl_write_header(char *ptr, size_t size, size_t nmemb, void *userdata) {
+    DynBuf *b = (DynBuf *)userdata;
+    size_t n = size * nmemb;
+    /* Reset header buffer on a new HTTP/ status line (e.g. after 100 Continue) */
+    if (n >= 5 && memcmp(ptr, "HTTP/", 5) == 0) {
+        b->len = 0;
+        return n;
+    }
+    const char *colon = (const char *)memchr(ptr, ':', n);
+    if (!colon) {
+        return n;
+    }
+    size_t name_len = (size_t)(colon - ptr);
+    const char *val = colon + 1;
+    size_t val_len = n - name_len - 1;
+    while (val_len > 0 && (*val == ' ' || *val == '\t')) {
+        val++;
+        val_len--;
+    }
+    while (val_len > 0 && (val[val_len - 1] == '\r' || val[val_len - 1] == '\n' || val[val_len - 1] == ' ' || val[val_len - 1] == '\t')) {
+        val_len--;
+    }
+    uint8_t nul = 0;
+    if (!dynbuf_append(b, (const uint8_t *)ptr, name_len) ||
+        !dynbuf_append(b, &nul, 1) ||
+        !dynbuf_append(b, (const uint8_t *)val, val_len) ||
+        !dynbuf_append(b, &nul, 1)) {
+        return 0;
+    }
+    return n;
+}
+
+typedef struct {
+    DynBuf hdrs;
+    DynBuf body;
+} GantryCurlResp;
+
+/* Error codes returned in *out_err_code:
+ * 0 = OK
+ * 1 = InvalidUrl
+ * 2 = Dns
+ * 3 = Connect
+ * 4 = Tls
+ * 5 = Timeout
+ * 6 = BodyTooLarge
+ * 7 = Transport
+ */
+uint64_t gantry_native_curl_request(
+    const uint8_t *method, size_t method_len,
+    const uint8_t *url, size_t url_len,
+    const uint8_t *packed_hdrs, size_t packed_hdrs_len,
+    const uint8_t *body, size_t body_len,
+    uint64_t connect_ms,
+    uint64_t total_ms,
+    uint64_t max_bytes,
+    uint32_t *out_status,
+    uint64_t *out_hdr_len,
+    uint64_t *out_body_len,
+    int32_t *out_err_code
+) {
+    if (out_status) *out_status = 0;
+    if (out_hdr_len) *out_hdr_len = 0;
+    if (out_body_len) *out_body_len = 0;
+    if (out_err_code) *out_err_code = 7;
+
+    if (!ensure_init() || !url || url_len == 0 || !method || method_len == 0) {
+        if (out_err_code) *out_err_code = 1;
+        return 0;
+    }
+
+    char *url_c = (char *)malloc(url_len + 1);
+    char *method_c = (char *)malloc(method_len + 1);
+    if (!url_c || !method_c) {
+        free(url_c);
+        free(method_c);
+        return 0;
+    }
+    memcpy(url_c, url, url_len);
+    url_c[url_len] = '\0';
+    memcpy(method_c, method, method_len);
+    method_c[method_len] = '\0';
+
+    CURL *curl = curl_easy_init();
+    if (!curl) {
+        free(url_c);
+        free(method_c);
+        return 0;
+    }
+
+    GantryCurlResp *resp = (GantryCurlResp *)calloc(1, sizeof(GantryCurlResp));
+    if (!resp) {
+        curl_easy_cleanup(curl);
+        free(url_c);
+        free(method_c);
+        return 0;
+    }
+    resp->hdrs.max_bytes = 262144;
+    resp->body.max_bytes = (size_t)max_bytes;
+
+    struct curl_slist *hdr_list = NULL;
+    if (packed_hdrs && packed_hdrs_len > 0) {
+        size_t pos = 0;
+        while (pos < packed_hdrs_len) {
+            const uint8_t *end = (const uint8_t *)memchr(packed_hdrs + pos, 0, packed_hdrs_len - pos);
+            size_t seg_len = end ? (size_t)(end - (packed_hdrs + pos)) : (packed_hdrs_len - pos);
+            if (seg_len > 0) {
+                char *line = (char *)malloc(seg_len + 1);
+                if (line) {
+                    memcpy(line, packed_hdrs + pos, seg_len);
+                    line[seg_len] = '\0';
+                    hdr_list = curl_slist_append(hdr_list, line);
+                    free(line);
+                }
+            }
+            pos += seg_len + 1;
+        }
+    }
+
+    curl_easy_setopt(curl, CURLOPT_URL, url_c);
+    curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method_c);
+    if (strcmp(method_c, "HEAD") == 0) {
+        curl_easy_setopt(curl, CURLOPT_NOBODY, 1L);
+    }
+    if (hdr_list) {
+        curl_easy_setopt(curl, CURLOPT_HTTPHEADER, hdr_list);
+    }
+    if (body && body_len > 0) {
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, (const char *)body);
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)body_len);
+    }
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "http,https");
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
+    if (connect_ms > 0) {
+        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, (long)connect_ms);
+    }
+    if (total_ms > 0) {
+        curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, (long)total_ms);
+    }
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_body);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &resp->body);
+    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, curl_write_header);
+    curl_easy_setopt(curl, CURLOPT_HEADERDATA, &resp->hdrs);
+
+    CURLcode code = curl_easy_perform(curl);
+    long status = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+
+    curl_slist_free_all(hdr_list);
+    curl_easy_cleanup(curl);
+    free(url_c);
+    free(method_c);
+
+    if (code != CURLE_OK) {
+        int32_t mapped = 7;
+        if (resp->body.overflow) {
+            mapped = 6;
+        } else {
+            switch (code) {
+                case CURLE_URL_MALFORMAT:
+                case CURLE_UNSUPPORTED_PROTOCOL:
+                    mapped = 1;
+                    break;
+                case CURLE_COULDNT_RESOLVE_HOST:
+                case CURLE_COULDNT_RESOLVE_PROXY:
+                    mapped = 2;
+                    break;
+                case CURLE_COULDNT_CONNECT:
+                    mapped = 3;
+                    break;
+                case CURLE_SSL_CONNECT_ERROR:
+                case CURLE_PEER_FAILED_VERIFICATION:
+                case CURLE_SSL_CERTPROBLEM:
+                case CURLE_SSL_CIPHER:
+                case CURLE_SSL_CACERT_BADFILE:
+                case CURLE_SSL_ISSUER_ERROR:
+                    mapped = 4;
+                    break;
+                case CURLE_OPERATION_TIMEDOUT:
+                    mapped = 5;
+                    break;
+                default:
+                    mapped = 7;
+                    break;
+            }
+        }
+        if (out_err_code) *out_err_code = mapped;
+        free(resp->hdrs.data);
+        free(resp->body.data);
+        free(resp);
+        return 0;
+    }
+
+    if (out_status) *out_status = (uint32_t)status;
+    if (out_hdr_len) *out_hdr_len = (uint64_t)resp->hdrs.len;
+    if (out_body_len) *out_body_len = (uint64_t)resp->body.len;
+    if (out_err_code) *out_err_code = 0;
+    return (uint64_t)(uintptr_t)resp;
+}
+
+int32_t gantry_native_curl_copy_and_free(
+    uint64_t handle,
+    uint8_t *hdr_dst, size_t hdr_len,
+    uint8_t *body_dst, size_t body_len
+) {
+    if (handle == 0) {
+        return -1;
+    }
+    GantryCurlResp *resp = (GantryCurlResp *)(uintptr_t)handle;
+    int32_t rc = 0;
+    if (hdr_len < resp->hdrs.len || body_len < resp->body.len) {
+        rc = -1;
+    } else {
+        if (resp->hdrs.len > 0 && hdr_dst) {
+            memcpy(hdr_dst, resp->hdrs.data, resp->hdrs.len);
+        }
+        if (resp->body.len > 0 && body_dst) {
+            memcpy(body_dst, resp->body.data, resp->body.len);
+        }
+    }
+    free(resp->hdrs.data);
+    free(resp->body.data);
+    free(resp);
+    return rc;
+}

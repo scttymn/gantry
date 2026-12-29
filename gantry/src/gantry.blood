@@ -1,0 +1,9 @@
+namespace gantry
+
+pub fn version() -> str {
+    "0.1.0-blood"
+}
+
+test "version returns semver" {
+    assert version() == "0.1.0-blood"
+}

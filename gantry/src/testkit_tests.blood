@@ -1,0 +1,92 @@
+namespace gantry.testkit
+
+test "test_migrations verifies up, down, and re-up cleanly" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let migs = [
+            gantry.db.MigrationSource {
+                name: "00001_posts.sql",
+                sql: "-- migrate:up\nCREATE TABLE posts (id INTEGER PRIMARY KEY);\n-- migrate:down\nDROP TABLE posts;\n",
+            },
+            gantry.db.MigrationSource {
+                name: "00002_tags.sql",
+                sql: "-- migrate:up\nCREATE TABLE tags (id INTEGER PRIMARY KEY);\n-- migrate:down\nDROP TABLE tags;\n",
+            },
+        ]
+        test_migrations(migs)?
+    }
+}
+
+test "parse_features_yaml, verify_features, and crawl detect coverage, cache, roles, and broken links" {
+    provide { std.sys.Clock.Test, gantry.native.Live } {
+        let yaml_src = """
+features:
+  - name: home
+    routes: [GET /]
+    role: public
+    cacheable: true
+    visit:
+      - path: /
+        selector: h1
+  - name: admin
+    routes: [/admin/]
+    role: signed-in
+    visit:
+      - path: /admin/dashboard
+        selector: div#panel
+"""
+        let features = parse_features_yaml(yaml_src)?
+        assert features.len() == 2
+        assert features[0].cacheable
+        assert features[1].role == Role.SignedIn
+
+        let rt = gantry.web.Router.new()
+        rt.cached_get("/", 1u32)
+        rt.get("/admin/dashboard", 2u32)
+        let cache = gantry.web.PageCache.new()
+
+        let report = verify_features(rt.routes(), features) { role, path, inm =>
+            let hdrs: Vec<(str, str)> = []
+            if role is .SignedIn {
+                hdrs.push(("Cookie", "session=ok"))
+            }
+            if inm is .Some(etag) {
+                hdrs.push(("If-None-Match", etag.clone()))
+            }
+            let req = try {
+                gantry.web.test_request("GET", path, hdrs)?
+            } catch {
+                _ => return http.Response.status(500u16),
+            }
+            rt.dispatch(move req, "127.0.0.1", .Some(1), mut cache) { id, mut ctx =>
+                match id {
+                    1u32 => .Ok(ctx.html(200u16, html.build { mut b =>
+                        b.element("h1", [], "Home")
+                        b.element("a", [("href", "/missing")], "Broken")
+                    }))
+                    2u32 => {
+                        if ctx.cookie("session").is_none() {
+                            .Err(gantry.web.Error.Unauthorized)
+                        } else {
+                            .Ok(ctx.html(200u16, html.build { mut b => b.element("div", [("id", "panel")], "Admin") }))
+                        }
+                    }
+                    _ => .Err(gantry.web.Error.NotFound),
+                }
+            }
+        }
+        assert report.passed
+        assert report.unmapped_routes.is_empty()
+
+        let broken = crawl(["/"]) { path =>
+            if path == "/" {
+                http.Response.text(200u16, "<a href=\"/ok\">ok</a><a href=\"/missing\">bad</a>").with_content_type("text/html")
+            } else if path == "/ok" {
+                http.Response.text(200u16, "<h1>OK</h1>").with_content_type("text/html")
+            } else {
+                http.Response.text(404u16, "Not Found")
+            }
+        }
+        assert broken.len() == 1
+        assert broken[0].target == "/missing" && broken[0].status == 404u16
+    }
+}

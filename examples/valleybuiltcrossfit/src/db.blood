@@ -1,0 +1,469 @@
+namespace valleybuiltcrossfit
+
+pub fn app_migrations() -> Vec<gantry.db.MigrationSource> {
+    [
+        gantry.db.MigrationSource {
+            name: "00001_create_valleybuilt_schema.sql",
+            sql: """
+-- migrate:up
+CREATE TABLE IF NOT EXISTS sites (
+    id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+    announcement TEXT NOT NULL DEFAULT '',
+    announcement_url TEXT NOT NULL DEFAULT '',
+    announcement_visible INTEGER NOT NULL DEFAULT 0,
+    phone TEXT NOT NULL DEFAULT '',
+    email TEXT NOT NULL DEFAULT '',
+    instagram_url TEXT NOT NULL DEFAULT '',
+    facebook_url TEXT NOT NULL DEFAULT '',
+    google_review_url TEXT NOT NULL DEFAULT '',
+    address_line1 TEXT NOT NULL DEFAULT '',
+    address_line2 TEXT NOT NULL DEFAULT '',
+    city_state_zip TEXT NOT NULL DEFAULT '',
+    opening_note TEXT NOT NULL DEFAULT '',
+    hero_eyebrow TEXT NOT NULL DEFAULT '',
+    hero_title TEXT NOT NULL DEFAULT '',
+    hero_title_accent TEXT NOT NULL DEFAULT '',
+    hero_body TEXT NOT NULL DEFAULT '',
+    hero_tags TEXT NOT NULL DEFAULT '',
+    hero_photo_alt TEXT NOT NULL DEFAULT '',
+    services_intro TEXT NOT NULL DEFAULT '',
+    steps_eyebrow TEXT NOT NULL DEFAULT '',
+    steps_title TEXT NOT NULL DEFAULT '',
+    schedule_intro TEXT NOT NULL DEFAULT '',
+    dropin_title TEXT NOT NULL DEFAULT '',
+    dropin_body TEXT NOT NULL DEFAULT '',
+    dropin_why_title TEXT NOT NULL DEFAULT '',
+    dropin_why_body TEXT NOT NULL DEFAULT '',
+    dropin_price TEXT NOT NULL DEFAULT '',
+    dropin_price_note TEXT NOT NULL DEFAULT '',
+    dropin_url TEXT NOT NULL DEFAULT '',
+    membership_title TEXT NOT NULL DEFAULT '',
+    membership_body TEXT NOT NULL DEFAULT '',
+    membership_rate_note TEXT NOT NULL DEFAULT '',
+    price_range TEXT NOT NULL DEFAULT '',
+    faq_intro TEXT NOT NULL DEFAULT '',
+    visit_title TEXT NOT NULL DEFAULT '',
+    visit_script TEXT NOT NULL DEFAULT '',
+    areas_served TEXT NOT NULL DEFAULT '',
+    google_maps_url TEXT NOT NULL DEFAULT '',
+    opening_hours TEXT NOT NULL DEFAULT '',
+    pushpress_subdomain TEXT NOT NULL DEFAULT '',
+    uncapped_class_types TEXT NOT NULL DEFAULT '',
+    chat_location_id TEXT NOT NULL DEFAULT '',
+    class_capacity INTEGER,
+    image_quality INTEGER NOT NULL DEFAULT 80,
+    theme_background TEXT NOT NULL DEFAULT '',
+    theme_text TEXT NOT NULL DEFAULT '',
+    theme_accent TEXT NOT NULL DEFAULT '',
+    theme_danger TEXT NOT NULL DEFAULT '',
+    theme_photo_style TEXT NOT NULL DEFAULT '',
+    theme_border_width INTEGER,
+    intro_booking_id TEXT NOT NULL DEFAULT '',
+    intro_booking_body TEXT NOT NULL DEFAULT '',
+    trial_booking_id TEXT NOT NULL DEFAULT '',
+    trial_booking_body TEXT NOT NULL DEFAULT '',
+    pause_form_id TEXT NOT NULL DEFAULT '',
+    cancel_form_id TEXT NOT NULL DEFAULT '',
+    contact_form_id TEXT NOT NULL DEFAULT '',
+    membership_form_id TEXT NOT NULL DEFAULT '',
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pillars (
+    id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL DEFAULT '',
+    position INTEGER,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS services (
+    id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+    key TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL DEFAULT '',
+    blurb TEXT NOT NULL DEFAULT '',
+    what_title TEXT NOT NULL DEFAULT '',
+    what TEXT NOT NULL DEFAULT '',
+    why_title TEXT NOT NULL DEFAULT '',
+    why TEXT NOT NULL DEFAULT '',
+    kicker TEXT NOT NULL DEFAULT '',
+    cta TEXT NOT NULL DEFAULT '',
+    cta_label TEXT NOT NULL DEFAULT '',
+    cta_url TEXT NOT NULL DEFAULT '',
+    photo_alt TEXT NOT NULL DEFAULT '',
+    position INTEGER,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS steps (
+    id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    body TEXT NOT NULL DEFAULT '',
+    cta TEXT NOT NULL DEFAULT '',
+    cta_label TEXT NOT NULL DEFAULT '',
+    cta_url TEXT NOT NULL DEFAULT '',
+    position INTEGER,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS membership_options (
+    id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+    name TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    position INTEGER,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS staff_members (
+    id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'coach',
+    name TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL DEFAULT '',
+    certification TEXT NOT NULL DEFAULT '',
+    certification_label TEXT NOT NULL DEFAULT '',
+    bio TEXT NOT NULL DEFAULT '',
+    photo_alt TEXT NOT NULL DEFAULT '',
+    position INTEGER,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS faqs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+    question TEXT NOT NULL DEFAULT '',
+    answer TEXT NOT NULL DEFAULT '',
+    position INTEGER,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS cached_schedule_weeks (
+    key TEXT PRIMARY KEY NOT NULL,
+    week_start TEXT NOT NULL,
+    slots TEXT NOT NULL,
+    fetched_at BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS wods (
+    id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+    date TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    track_name TEXT NOT NULL DEFAULT '',
+    wod_section TEXT NOT NULL DEFAULT '',
+    wod_title TEXT NOT NULL DEFAULT '',
+    wod_instructions TEXT NOT NULL DEFAULT '',
+    wod_links TEXT NOT NULL DEFAULT '[]',
+    workout_name TEXT NOT NULL DEFAULT '',
+    workout_description TEXT NOT NULL DEFAULT '',
+    fetched_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS index_wods_on_date_and_position ON wods (date, position);
+CREATE TABLE IF NOT EXISTS instagram_accounts (
+    id INTEGER PRIMARY KEY NOT NULL CHECK (id = 1),
+    username TEXT NOT NULL DEFAULT '',
+    feed_url TEXT NOT NULL,
+    synced_at BIGINT,
+    error TEXT NOT NULL DEFAULT '',
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS instagram_posts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+    media_id TEXT NOT NULL UNIQUE,
+    permalink TEXT NOT NULL,
+    caption TEXT NOT NULL DEFAULT '',
+    posted_at BIGINT NOT NULL,
+    created_at BIGINT NOT NULL
+);
+-- migrate:down
+DROP TABLE IF EXISTS instagram_posts;
+DROP TABLE IF EXISTS instagram_accounts;
+DROP TABLE IF EXISTS wods;
+DROP TABLE IF EXISTS cached_schedule_weeks;
+DROP TABLE IF EXISTS faqs;
+DROP TABLE IF EXISTS staff_members;
+DROP TABLE IF EXISTS membership_options;
+DROP TABLE IF EXISTS steps;
+DROP TABLE IF EXISTS services;
+DROP TABLE IF EXISTS pillars;
+DROP TABLE IF EXISTS sites;
+""",
+        },
+    ]
+}
+
+pub fn migrate_all() needs { sql.Db } fails { gantry.db.Error } {
+    let _ = gantry.db.migrate(gantry.auth.migrations(), "gantry_auth_migrations")?
+    let _ = gantry.db.migrate(gantry.jobs.migrations(), "gantry_blood_jobs_migrations")?
+    let _ = gantry.db.migrate(gantry.storage.migrations(), "gantry_storage_migrations")?
+    let _ = gantry.db.migrate(app_migrations(), "vbc_app_migrations")?
+    ensure_sessions_bound_to()?
+    gantry.db.ensure_version_table()?
+}
+
+priv fn ensure_sessions_bound_to() needs { sql.Db } fails { gantry.db.Error } {
+    let cols = gantry.db.query_rows("PRAGMA table_info(sessions)", [])?
+    let has_bound = false
+    for rec in cols.items {
+        if gantry.db.val_str(rec.vals[1]) == "bound_to" {
+            has_bound = true
+        }
+    }
+    if !has_bound {
+        let _ = gantry.db.exec("ALTER TABLE sessions ADD COLUMN bound_to TEXT NOT NULL DEFAULT ''", [])?
+    }
+}
+
+pub fn seed_all(
+    store: gantry.storage.Store,
+    seed_photos_dir: str,
+) needs { sql.Db, std.sys.Fs, std.sys.Clock, gantry.native.Native } fails { gantry.db.Error } {
+    let fresh = seed_content()?
+    if !fresh || seed_photos_dir.is_empty() {
+        return
+    }
+    seed_photos(store, seed_photos_dir)
+}
+
+pub fn seed_content() -> bool needs { sql.Db, std.sys.Clock } fails { gantry.db.Error } {
+    let s = get_or_create_site()?
+    let fresh = s.hero_title.is_empty()
+    let now_s = chicago_now_secs()
+    if fresh {
+        let _ = gantry.db.exec(
+            """
+UPDATE sites SET
+    announcement = $1, announcement_visible = 1, phone = $2, email = $3, instagram_url = $4,
+    address_line1 = $5, address_line2 = $6, city_state_zip = $7,
+    hero_eyebrow = $8, hero_title = $9, hero_title_accent = $10, hero_body = $11, hero_tags = $12,
+    services_intro = $13, steps_eyebrow = $14, steps_title = $15, schedule_intro = $16,
+    dropin_title = $17, dropin_body = $18, dropin_why_title = $19, dropin_why_body = $20,
+    dropin_price = $21, dropin_price_note = $22, dropin_url = $23,
+    membership_title = $24, membership_body = $25, membership_rate_note = $26,
+    visit_title = $27, visit_script = $28,
+    areas_served = $29, google_maps_url = $30,
+    pushpress_subdomain = 'valleybuiltcrossfit', class_capacity = 19,
+    chat_location_id = 'gTQJRCUsZZIkHo8T3nxe',
+    intro_booking_id = 'Vu3bFI5jfIn9LvlaP560', intro_booking_body = $31,
+    trial_booking_id = 'blZfgfH4bCLZonEghge4', trial_booking_body = $32,
+    contact_form_id = 'o9u8RE1phKqdjMp1wdIk', pause_form_id = 'XkevtalgVRgHUd1A0GTT',
+    cancel_form_id = 'Rqlu4zevtJa30SCAW4XY', membership_form_id = 'MYk1mQ7G1zOnbTIK7NmP',
+    image_quality = 80, uncapped_class_types = 'General', updated_at = $33
+WHERE id = $34
+""",
+            [
+                sql.Val.Text("Opening October 5, 2026 • 1450 NW Olympic Dr, Unit D • (816) 355-6595"),
+                sql.Val.Text("(816) 355-6595"),
+                sql.Val.Text("jessica@valleybuiltcrossfit.com"),
+                sql.Val.Text("https://www.instagram.com/valleybuiltcrossfit"),
+                sql.Val.Text("1450 NW Olympic Drive"),
+                sql.Val.Text("Unit D"),
+                sql.Val.Text("Grain Valley, MO 64029"),
+                sql.Val.Text("Grain Valley, Missouri"),
+                sql.Val.Text("Come as you are."),
+                sql.Val.Text("Build from here."),
+                sql.Val.Text("Coached CrossFit classes for every body in the valley. Functional fitness, real strength, and a room full of people who know your name."),
+                sql.Val.Text("All fitness levels / 60-minute classes / Coach-led, always"),
+                sql.Val.Text("Pick a program to read more about it."),
+                sql.Val.Text("Ready to join?"),
+                sql.Val.Text("Here's what happens"),
+                sql.Val.Text("Tap any class to see the coach, spots left, and reserve your place."),
+                sql.Val.Text("What is drop-in?"),
+                sql.Val.Text("Drop-in passes allow out-of-town CrossFitters to train at Valley Built CrossFit for a single session. Show up ready to move, meet the community, and get a professionally guided, challenging workout. It's perfect for staying on track while visiting or testing out a new fitness atmosphere."),
+                sql.Val.Text("Why members love this program"),
+                sql.Val.Text("Visiting athletes love our easy sign-up process and smooth integration into classes—no hassle or awkward introductions. Coaches ensure you feel respected, welcomed, and briefed on gym standards. Classes are both challenging and community-focused, so you stay motivated even as a guest. We're known for our professionalism and friendly environment—a drop-in at Valley Built is always a highlight of your trip."),
+                sql.Val.Text("$25.00"),
+                sql.Val.Text("Single session for visiting athletes."),
+                sql.Val.Text("https://valleybuiltcrossfit.pushpress.com/landing/plans/plan_3e63808b840344/login"),
+                sql.Val.Text("Let's find the right\nfit for you."),
+                sql.Val.Text("There's no single right membership — it depends on how often you want to train, whether you're brand new, and who else in your house is coming with you. Tell us a bit about yourself and we'll send the options that actually apply to you."),
+                sql.Val.Text("Memberships start at $75/mo for new athletes"),
+                sql.Val.Text("Built in the valley."),
+                sql.Val.Text("Strong for life."),
+                sql.Val.Text("Grain Valley, Blue Springs, Oak Grove, Lee's Summit, Lake Lotawana, Independence, Buckner"),
+                sql.Val.Text("https://www.google.com/maps/place/Valley+Built+CrossFit/@39.025849,-94.2176316,17z/data=!3m1!4b1!4m6!3m5!1s0x87c1112c2cb1c4c7:0x1912a4b9836ee414!8m2!3d39.025849!4d-94.2150567!16s%2Fg%2F11zx3q2rbd"),
+                sql.Val.Text("A free 1-on-1 with a coach. We'll talk through your goals, walk you through the gym, and build a plan that fits your life."),
+                sql.Val.Text("Your first class is on us. See what real training feels like: pick a class that fits your schedule."),
+                sql.Val.Int(now_s),
+                sql.Val.Int(s.id),
+            ],
+        )?
+    }
+    if count_rows("pillars")? == 0 {
+        let pillars_data: Vec<(str, str)> = [
+            ("Fitness", "Every workout scaled to you, coached start to finish."),
+            ("Community", "People doing life together, five days a week."),
+            ("Recovery", "Mobility, rest days and coaching that keeps you training."),
+            ("Belonging", "No experience needed. No one gets left on the whiteboard."),
+        ]
+        for i in 0..pillars_data.len() {
+            let _ = gantry.db.exec(
+                "INSERT INTO pillars (title, body, position, created_at, updated_at) VALUES ($1, $2, $3, $4, $5)",
+                [sql.Val.Text(pillars_data[i].0.clone()), sql.Val.Text(pillars_data[i].1.clone()), sql.Val.Int((i + 1).to_i64()), sql.Val.Int(now_s), sql.Val.Int(now_s)],
+            )?
+        }
+    }
+    if count_rows("services")? == 0 {
+        let services_data: Vec<(str, str, str, str, str, str, str, str, str)> = [
+            (
+                "crossfit", "CrossFit", "schedule",
+                "Constantly varied workouts combining strength, cardio and flexibility — coach-led and scaled for any ability.",
+                "What is CrossFit?",
+                "CrossFit at Valley Built CrossFit is a dynamic group fitness program that combines strength training, cardio, and flexibility work in constantly varied workouts. Each class is led by certified coaches who scale the intensity and movements for any ability, helping total beginners and advanced athletes alike. Designed for anyone wanting to improve functional strength, endurance, and confidence, CrossFit classes here are about growth, not intimidation.",
+                "Why members love this program",
+                "Members love our CrossFit program for its expert coaching, clear programming, and inclusive atmosphere—you never feel lost or left behind. Each workout is different and challenging, making fitness rewarding and never monotonous. The accountability from our community ensures you stay consistent, enjoy the process, and make real progress. Coaches focus on safety and form, so you develop movement confidence you'll use for life. Everyone finds encouragement and camaraderie—come for fitness, stay for friendship.",
+                "",
+            ),
+            (
+                "recovery", "Recovery Studio", "",
+                "LIT Method sauna and cold plunges — contrast therapy to help you recover between sessions.",
+                "What is the Recovery Studio?",
+                "Our Recovery Studio is a dedicated space to slow down, recharge, and take care of your body outside of your workout. Featuring LIT Method sauna and cold plunges, the studio gives you access to contrast therapy—the practice of alternating between heat and cold exposure to support your body's natural recovery process. Whether you train hard or simply want to feel and recover better, it's another way to invest in your health beyond the gym floor.",
+                "Why you'll love the Recovery Studio",
+                "Because getting stronger isn't only about how hard you train—it's also about how well you recover. Contrast therapy combines the relaxation of sauna heat with the invigorating experience of cold immersion, with potential benefits including support for muscle recovery, reduced post-workout soreness, relaxation, and better sleep. Our Recovery Studio makes it easy to build recovery into your routine, all in the same place you train.",
+                "Train hard. Recover well. Stay strong for life.",
+            ),
+            (
+                "personal-training", "Personal Training", "personal_training",
+                "One-on-one sessions with a coach, built around your history, goals and schedule.",
+                "What is personal training?",
+                "Our personal training program pairs you with an expert coach for sessions tailored to your history, goals, and current ability. Whether you're new to CrossFit or a seasoned athlete aiming for a breakthrough, your plan is built around your needs. Flexible scheduling and private instruction deliver unmatched support for strength, health, and confidence.",
+                "Why members love this program",
+                "Clients rely on personal training for clear guidance, custom progressions, and the compassion only a dedicated coach provides. These sessions are especially helpful for beginners seeking foundational skills, busy adults needing flexibility, or those progressing through injury. Every win is noticed, every question answered. Personalized feedback, motivation, and results—the Valley Built way.",
+                "",
+            ),
+        ]
+        for i in 0..services_data.len() {
+            let sv = services_data[i]
+            let _ = gantry.db.exec(
+                "INSERT INTO services (key, name, cta, blurb, what_title, what, why_title, why, kicker, position, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+                [
+                    sql.Val.Text(sv.0.clone()), sql.Val.Text(sv.1.clone()), sql.Val.Text(sv.2.clone()), sql.Val.Text(sv.3.clone()),
+                    sql.Val.Text(sv.4.clone()), sql.Val.Text(sv.5.clone()), sql.Val.Text(sv.6.clone()), sql.Val.Text(sv.7.clone()),
+                    sql.Val.Text(sv.8.clone()), sql.Val.Int((i + 1).to_i64()), sql.Val.Int(now_s), sql.Val.Int(now_s),
+                ],
+            )?
+        }
+    }
+    if count_rows("steps")? == 0 {
+        let steps_data: Vec<(str, str)> = [
+            ("Reach out", "Send us a note or call. We'll ask about your goals and answer whatever you're worried about."),
+            ("Intro session", "Come see the gym, meet a coach, and talk through where you're starting from. No pressure, no sales pitch."),
+            ("Learn the basics", "In The Build, coaches teach you the foundational movements and adjust every workout to your level."),
+            ("Keep showing up", "This is where it gets good: the fitness compounds, and the people stop being strangers."),
+        ]
+        for i in 0..steps_data.len() {
+            let _ = gantry.db.exec(
+                "INSERT INTO steps (title, body, position, created_at, updated_at) VALUES ($1, $2, $3, $4, $5)",
+                [sql.Val.Text(steps_data[i].0.clone()), sql.Val.Text(steps_data[i].1.clone()), sql.Val.Int((i + 1).to_i64()), sql.Val.Int(now_s), sql.Val.Int(now_s)],
+            )?
+        }
+    }
+    if count_rows("membership_options")? == 0 {
+        let opts_data: Vec<(str, str)> = [
+            ("Unlimited", "Every class, every week, month to month."),
+            ("Annual", "Paid in full up front at our best rate."),
+            ("The Build", "Your first two months if you’re brand new to CrossFit."),
+            ("Drop-in pass", "$25 per class for out-of-town CrossFitters. <a href=\"#dropin\">See drop-in details</a>"),
+            ("Student", "Middle and high school athletes."),
+            ("Family", "Discounted rates when more than one of you joins."),
+        ]
+        for i in 0..opts_data.len() {
+            let _ = gantry.db.exec(
+                "INSERT INTO membership_options (name, description, position, created_at, updated_at) VALUES ($1, $2, $3, $4, $5)",
+                [sql.Val.Text(opts_data[i].0.clone()), sql.Val.Text(opts_data[i].1.clone()), sql.Val.Int((i + 1).to_i64()), sql.Val.Int(now_s), sql.Val.Int(now_s)],
+            )?
+        }
+    }
+    if count_rows("staff_members")? == 0 {
+        let staff_data: Vec<(str, str, str, str, str, str)> = [
+            ("owner", "Jessica & Greg Isaacson", "Owners", "CF-L2", "Jessica coaches", "[ short shared bio — the couple behind Valley Built: why they opened a gym in Grain Valley, what they want it to be for the town, and Greg's role alongside Jessica's coaching ]"),
+            ("coach", "Chad Worman", "Head coach", "CF-L3", "", "[ short bio — experience, what members can expect in his classes ]"),
+            ("coach", "Chris Neske", "Coach", "CF-L1", "", "[ short bio — experience, what members can expect in his classes ]"),
+            ("coach", "Abby Harker", "Coach", "CF-L1", "", "[ short bio — experience, what members can expect in his classes ]"),
+            ("coach", "Chance Byrd", "Coach", "CF-L1", "", "[ short bio — experience, what members can expect in his classes ]"),
+        ]
+        for i in 0..staff_data.len() {
+            let st = staff_data[i]
+            let _ = gantry.db.exec(
+                "INSERT INTO staff_members (kind, name, role, certification, certification_label, bio, position, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                [
+                    sql.Val.Text(st.0.clone()), sql.Val.Text(st.1.clone()), sql.Val.Text(st.2.clone()), sql.Val.Text(st.3.clone()),
+                    sql.Val.Text(st.4.clone()), sql.Val.Text(st.5.clone()), sql.Val.Int((i + 1).to_i64()), sql.Val.Int(now_s), sql.Val.Int(now_s),
+                ],
+            )?
+        }
+    }
+    if count_rows("faqs")? == 0 {
+        let faqs_data: Vec<(str, str)> = [
+            ("Do I need to be fit to start?", "No. That's what The Build is for. Every workout is scaled, and most people start with zero barbell experience."),
+            ("How often should I come?", "Start with three days a week. Consistency beats intensity — in 30 days you'll already feel a difference."),
+            ("Am I locked into a contract?", "Monthly memberships are month to month. The annual option is paid in full up front for a better rate."),
+            ("Can my kid train here?", "Yes — we offer student rates for middle and high school athletes, and family memberships at a discount."),
+            ("Can I drop in while I'm in town?", "Absolutely — travelling athletes are welcome. A <a href=\"#dropin\">drop-in pass</a> is $25 per class — reserve a class and show up ready to move. Questions? Email <a href=\"mailto:jessica@valleybuiltcrossfit.com\">jessica@valleybuiltcrossfit.com</a>."),
+            ("What areas does Valley Built CrossFit serve?", "Based in Grain Valley, we proudly serve Blue Springs, Oak Grove, Lee's Summit, Lake Lotawana, Independence, Buckner, and surrounding areas."),
+        ]
+        for i in 0..faqs_data.len() {
+            let _ = gantry.db.exec(
+                "INSERT INTO faqs (question, answer, position, created_at, updated_at) VALUES ($1, $2, $3, $4, $5)",
+                [sql.Val.Text(faqs_data[i].0.clone()), sql.Val.Text(faqs_data[i].1.clone()), sql.Val.Int((i + 1).to_i64()), sql.Val.Int(now_s), sql.Val.Int(now_s)],
+            )?
+        }
+    }
+    let _ = try { gantry.db.bump_version()? } catch { _ => 0 }
+    fresh
+}
+
+priv fn count_rows(table: str) -> i64 needs { sql.Db } fails { gantry.db.Error } {
+    let rows = gantry.db.query_rows("SELECT COUNT(*) FROM $table", [])?
+    if rows.items.is_empty() { 0 } else { rows.items[0].vals[0].as_i64() ?? 0 }
+}
+
+priv fn seed_photos(
+    store: gantry.storage.Store,
+    dir: str,
+) needs { sql.Db, std.sys.Fs, std.sys.Clock, gantry.native.Native } {
+    let s_opt: Option<Site> = try { .Some(get_or_create_site()?) } catch { _ => .None }
+    if s_opt is .Some(st) {
+        attach_seed_photo(store, dir, "hero.webp", "Site", st.id, "hero_photo")
+    }
+    let svcs = try { list_services()? } catch { _ => [] }
+    for sv in svcs {
+        if sv.key == "crossfit" {
+            attach_seed_photo(store, dir, "crossfit.webp", "Service", sv.id, "photo")
+        } else if sv.key == "recovery" {
+            attach_seed_photo(store, dir, "recovery-studio.webp", "Service", sv.id, "photo")
+        } else if sv.key == "personal-training" {
+            attach_seed_photo(store, dir, "personal-training.webp", "Service", sv.id, "photo")
+        }
+    }
+    let staff = try { list_staff_members()? } catch { _ => [] }
+    for m in staff {
+        if m.name == "Jessica & Greg Isaacson" {
+            attach_seed_photo(store, dir, "jessica-greg-isaacson.jpg", "StaffMember", m.id, "photo")
+        } else if m.name == "Chad Worman" {
+            attach_seed_photo(store, dir, "chad-worman.jpg", "StaffMember", m.id, "photo")
+        } else if m.name == "Chris Neske" {
+            attach_seed_photo(store, dir, "chris-neske.jpg", "StaffMember", m.id, "photo")
+        }
+    }
+}
+
+priv fn attach_seed_photo(
+    store: gantry.storage.Store,
+    dir: str,
+    filename: str,
+    record_type: str,
+    record_id: i64,
+    slot_name: str,
+) needs { sql.Db, std.sys.Fs, std.sys.Clock, gantry.native.Native } {
+    let full = std.path.join(dir, filename)
+    let data_opt: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(full)?) } catch { _ => .None }
+    let .Some(data) = data_opt else { return }
+    let _ = try {
+        let _ = store.attach_if_empty(
+            gantry.storage.Ref { record_type: record_type.clone(), record_id, name: slot_name.clone() },
+            gantry.storage.UploadFile { filename: filename.clone(), data },
+        )?
+        true
+    } catch {
+        _ => false,
+    }
+}

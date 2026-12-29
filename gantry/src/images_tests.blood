@@ -1,0 +1,86 @@
+namespace gantry.images
+
+priv fn make_test_png(w: u32, h: u32) -> Vec<u8> {
+    let pixels: Vec<u8> = []
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            pixels.push((x * 13 % 256).to_u8())
+            pixels.push((y * 17 % 256).to_u8())
+            pixels.push(128u8)
+            pixels.push(255u8)
+        }
+    }
+    let img = image.Image { w, h, pixels: move pixels }
+    image.png_encode(img) ?? []
+}
+
+test "images probes dimensions, enforces max_pixels, resizes without enlarging, and encodes lossy webp and avif" {
+    provide { gantry.native.Live } {
+        let png = make_test_png(320u32, 200u32)
+        assert !png.is_empty()
+
+        let p = Pipeline.new()
+        let dims = p.dimensions(png)?
+        assert dims.width == 320u32 && dims.height == 200u32
+        assert dims.content_type() == "image/png"
+
+        // Max pixels guard
+        let tiny_cap = Pipeline { max_pixels: 1000u64 }
+        let too_big = try {
+            let _ = tiny_cap.dimensions(png)?
+            false
+        } catch {
+            Error.TooManyPixels { .. } => true,
+            _ => false,
+        }
+        assert too_big
+
+        // Resize down to 160w -> lossy WebP (160x100) via libwebp
+        let webp = p.resize_bytes(png, 160u32)?
+        let out_dims = p.dimensions(webp)?
+        assert out_dims.width == 160u32 && out_dims.height == 100u32
+        assert out_dims.content_type() == "image/webp"
+
+        // Resize down to 160w -> AVIF via libavif
+        let avif = p.resize_bytes(png, 160u32, .Some(Format.Avif))?
+        assert avif.len() > 20u64
+        assert avif[4] == 'f' && avif[5] == 't' && avif[6] == 'y' && avif[7] == 'p'
+
+        // Requesting 1200w on a 320w photo never enlarges
+        let capped = p.resize_bytes(png, 1200u32)?
+        let cap_dims = p.dimensions(capped)?
+        assert cap_dims.width == 320u32
+
+        // Blurred inline placeholder data URI
+        let ph = p.placeholder_data_uri(png)?
+        assert ph.starts_with("data:image/webp;base64,")
+    }
+}
+
+test "images prepares cached variants in memfs and builds responsive picture tag with avif + webp" {
+    provide { std.sys.MemFs, gantry.native.Live } {
+        let png = make_test_png(400u32, 200u32)
+        let p = Pipeline.new("/variants")
+        let made = p.prepare("abc123", png)?
+        assert made == [160u32, 240u32, 360u32]
+        assert std.sys.Fs.exists("/variants/abc123/w160.webp")?
+        assert std.sys.Fs.exists("/variants/abc123/w360.webp")?
+
+        let tag = img_tag("/storage/", "abc123", 400u32, 200u32, p.widths, Format.WebP, ImgOptions {
+            alt: "Hero photo",
+            sizes: "(max-width: 600px) 100vw, 400px",
+            priority: true,
+            avif: true,
+        }).into_str()
+        assert tag.contains("<picture>")
+        assert tag.contains("type=\"image/avif\"")
+        assert tag.contains("/storage/abc123/w360.avif 360w")
+        assert tag.contains("type=\"image/webp\"")
+        assert tag.contains("/storage/abc123/w360.webp 360w")
+        assert tag.contains("fetchpriority=\"high\"")
+        assert tag.contains("alt=\"Hero photo\"")
+
+        assert parse_variant_request("/storage/abc123/w240.webp", "/storage/") == .Some(("abc123", 240u32, Format.WebP))
+        assert parse_variant_request("/storage/abc123/w240.avif", "/storage/") == .Some(("abc123", 240u32, Format.Avif))
+    }
+}

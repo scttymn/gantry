@@ -1,0 +1,475 @@
+namespace valleybuiltcrossfit
+
+pub const SITE_NAME: str = "Valley Built CrossFit"
+pub const DEFAULT_TITLE: str = "Valley Built CrossFit — Grain Valley, Missouri"
+pub const DEFAULT_DESCRIPTION: str = "Coached CrossFit, a recovery studio and functional medicine in Grain Valley, MO, near Blue Springs, Oak Grove and Lee's Summit. Start with a free intro."
+pub const SHARE_IMAGE: str = "og-image.jpg"
+pub const SHARE_IMAGE_ALT: str = "Valley Built CrossFit, Grain Valley, Missouri: Come as you are. Build from here."
+pub const HTMX_CONFIG: str = r#"{"responseHandling":[{"code":"204","swap":false},{"code":"[23]..","swap":true},{"code":"422","swap":true},{"code":"[45]..","swap":false,"error":true}]}"#
+
+pub struct PageMeta {
+    pub title: str = ""
+    pub description: str = ""
+    pub theme: Theme
+    pub favicon_path: str
+    pub origin: str = ""
+    pub path: str = ""
+    pub noindex: bool = false
+    pub extra_head: html.Html = html.Html.empty()
+}
+
+pub struct AdminPageMeta {
+    pub title: str = ""
+    pub theme: Theme
+    pub favicon_path: str
+    pub signed_in: bool = false
+    pub path: str = ""
+    pub notice: str = ""
+    pub alert: str = ""
+}
+
+pub fn favicon_svg_raw(assets: gantry.assets.Assets) -> str {
+    match assets.read_bytes("logo-favicon.svg") {
+        .Some(b) => std.text.from_utf8(b) ?? "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 32 32\"><g class=\"logo-mark\"><rect width=\"32\" height=\"32\"/></g></svg>",
+        .None => "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 32 32\"><g class=\"logo-mark\"><rect width=\"32\" height=\"32\"/></g></svg>",
+    }
+}
+
+pub fn favicon_version(assets: gantry.assets.Assets, accent: str) -> str {
+    let raw = favicon_svg_raw(assets)
+    let sum = std.crypto.sha256(std.bytes.of_str(raw))
+    let digest = std.enc.hex_32(sum)[0..8].clone()
+    let clean_acc = if accent.starts_with("#") { accent[1..accent.len()].clone() } else { accent.clone() }
+    "$clean_acc-$digest"
+}
+
+pub fn favicon_path(assets: gantry.assets.Assets, accent: str) -> str {
+    "/favicon.svg?v=${favicon_version(assets, accent)}"
+}
+
+pub fn page_meta_for(assets: gantry.assets.Assets, s: Site, origin: str, path: str) -> PageMeta {
+    let theme = s.theme()
+    let fav = favicon_path(assets, theme.accent)
+    PageMeta {
+        title: "",
+        description: "",
+        theme,
+        favicon_path: fav,
+        origin: origin.clone(),
+        path: path.clone(),
+        noindex: false,
+        extra_head: html.Html.empty(),
+    }
+}
+
+pub fn render_logo_svg(assets: gantry.assets.Assets, variant: str, label: str, extra_class: str) -> html.Html {
+    let file = if variant == "stacked" { "logo-valley-built-stacked.svg" } else { "logo-valley-built-horizontal.svg" }
+    let classes = "logo logo--$variant $extra_class".trim()
+    let raw = match assets.read_bytes(file) {
+        .Some(b) => std.text.from_utf8(b) ?? "",
+        .None => "",
+    }
+    if raw.is_empty() {
+        return html.build { mut b => b.element("span", [("class", classes.clone())], "Valley Built CrossFit") }
+    }
+    let clean = strip_svg_tag_attrs(raw, classes, label)
+    html.Html.raw_trusted(clean)
+}
+
+pub fn render_crossfit_svg(assets: gantry.assets.Assets, classes: str) -> html.Html {
+    let raw = match assets.read_bytes("logo-crossfit.svg") {
+        .Some(b) => std.text.from_utf8(b) ?? "",
+        .None => "",
+    }
+    if raw.is_empty() {
+        return html.build { mut b => b.element("span", [("class", classes.clone())], "CrossFit") }
+    }
+    let clean = strip_svg_tag_attrs(raw, classes, "")
+    html.Html.raw_trusted(clean)
+}
+
+priv fn strip_svg_tag_attrs(raw: str, classes: str, label: str) -> str {
+    let svg_pos_opt: Option<u64> = try { .Some(raw.find("<svg")?) } catch { NotFound { .. } => .None }
+    let .Some(spos) = svg_pos_opt else { return raw.clone() }
+    let gt_opt: Option<u64> = try { .Some(raw.find_from(">", spos)?) } catch { NotFound { .. } => .None }
+    let .Some(gt) = gt_opt else { return raw.clone() }
+    let open_tag = raw[spos..gt].clone()
+    let rest = raw[(gt + 1)..raw.len()].clone()
+    let vb = extract_svg_viewbox(open_tag)
+    let esc_cls = html.build { mut b => b.text(classes) }.into_str()
+    if !label.is_empty() {
+        let esc_lbl = html.build { mut b => b.text(label) }.into_str()
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"$vb\" role=\"img\" aria-label=\"$esc_lbl\" class=\"$esc_cls\" focusable=\"false\">$rest"
+    } else {
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"$vb\" class=\"$esc_cls\" aria-hidden=\"true\" focusable=\"false\">$rest"
+    }
+}
+
+priv fn extract_svg_viewbox(tag: str) -> str {
+    let pos_opt: Option<u64> = try { .Some(tag.find("viewBox=\"")?) } catch { NotFound { .. } => .None }
+    let .Some(pos) = pos_opt else { return "0 0 100 100" }
+    let start = pos + 9
+    let end_opt: Option<u64> = try { .Some(tag.find_from("\"", start)?) } catch { NotFound { .. } => .None }
+    let .Some(end) = end_opt else { return "0 0 100 100" }
+    tag[start..end].clone()
+}
+
+pub fn open_styled(
+    mut b: html.Buffer,
+    tag: str,
+    attrs: [(str, str)],
+    style: str,
+    body: (mut html.Buffer) -> (),
+) {
+    b.element_with(
+        tag,
+        { mut t =>
+            let a = html.Attrs.new()
+            for kv in attrs {
+                a = a.set(kv.0, kv.1)
+            }
+            if !style.is_empty() {
+                a = a.raw_trusted("style", style)
+            }
+            t.attrs(a)
+        },
+        body,
+    )
+}
+
+pub fn elem_styled(
+    mut b: html.Buffer,
+    tag: str,
+    attrs: [(str, str)],
+    style: str,
+    text: str,
+) {
+    open_styled(mut b, tag, attrs, style) { mut inner =>
+        if !text.is_empty() {
+            inner.text(text)
+        }
+    }
+}
+
+pub fn render_photo(
+    photos: PagePhotos,
+    entry: Option<PhotoEntry>,
+    css_class: str,
+    alt: str,
+    sizes: str,
+    priority: bool = false,
+) -> html.Html {
+    let .Some(pe) = entry else {
+        return html.build { mut b =>
+            b.element("div", [("class", css_class.clone())], "")
+        }
+    }
+    let img_html = gantry.images.img_tag(
+        photos.prefix,
+        pe.blob.key,
+        pe.blob.width,
+        pe.blob.height,
+        photos.widths,
+        gantry.images.Format.WebP,
+        gantry.images.ImgOptions {
+            alt: alt.clone(),
+            sizes: sizes.clone(),
+            priority,
+            avif: true,
+        },
+    )
+    html.build { mut b =>
+        let attrs: Vec<(str, str)> = [("class", css_class.clone()), ("data-photo", "")]
+        let style = ""
+        if !pe.placeholder.is_empty() {
+            attrs.push(("data-placeholder", ""))
+            style = "--placeholder:url(\"${pe.placeholder}\")"
+        }
+        open_styled(mut b, "div", attrs, style) { mut inner =>
+            inner.html(img_html)
+        }
+    }
+}
+
+pub fn render_photo_preview(store: gantry.storage.Store, b: gantry.storage.Blob) -> html.Html {
+    store.img(b, gantry.images.ImgOptions { sizes: "120px" })
+}
+
+pub fn theme_style_tag(t: Theme, include_crossfit_mark: bool) -> html.Html {
+    let css = if include_crossfit_mark {
+        "${t.css()}:root{--crossfit-mark:${t.crossfit_mark()}}"
+    } else {
+        t.css()
+    }
+    html.build { mut b =>
+        b.style(html.Css.raw_trusted(css.clone()))
+    }
+}
+
+pub fn render_site_layout(
+    assets: gantry.assets.Assets,
+    p: PageMeta,
+    move body_html: html.Html,
+) -> html.Html {
+    let title = str_or(p.title, DEFAULT_TITLE)
+    let desc = str_or(p.description, DEFAULT_DESCRIPTION)
+    let share_img = "${p.origin}${assets.public_path(SHARE_IMAGE)}"
+    let app_icon = assets.public_path("app-icon.png")
+    let style_href = assets.path("site-bundle.css") ?? ""
+    html.build { mut b =>
+        b.doctype()
+        b.open("html", [("lang", "en")])
+        b.open("head", [])
+        b.element("title", [], title.clone())
+        b.void_element("meta", [("name", "viewport"), ("content", "width=device-width,initial-scale=1")])
+        b.void_element("meta", [("name", "description"), ("content", desc.clone())])
+        b.void_element("meta", [("name", "theme-color"), ("content", p.theme.background.clone())])
+        b.void_element("meta", [("name", "htmx-config"), ("content", HTMX_CONFIG)])
+        if !p.origin.is_empty() {
+            if !p.path.is_empty() {
+                let full_url = "${p.origin}${p.path}"
+                b.void_element("link", [("rel", "canonical"), ("href", full_url.clone())])
+                b.void_element("meta", [("property", "og:url"), ("content", full_url)])
+            }
+            b.void_element("meta", [("property", "og:type"), ("content", "website")])
+            b.void_element("meta", [("property", "og:site_name"), ("content", SITE_NAME)])
+            b.void_element("meta", [("property", "og:locale"), ("content", "en_US")])
+            b.void_element("meta", [("property", "og:title"), ("content", title.clone())])
+            b.void_element("meta", [("property", "og:description"), ("content", desc.clone())])
+            b.void_element("meta", [("property", "og:image"), ("content", share_img.clone())])
+            b.void_element("meta", [("property", "og:image:secure_url"), ("content", share_img.clone())])
+            b.void_element("meta", [("property", "og:image:type"), ("content", "image/jpeg")])
+            b.void_element("meta", [("property", "og:image:width"), ("content", "1200")])
+            b.void_element("meta", [("property", "og:image:height"), ("content", "630")])
+            b.void_element("meta", [("property", "og:image:alt"), ("content", SHARE_IMAGE_ALT)])
+            b.void_element("meta", [("name", "twitter:card"), ("content", "summary_large_image")])
+            b.void_element("meta", [("name", "twitter:title"), ("content", title.clone())])
+            b.void_element("meta", [("name", "twitter:description"), ("content", desc.clone())])
+            b.void_element("meta", [("name", "twitter:image"), ("content", share_img.clone())])
+            b.void_element("meta", [("name", "twitter:image:alt"), ("content", SHARE_IMAGE_ALT)])
+        }
+        if p.noindex {
+            b.void_element("meta", [("name", "robots"), ("content", "noindex")])
+        }
+        b.html(p.extra_head)
+        b.void_element("link", [("rel", "icon"), ("href", app_icon.clone()), ("type", "image/png"), ("sizes", "512x512")])
+        b.void_element("link", [("rel", "icon"), ("href", p.favicon_path.clone()), ("type", "image/svg+xml")])
+        b.void_element("link", [("rel", "apple-touch-icon"), ("href", app_icon.clone())])
+        b.void_element("link", [("rel", "manifest"), ("href", "/manifest.json")])
+        b.html(theme_style_tag(p.theme, true))
+        if !style_href.is_empty() {
+            b.void_element("link", [("rel", "stylesheet"), ("href", style_href.clone())])
+        }
+        b.html(assets.script_tag("vendor/htmx.min.js", true, false))
+        b.html(assets.script_tag("site.js", false, true))
+        b.close("head")
+        b.open("body", [("class", "site")])
+        b.html(body_html)
+        b.close("body")
+        b.close("html")
+    }
+}
+
+pub fn render_wod_layout(assets: gantry.assets.Assets, move body_html: html.Html) -> html.Html {
+    let style_href = assets.path("wod-bundle.css") ?? ""
+    html.build { mut b =>
+        b.doctype()
+        b.open("html", [("lang", "en")])
+        b.open("head", [])
+        b.void_element("meta", [("charset", "utf-8")])
+        b.element("title", [], "Workout of the day — Valley Built CrossFit")
+        b.void_element("meta", [("name", "viewport"), ("content", "width=device-width,initial-scale=1")])
+        b.void_element("meta", [("name", "theme-color"), ("content", "#000000")])
+        b.void_element("meta", [("name", "robots"), ("content", "noindex")])
+        b.void_element("link", [("rel", "icon"), ("href", "/favicon.svg"), ("type", "image/svg+xml")])
+        if !style_href.is_empty() {
+            b.void_element("link", [("rel", "stylesheet"), ("href", style_href.clone())])
+        }
+        b.html(assets.script_tag("wod.js", false, true))
+        b.close("head")
+        b.open("body", [("class", "tv")])
+        b.html(body_html)
+        b.close("body")
+        b.close("html")
+    }
+}
+
+pub fn render_footer(
+    assets: gantry.assets.Assets,
+    s: Site,
+    year: i32,
+    move extra_cols: html.Html,
+) -> html.Html {
+    html.build { mut b =>
+        b.open("footer", [("class", "footer")])
+        b.open("div", [("class", "footer__inner")])
+        b.open("div", [("class", "footer__brand")])
+        b.html(render_logo_svg(assets, "horizontal", "Valley Built CrossFit", ""))
+        b.open("a", [("href", "https://www.crossfit.com"), ("class", "footer__crossfit"), ("target", "_blank"), ("rel", "noopener"), ("aria-label", "CrossFit")])
+        b.html(render_crossfit_svg(assets, "crossfit-logo"))
+        b.close("a")
+        b.close("div")
+        b.html(extra_cols)
+        if present(s.instagram_url) || present(s.facebook_url) || present(s.google_review_url) || present(s.email) || present(s.phone) {
+            b.open("div", [("class", "footer__col footer__list footer__contact")])
+            b.element("h4", [], "Contact")
+            if present(s.instagram_url) {
+                b.element("a", [("href", s.instagram_url.trim()), ("target", "_blank"), ("rel", "noopener")], "Instagram")
+            }
+            if present(s.facebook_url) {
+                b.element("a", [("href", s.facebook_url.trim()), ("target", "_blank"), ("rel", "noopener")], "Facebook")
+            }
+            if present(s.email) {
+                b.element("a", [("href", "mailto:${s.email}")], "Email")
+            }
+            if present(s.phone) {
+                b.element("a", [("href", s.phone_href())], s.phone.clone())
+            }
+            if present(s.google_review_url) {
+                b.element("a", [("href", s.google_review_url.trim()), ("target", "_blank"), ("rel", "noopener")], "Leave us a Google review")
+            }
+            b.close("div")
+        }
+        b.open("div", [("class", "footer__meta")])
+        b.open("div", [("class", "footer__pages")])
+        b.element("a", [("href", "/about")], "About")
+        b.element("a", [("href", "/programs")], "Programs")
+        b.element("a", [("href", "/schedule")], "Schedule")
+        b.element("a", [("href", "/pricing")], "Pricing")
+        b.close("div")
+        b.element("p", [("class", "footer__copy")], "© $year Valley Built CrossFit")
+        b.close("div")
+        b.close("div")
+        b.close("footer")
+    }
+}
+
+priv fn admin_nav_current(current: str, path: str) -> bool {
+    if current == path {
+        return true
+    }
+    if path == "/admin" {
+        return false
+    }
+    let stem = if path.ends_with("/edit") { path[0..(path.len() - 5)].clone() } else { path.clone() }
+    current.starts_with(stem)
+}
+
+priv fn admin_any_current(current: str, items: [(str, str)]) -> bool {
+    for it in items {
+        if admin_nav_current(current, it.1) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn render_admin_layout(
+    assets: gantry.assets.Assets,
+    p: AdminPageMeta,
+    move body_html: html.Html,
+) -> html.Html {
+    let title = if p.title.is_empty() { "Valley Built Admin" } else { "${p.title} · Valley Built Admin" }
+    let app_icon = assets.public_path("app-icon.png")
+    let style_href = assets.path("admin-bundle.css") ?? ""
+    let site_sections: Vec<(str, str)> = [
+        ("Contact", "/admin/site/contact/edit"),
+        ("Hero", "/admin/site/hero/edit"),
+        ("Get started", "/admin/site/get-started/edit"),
+        ("Services, steps & schedule", "/admin/site/services-steps-schedule/edit"),
+        ("Drop-in", "/admin/site/drop-in/edit"),
+        ("Membership", "/admin/site/membership/edit"),
+        ("Find us", "/admin/site/find-us/edit"),
+    ]
+    let admin_links: Vec<(str, str)> = [
+        ("Services", "/admin/services"),
+        ("Pillars", "/admin/pillars"),
+        ("Steps", "/admin/steps"),
+        ("Membership options", "/admin/membership_options"),
+        ("Staff", "/admin/staff_members"),
+        ("FAQs", "/admin/faqs"),
+        ("Admins", "/admin/users"),
+    ]
+    let settings_links: Vec<(str, str)> = [
+        ("Theme", "/admin/settings/theme/edit"),
+        ("Photos", "/admin/settings/photos/edit"),
+        ("PushPress", "/admin/settings/pushpress/edit"),
+        ("Instagram", "/admin/settings/instagram/edit"),
+    ]
+    html.build { mut b =>
+        b.doctype()
+        b.open("html", [("lang", "en")])
+        b.open("head", [])
+        b.element("title", [], title.clone())
+        b.void_element("meta", [("name", "viewport"), ("content", "width=device-width,initial-scale=1")])
+        b.void_element("meta", [("name", "robots"), ("content", "noindex")])
+        b.void_element("meta", [("name", "htmx-config"), ("content", HTMX_CONFIG)])
+        b.void_element("link", [("rel", "icon"), ("href", app_icon.clone()), ("type", "image/png"), ("sizes", "512x512")])
+        b.void_element("link", [("rel", "icon"), ("href", p.favicon_path.clone()), ("type", "image/svg+xml")])
+        b.html(theme_style_tag(p.theme, false))
+        if !style_href.is_empty() {
+            b.void_element("link", [("rel", "stylesheet"), ("href", style_href.clone())])
+        }
+        b.html(assets.script_tag("vendor/htmx.min.js", true, false))
+        b.html(assets.script_tag("admin.js", false, true))
+        b.close("head")
+        b.open("body", [("class", "admin")])
+        if p.signed_in {
+            b.open("aside", [("class", "admin-nav")])
+            b.open("a", [("href", "/admin"), ("class", "admin-nav__brand")])
+            b.html(render_logo_svg(assets, "horizontal", "Valley Built CrossFit", ""))
+            b.close("a")
+            b.open("nav", [])
+            push_admin_nav_link(mut b, p.path, "Dashboard", "/admin")
+            push_admin_nav_link(mut b, p.path, "Announcement bar", "/admin/announcement/edit")
+            push_admin_nav_group(mut b, p.path, "Site content", site_sections)
+            for l in admin_links {
+                push_admin_nav_link(mut b, p.path, l.0, l.1)
+            }
+            push_admin_nav_group(mut b, p.path, "Settings", settings_links)
+            b.close("nav")
+            b.open("div", [("class", "admin-nav__foot")])
+            b.element("a", [("href", "/"), ("target", "_blank")], "View site ↗")
+            b.open("form", [("class", "button_to"), ("method", "post"), ("action", "/logout")])
+            b.element("button", [("class", "link-button"), ("type", "submit")], "Sign out")
+            b.close("form")
+            b.close("div")
+            b.close("aside")
+        }
+        let main_cls = if p.signed_in { "admin-main" } else { "admin-main admin-main--bare" }
+        b.open("main", [("class", main_cls)])
+        if !p.notice.is_empty() {
+            b.element("div", [("class", "flash flash--notice")], p.notice.clone())
+        }
+        if !p.alert.is_empty() {
+            b.element("div", [("class", "flash flash--alert"), ("role", "alert")], p.alert.clone())
+        }
+        b.html(body_html)
+        b.close("main")
+        b.close("body")
+        b.close("html")
+    }
+}
+
+priv fn push_admin_nav_link(mut b: html.Buffer, current: str, label: str, path: str) {
+    let attrs: Vec<(str, str)> = [("href", path.clone())]
+    if admin_nav_current(current, path) {
+        attrs.push(("class", "is-active"))
+    }
+    b.element("a", attrs, label)
+}
+
+priv fn push_admin_nav_group(mut b: html.Buffer, current: str, title: str, items: [(str, str)]) {
+    let attrs: Vec<(str, str)> = [("class", "nav-group")]
+    if admin_any_current(current, items) {
+        attrs.push(("open", "open"))
+    }
+    b.open("details", attrs)
+    b.element("summary", [], title)
+    b.open("div", [("class", "nav-group__items")])
+    for it in items {
+        push_admin_nav_link(mut b, current, it.0, it.1)
+    }
+    b.close("div")
+    b.close("details")
+}

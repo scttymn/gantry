@@ -1,0 +1,51 @@
+namespace gantry.crypt
+
+test "secret string filters show output and reveals explicitly" {
+    let s = SecretString.of("super-secret-token")
+    assert std.text.show(s) == "[FILTERED]"
+    assert "$s" == "[FILTERED]"
+    assert s.reveal() == "super-secret-token"
+}
+
+test "keyring encrypts, decrypts, and supports key rotation" {
+    provide { gantry.native.Live } {
+        let k1 = std.bytes.of_str("11111111111111111111111111111111")
+        let k2 = std.bytes.of_str("22222222222222222222222222222222")
+        let ring1 = KeyRing.new([k1.clone()])?
+        let enc = ring1.encrypt(SecretString.of("cloudflare-api-token"))?
+        assert enc.starts_with("gantry:v1:")
+        assert ring1.decrypt(enc)?.reveal() == "cloudflare-api-token"
+
+        // Rotate: k2 is primary (encrypts new rows), k1 stays for old rows
+        let rotated = KeyRing.new([k2.clone(), k1])?
+        assert rotated.decrypt(enc)?.reveal() == "cloudflare-api-token"
+        let enc2 = rotated.encrypt(SecretString.of("fresh-secret"))?
+        assert rotated.decrypt(enc2)?.reveal() == "fresh-secret"
+
+        // Empty string stays empty
+        assert rotated.encrypt(SecretString.of(""))? == ""
+        assert rotated.decrypt("")?.reveal() == ""
+
+        // Unknown key fails cleanly
+        let ring2_only = KeyRing.new([k2])?
+        let unknown = try {
+            let _ = ring2_only.decrypt(enc)?
+            false
+        } catch {
+            Error.UnknownKey { .. } => true,
+            _ => false,
+        }
+        assert unknown
+    }
+}
+
+test "new_key and parse_keys round trip" {
+    provide { gantry.native.Live } {
+        let a = new_key()?
+        let b = new_key()?
+        let parsed = parse_keys("$a, $b")?
+        assert parsed.len() == 2
+        assert parsed[0].len() == 32
+        assert parsed[1].len() == 32
+    }
+}

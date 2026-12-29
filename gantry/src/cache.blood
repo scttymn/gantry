@@ -1,0 +1,129 @@
+namespace gantry.cache
+
+pub const DEFAULT_SIZE: u64 = 33_554_432u64
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    TooBig { size: u64, max: u64 }
+    JsonBad
+}
+
+priv struct Entry {
+    key: str
+    value: str
+    expires_ns: u64
+    has_expiry: bool
+    size: u64
+}
+
+pub struct Cache {
+    priv max_bytes: u64
+    priv used: u64
+    priv entries: std.OrderedMap<str, Entry>
+}
+
+pub fn Cache.new(max_bytes: u64 = DEFAULT_SIZE) -> Cache {
+    let limit = if max_bytes == 0u64 { DEFAULT_SIZE } else { max_bytes }
+    Cache {
+        max_bytes: limit,
+        used: 0u64,
+        entries: std.OrderedMap.new<str, Entry>(),
+    }
+}
+
+pub fn Cache.len(c: Cache) -> u64 {
+    c.entries.len()
+}
+
+pub fn Cache.used_bytes(c: Cache) -> u64 {
+    c.used
+}
+
+pub fn Cache.clear(mut c: Cache) {
+    c.entries = std.OrderedMap.new<str, Entry>()
+    c.used = 0u64
+}
+
+pub fn Cache.delete(mut c: Cache, key: str) {
+    if c.entries.remove(key) is .Some(old) {
+        c.used -= old.size
+    }
+}
+
+priv fn Cache.read_raw(mut c: Cache, key: str) -> Option<str> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let found = c.entries.remove(key)
+    let .Some(entry) = found else { return .None }
+    if entry.has_expiry && now >= entry.expires_ns {
+        c.used -= entry.size
+        return .None
+    }
+    let val = entry.value.clone()
+    let k = entry.key.clone()
+    // Re-insert at the back (most recently used)
+    c.entries.insert(move k, move entry)
+    .Some(move val)
+}
+
+priv fn Cache.write_raw(mut c: Cache, key: str, raw: str, ttl_ns: u64) needs { std.sys.Clock } fails { Error } {
+    let size = key.len() + raw.len()
+    if size > c.max_bytes {
+        fail Error.TooBig { size, max: c.max_bytes }
+    }
+    if c.entries.remove(key) is .Some(old) {
+        c.used -= old.size
+    }
+    while c.used + size > c.max_bytes && c.entries.len() > 0 {
+        let oldest_key = try {
+            c.entries.key_at(0)?
+        } catch {
+            NotFound { .. } => break,
+        }
+        if c.entries.remove(oldest_key) is .Some(evicted) {
+            c.used -= evicted.size
+        } else {
+            break
+        }
+    }
+    let now = std.sys.Clock.now()
+    let has_expiry = ttl_ns > 0u64
+    let expires_ns = if has_expiry { now + ttl_ns } else { 0u64 }
+    let entry = Entry {
+        key: key.clone(),
+        value: raw.clone(),
+        expires_ns,
+        has_expiry,
+        size,
+    }
+    c.entries.insert(key.clone(), move entry)
+    c.used += size
+}
+
+pub fn Cache.read<T: std.Json>(mut c: Cache, key: str) -> Option<T> needs { std.sys.Clock } {
+    let .Some(raw) = c.read_raw(key) else { return .None }
+    try {
+        .Some(std.json.decode<T>(raw)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+pub fn Cache.write<T: std.Json>(mut c: Cache, key: str, value: T, ttl_ns: u64) needs { std.sys.Clock } fails { Error } {
+    let raw = std.json.encode<T>(value)
+    c.write_raw(key, raw, ttl_ns)?
+}
+
+pub fn Cache.fetch<T: std.Json>(
+    mut c: Cache,
+    key: str,
+    ttl_ns: u64,
+    compute: () -> T from { compute } fails E,
+) -> T needs { std.sys.Clock } fails { Error, E } {
+    if c.read<T>(key) is .Some(hit) {
+        return hit
+    }
+    let val = compute()?
+    let raw = std.json.encode<T>(val)
+    c.write_raw(key, raw, ttl_ns)?
+    val
+}

@@ -1,0 +1,86 @@
+namespace gantry_cli
+
+test "cli secret and key produce valid cryptographic keys" {
+    provide { std.sys.Random.Fixed, gantry.native.Live } {
+        let secret = generate_secret()?
+        assert secret.len() == 64
+        let signer = gantry.sign.Signer.from_str(secret)?
+        let tok = signer.sign("test", "hello")
+        assert signer.verify("test", tok) == .Some("hello")
+    }
+}
+
+test "cli scaffold_app writes complete houston + blood gantry app layout in memfs" {
+    provide { std.sys.Random.Fixed, std.sys.MemFs } {
+        let root = scaffold_app("shop", "/apps", true)?
+        assert root == "/apps/shop"
+        assert std.sys.Fs.exists("/apps/shop/package.blood")?
+        assert std.sys.Fs.exists("/apps/shop/bin/gantry")?
+        assert std.sys.Fs.exists("/apps/shop/Dockerfile")?
+        assert std.sys.Fs.exists("/apps/shop/compose.yml")?
+        assert std.sys.Fs.exists("/apps/shop/.env")?
+        assert std.sys.Fs.exists("/apps/shop/.githooks/pre-push")?
+        assert std.sys.Fs.exists("/apps/shop/src/config.blood")?
+        assert std.sys.Fs.exists("/apps/shop/src/main.blood")?
+        assert std.sys.Fs.exists("/apps/shop/test/features.yaml")?
+        assert std.sys.Fs.exists("/apps/shop/assets/public/404.html")?
+
+        let compose = std.sys.Fs.read_text("/apps/shop/compose.yml")?
+        assert compose.contains("x-houston:")
+        assert compose.contains("health: /up")
+        assert compose.contains("postgres:17-alpine")
+
+        let df = std.sys.Fs.read_text("/apps/shop/Dockerfile")?
+        assert df.contains("bin/gantry") && df.contains("watch")
+
+        // parse_package_meta discovers name & entry
+        let meta = parse_package_meta("/apps/shop")
+        assert meta == .Some(AppMeta { name: "shop", entry: "shop.main" })
+
+        // Generated app passes Gantry Strict with 0 violations!
+        let check_rep = gantry.devcheck.check_dir("/apps/shop")
+        assert !check_rep.strict_failed()
+    }
+}
+
+test "cli generators write migrations, resources, auth, storage, api-tokens, features, and hooks" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/proj")?
+
+        let mig = generate_migration("/proj", "create_articles", ["title:string:required", "views:int"])?
+        assert mig.starts_with("migrations/") && mig.ends_with("_create_articles.sql")
+        let mig_sql = std.sys.Fs.read_text(std.path.join("/proj", mig))?
+        assert mig_sql.contains("CREATE TABLE articles") && mig_sql.contains("lock_version") && mig_sql.contains("-- migrate:down")
+
+        let res_files = generate_resource("/proj", "posts", ["title:string:required", "body:text"])?
+        assert res_files.len() == 2
+        assert std.sys.Fs.exists("/proj/src/posts_resource.blood")?
+
+        let auth_files = generate_auth("/proj", true, true, true)?
+        assert auth_files.len() == 2
+        assert std.sys.Fs.exists("/proj/src/auth_config.blood")?
+
+        let st_files = generate_storage("/proj")?
+        assert st_files.len() == 1
+
+        let tok_files = generate_api_tokens("/proj")?
+        assert tok_files.len() == 1
+
+        let rt = gantry.web.Router.new()
+        rt.cached_get("/", 1u32)
+        rt.get("/posts", 2u32)
+        let fmsg = generate_features_from_routes("/proj", rt.routes())?
+        assert fmsg.contains("added 2")
+        let fyaml = std.sys.Fs.read_text("/proj/test/features.yaml")?
+        assert fyaml.contains("GET /posts")
+
+        let hook = install_hooks("/proj")?
+        assert std.sys.Fs.exists(hook)?
+
+        // tree_fingerprint detects file changes cleanly
+        let fp1 = tree_fingerprint("/proj")
+        std.sys.write_text("/proj/src/extra.blood", "namespace x\n")?
+        let fp2 = tree_fingerprint("/proj")
+        assert fp1 != fp2
+    }
+}

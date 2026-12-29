@@ -1,0 +1,420 @@
+namespace gantry.native
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    CryptoFailed
+    AuthFailed
+    EncodeFailed
+    InvalidInput
+}
+
+pub shareable extern service Sys {
+    fn sha256(data: [u8], mut out: [u8]) -> i32 = "gantry_native_sha256"
+    fn hmac_sha256(key: [u8], data: [u8], mut out: [u8]) -> i32 = "gantry_native_hmac_sha256"
+    fn ct_eq(a: [u8], b: [u8]) -> i32 = "gantry_native_ct_eq"
+    fn random_bytes(mut out: [u8]) -> i32 = "gantry_native_random_bytes"
+    fn argon2id(pw: [u8], salt: [u8], mem_kib: u32, ops: u32, mut out: [u8]) -> i32 = "gantry_native_argon2id"
+    fn bcrypt_verify(pw: [u8], stored: [u8]) -> i32 = "gantry_native_bcrypt_verify"
+    fn aes256gcm_seal(key: [u8], nonce: [u8], aad: [u8], plain: [u8], mut out: [u8], mut out_len: u64) -> i32 = "gantry_native_aes256gcm_seal"
+    fn aes256gcm_open(key: [u8], nonce: [u8], aad: [u8], sealed: [u8], mut out: [u8], mut out_len: u64) -> i32 = "gantry_native_aes256gcm_open"
+    fn webp_encode_rgba(rgba: [u8], w: u32, h: u32, quality: u32, mut out_len: u64) -> u64 = "gantry_native_webp_encode_rgba"
+    fn avif_encode_rgba(rgba: [u8], w: u32, h: u32, quality: u32, speed: u32, mut out_len: u64) -> u64 = "gantry_native_avif_encode_rgba"
+    fn buf_copy_and_free(handle: u64, mut dst: [u8]) -> i32 = "gantry_native_buf_copy_and_free"
+    fn curl_request(
+        method: [u8],
+        url: [u8],
+        packed_hdrs: [u8],
+        body: [u8],
+        connect_ms: u64,
+        total_ms: u64,
+        max_bytes: u64,
+        mut out_status: u32,
+        mut out_hdr_len: u64,
+        mut out_body_len: u64,
+        mut out_err_code: i32,
+    ) -> u64 = "gantry_native_curl_request"
+    fn curl_copy_and_free(handle: u64, mut hdr_dst: [u8], mut body_dst: [u8]) -> i32 = "gantry_native_curl_copy_and_free"
+}
+
+pub shareable service Native {
+    fn sha256(data: [u8]) -> [u8; 32]
+    fn hmac_sha256(key: [u8], data: [u8]) -> [u8; 32]
+    fn ct_eq(a: [u8], b: [u8]) -> bool
+    fn random_bytes(len: u64) -> Vec<u8> fails { Error }
+    fn argon2id(password: [u8], salt: [u8], mem_kib: u32, iterations: u32, out_len: u64) -> Vec<u8> fails { Error }
+    fn bcrypt_verify(password: [u8], stored_hash: [u8]) -> bool
+    fn aes256gcm_seal(key: [u8], nonce: [u8], aad: [u8], plain: [u8]) -> Vec<u8> fails { Error }
+    fn aes256gcm_open(key: [u8], nonce: [u8], aad: [u8], sealed: [u8]) -> Vec<u8> fails { Error }
+    fn webp_encode_rgba(rgba: [u8], w: u32, h: u32, quality: u32) -> Vec<u8> fails { Error }
+    fn avif_encode_rgba(rgba: [u8], w: u32, h: u32, quality: u32, speed: u32) -> Vec<u8> fails { Error }
+}
+
+pub layer Native.Live: Native needs { Sys } {
+    fn sha256(data: [u8]) -> [u8; 32] {
+        let out: [u8; 32] = [0u8; 32]
+        let _ = Sys.sha256(data, mut out)
+        out
+    }
+
+    fn hmac_sha256(key: [u8], data: [u8]) -> [u8; 32] {
+        let out: [u8; 32] = [0u8; 32]
+        let _ = Sys.hmac_sha256(key, data, mut out)
+        out
+    }
+
+    fn ct_eq(a: [u8], b: [u8]) -> bool {
+        Sys.ct_eq(a, b) == 1
+    }
+
+    fn random_bytes(len: u64) -> Vec<u8> fails { Error } {
+        let out = Vec.filled<u8>(len, 0u8)
+        if len > 0u64 {
+            let rc = Sys.random_bytes(mut out.items.slice_mut(0u64, len))
+            if rc != 0 {
+                fail Error.CryptoFailed
+            }
+        }
+        out
+    }
+
+    fn argon2id(password: [u8], salt: [u8], mem_kib: u32, iterations: u32, out_len: u64) -> Vec<u8> fails { Error } {
+        if out_len < 16u64 || out_len > 1024u64 || salt.len() != 16u64 {
+            fail Error.InvalidInput
+        }
+        let out = Vec.filled<u8>(out_len, 0u8)
+        let rc = Sys.argon2id(password, salt, mem_kib, iterations, mut out.items.slice_mut(0u64, out_len))
+        if rc != 0 {
+            fail Error.CryptoFailed
+        }
+        out
+    }
+
+    fn bcrypt_verify(password: [u8], stored_hash: [u8]) -> bool {
+        Sys.bcrypt_verify(password, stored_hash) == 1
+    }
+
+    fn aes256gcm_seal(key: [u8], nonce: [u8], aad: [u8], plain: [u8]) -> Vec<u8> fails { Error } {
+        if key.len() != 32u64 || nonce.len() != 12u64 {
+            fail Error.InvalidInput
+        }
+        let cap = plain.len() + 16u64
+        let out = Vec.filled<u8>(cap, 0u8)
+        let written: u64 = 0u64
+        let rc = Sys.aes256gcm_seal(key, nonce, aad, plain, mut out.items.slice_mut(0u64, cap), mut written)
+        if rc != 0 || written != cap {
+            fail Error.CryptoFailed
+        }
+        out
+    }
+
+    fn aes256gcm_open(key: [u8], nonce: [u8], aad: [u8], sealed: [u8]) -> Vec<u8> fails { Error } {
+        if key.len() != 32u64 || nonce.len() != 12u64 || sealed.len() < 16u64 {
+            fail Error.InvalidInput
+        }
+        let pt_len = sealed.len() - 16u64
+        let out = Vec.filled<u8>(pt_len, 0u8)
+        let written: u64 = 0u64
+        let rc = Sys.aes256gcm_open(key, nonce, aad, sealed, mut out.items.slice_mut(0u64, pt_len), mut written)
+        if rc != 0 || written != pt_len {
+            fail Error.AuthFailed
+        }
+        out
+    }
+
+    fn webp_encode_rgba(rgba: [u8], w: u32, h: u32, quality: u32) -> Vec<u8> fails { Error } {
+        let out_len: u64 = 0u64
+        let hnd = Sys.webp_encode_rgba(rgba, w, h, quality, mut out_len)
+        if hnd == 0u64 || out_len == 0u64 {
+            fail Error.EncodeFailed
+        }
+        let out = Vec.filled<u8>(out_len, 0u8)
+        let rc = Sys.buf_copy_and_free(hnd, mut out.items.slice_mut(0u64, out_len))
+        if rc != 0 {
+            fail Error.EncodeFailed
+        }
+        out
+    }
+
+    fn avif_encode_rgba(rgba: [u8], w: u32, h: u32, quality: u32, speed: u32) -> Vec<u8> fails { Error } {
+        let out_len: u64 = 0u64
+        let hnd = Sys.avif_encode_rgba(rgba, w, h, quality, speed, mut out_len)
+        if hnd == 0u64 || out_len == 0u64 {
+            fail Error.EncodeFailed
+        }
+        let out = Vec.filled<u8>(out_len, 0u8)
+        let rc = Sys.buf_copy_and_free(hnd, mut out.items.slice_mut(0u64, out_len))
+        if rc != 0 {
+            fail Error.EncodeFailed
+        }
+        out
+    }
+}
+
+pub bundle Live = { Sys, Native.Live }
+
+priv struct CurlBodySlot {
+    gen: u32
+    active: bool
+    data: Vec<u8>
+    pos: u64
+}
+
+priv struct CurlPool {
+    cap: http.BodyMintCap
+    next_gen: u32
+    slots: Vec<CurlBodySlot>
+}
+
+priv fn new_curl_pool() -> std.sync.Mutex<CurlPool> {
+    std.sync.Mutex.new(CurlPool {
+        cap: http.next_client_issuer(),
+        next_gen: 1u32,
+        slots: [],
+    })
+}
+
+priv fn drop_curl_pool(move m: std.sync.Mutex<CurlPool>) {
+    let _ = std.sync.Mutex.into_inner(move m)
+}
+
+priv fn curl_method_str(m: http.Method) -> str {
+    match m {
+        .Get => "GET",
+        .Head => "HEAD",
+        .Post => "POST",
+        .Put => "PUT",
+        .Delete => "DELETE",
+        .Patch => "PATCH",
+        .Options => "OPTIONS",
+        .Connect => "CONNECT",
+        .Trace => "TRACE",
+        .Query => "QUERY",
+    }
+}
+
+priv fn pack_curl_headers(req: http.ClientRequest) -> Vec<u8> {
+    let buf = std.bytes.Bytes.new()
+    let has_ct = false
+    for h in req.headers.entries() {
+        if std.text.ascii_lower_str(h.name) == "content-type" {
+            has_ct = true
+        }
+        buf.push_str(h.name)
+        buf.push_str(": ")
+        buf.push_bytes(h.value)
+        buf.push_byte(0u8)
+    }
+    if !has_ct {
+        match req.body {
+            .Json { .. } => {
+                buf.push_str("Content-Type: application/json")
+                buf.push_byte(0u8)
+            }
+            .Text { .. } => {
+                buf.push_str("Content-Type: text/plain; charset=utf-8")
+                buf.push_byte(0u8)
+            }
+            _ => (),
+        }
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+priv fn curl_body_bytes(b: http.ClientBody) -> Vec<u8> {
+    match b {
+        .Empty => [],
+        .Bytes { data } => data.clone(),
+        .Text { data } => std.bytes.of_str(data),
+        .Json { data } => std.bytes.of_str(data),
+    }
+}
+
+priv fn unpack_curl_headers(raw: [u8]) -> http.ClientHeaders {
+    let hdrs = http.ClientHeaders.new()
+    let pos: u64 = 0u64
+    let n = raw.len()
+    while pos < n {
+        let name_start = pos
+        while pos < n && raw[pos] != 0u8 {
+            pos += 1u64
+        }
+        let name_end = pos
+        if pos < n { pos += 1u64 }
+        let val_start = pos
+        while pos < n && raw[pos] != 0u8 {
+            pos += 1u64
+        }
+        let val_end = pos
+        if pos < n { pos += 1u64 }
+        if name_end > name_start {
+            let name = std.text.from_utf8_slice(raw[name_start..name_end]) ?? ""
+            let val = raw[val_start..val_end]
+            if !name.is_empty() {
+                let _ = try { hdrs.append_bytes(name, val)?; true } catch { _ => false }
+            }
+        }
+    }
+    hdrs
+}
+
+priv fn curl_map_error(req: http.ClientRequest, code: i32) -> http.ClientError {
+    if code == 6 {
+        return http.ClientError.Response {
+            method: req.method,
+            url: req.url.clone(),
+            status: 0u16,
+            headers: http.ClientHeaders.new(),
+            body: [],
+            kind: http.ResponseError.BodyTooLarge { seen: req.max_response_bytes + 1u64, max: req.max_response_bytes },
+        }
+    }
+    let kind = match code {
+        1 => http.RequestError.InvalidUrl { detail: "invalid URL" },
+        2 => http.RequestError.Dns { host: "", detail: "DNS resolution failed" },
+        3 => http.RequestError.Connect { detail: "connection failed" },
+        4 => http.RequestError.Tls { kind: http.TlsErrorKind.Handshake, detail: "TLS verification or handshake failed" },
+        5 => http.RequestError.Timeout { phase: http.TimeoutPhase.Total },
+        _ => http.RequestError.Transport { detail: "libcurl transport error" },
+    }
+    http.ClientError.Request {
+        method: req.method,
+        url: req.url.clone(),
+        kind,
+    }
+}
+
+priv fn curl_execute_raw(req: http.ClientRequest) -> (u16, http.ClientHeaders, Vec<u8>) needs { Sys } fails { http.ClientError } {
+    let method_bytes = std.bytes.of_str(curl_method_str(req.method))
+    let url_bytes = std.bytes.of_str(req.url)
+    let hdr_bytes = pack_curl_headers(req)
+    let body_bytes = curl_body_bytes(req.body)
+    let status: u32 = 0u32
+    let hdr_len: u64 = 0u64
+    let body_len: u64 = 0u64
+    let err_code: i32 = 0
+    let hnd = Sys.curl_request(
+        method_bytes,
+        url_bytes,
+        hdr_bytes,
+        body_bytes,
+        req.timeout.connect_ms,
+        req.timeout.total_ms,
+        req.max_response_bytes,
+        mut status,
+        mut hdr_len,
+        mut body_len,
+        mut err_code,
+    )
+    if hnd == 0u64 || err_code != 0 {
+        fail curl_map_error(req, err_code)
+    }
+    let raw_hdrs = Vec.filled<u8>(hdr_len, 0u8)
+    let raw_body = Vec.filled<u8>(body_len, 0u8)
+    let rc = Sys.curl_copy_and_free(
+        hnd,
+        mut raw_hdrs.items.slice_mut(0u64, hdr_len),
+        mut raw_body.items.slice_mut(0u64, body_len),
+    )
+    if rc != 0 {
+        fail curl_map_error(req, 7)
+    }
+    let parsed_hdrs = unpack_curl_headers(raw_hdrs)
+    (status.to_u16(), move parsed_hdrs, move raw_body)
+}
+
+pub layer CurlClient: http.Client needs { Sys } {
+    let pool: std.sync.Mutex<CurlPool> = new_curl_pool()
+    defer drop_curl_pool(move pool)
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        let (status, hdrs, body) = curl_execute_raw(req)?
+        let handle = pool.with { mut p =>
+            let gen = p.next_gen
+            p.next_gen += 1u32
+            let slot_idx: Option<u32> = .None
+            for i in 0..p.slots.len() {
+                if !p.slots[i].active {
+                    slot_idx = .Some(i.to_u32())
+                    break
+                }
+            }
+            let slot = match slot_idx {
+                .Some(s) => {
+                    p.slots[s.to_u64()] = CurlBodySlot { gen, active: true, data: move body, pos: 0u64 }
+                    s
+                }
+                .None => {
+                    let s = p.slots.len().to_u32()
+                    p.slots.push(CurlBodySlot { gen, active: true, data: move body, pos: 0u64 })
+                    s
+                }
+            }
+            http.BodyHandle.mint(p.cap, slot, gen)
+        }
+        http.OpenedResponse.new(status, move hdrs, move handle)
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let res: Option<http.ClientBodyChunk> = pool.with { mut p =>
+            let .Some(parts) = http.BodyHandle.parts(p.cap, handle) else { return .None }
+            let slot = parts.0.to_u64()
+            let gen = parts.1
+            if slot >= p.slots.len() || !p.slots[slot].active || p.slots[slot].gen != gen {
+                return .None
+            }
+            let cur_pos = p.slots[slot].pos
+            let total = p.slots[slot].data.len()
+            if cur_pos >= total {
+                return .Some(http.ClientBodyChunk { data: [], done: true })
+            }
+            let limit = if max_bytes == 0u64 { total - cur_pos } else { std.num.min<u64>(max_bytes, total - cur_pos) }
+            let chunk: Vec<u8> = []
+            for i in cur_pos..(cur_pos + limit) {
+                chunk.push(p.slots[slot].data[i])
+            }
+            p.slots[slot].pos = cur_pos + limit
+            let done = p.slots[slot].pos >= total
+            .Some(http.ClientBodyChunk { data: move chunk, done })
+        }
+        match res {
+            .Some(c) => c,
+            .None => fail http.invalid_body_handle_error(http.Method.Get, "", "invalid curl body handle"),
+        }
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        let ok = pool.with { mut p =>
+            let .Some(parts) = http.BodyHandle.unpack(p.cap, move handle) else { return false }
+            let slot = parts.0.to_u64()
+            let gen = parts.1
+            if slot >= p.slots.len() || !p.slots[slot].active || p.slots[slot].gen != gen {
+                return false
+            }
+            p.slots[slot] = CurlBodySlot { gen: 0u32, active: false, data: [], pos: 0u64 }
+            true
+        }
+        if !ok {
+            fail http.invalid_body_handle_error(http.Method.Get, "", "invalid curl body handle")
+        }
+    }
+
+    fn execute_all(reqs: [http.ClientRequest], _max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
+        for req in reqs {
+            let r: Result<http.ClientResponse, http.ClientError> = try {
+                let (status, hdrs, body) = curl_execute_raw(req)?
+                .Ok(http.ClientResponse {
+                    status,
+                    headers: move hdrs,
+                    body: move body,
+                    method: req.method,
+                    url: req.url.clone(),
+                })
+            } catch {
+                e => .Err(e),
+            }
+            out.push(move r)
+        }
+        out
+    }
+}

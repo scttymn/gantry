@@ -1,0 +1,75 @@
+namespace gantry.ws
+
+test "ws hub rooms, limits, broadcast frame encoding, and drop_oldest" {
+    let hub = Hub.new(Options {
+        max_clients_per_ip: 2u64,
+        max_room_clients: 2u64,
+        send_buffer: 2u64,
+        drop_oldest: true,
+    })
+
+    hub.join("c1", "room:a", "10.0.0.1")?
+    hub.join("c2", "room:a", "10.0.0.1")?
+
+    // IP limit enforced
+    let ip_full = try {
+        hub.join("c3", "room:b", "10.0.0.1")?
+        false
+    } catch {
+        Error.IpFull => true,
+        _ => false,
+    }
+    assert ip_full
+
+    // Room limit enforced
+    let room_full = try {
+        hub.join("c3", "room:a", "10.0.0.2")?
+        false
+    } catch {
+        Error.RoomFull => true,
+        _ => false,
+    }
+    assert room_full
+
+    // Broadcast excludes sender and encodes valid RFC 6455 frames
+    assert hub.broadcast("room:a", std.bytes.of_str("msg1"), "c1") == 1
+    assert hub.broadcast("room:a", std.bytes.of_str("msg2"), "c1") == 1
+    assert hub.broadcast("room:a", std.bytes.of_str("msg3"), "c1") == 1
+
+    // drop_oldest kept msg2 and msg3
+    let frames = hub.drain_client("c2")
+    assert frames.len() == 2
+    assert match http.ws_decode_frame(frames[0], 1024u64) {
+        .Frame { frame, .. } => std.text.from_utf8(frame.payload)? == "msg2",
+        _ => false,
+    }
+    assert match http.ws_decode_frame(frames[1], 1024u64) {
+        .Frame { frame, .. } => std.text.from_utf8(frame.payload)? == "msg3",
+        _ => false,
+    }
+    assert hub.stats().dropped_frames == 1
+}
+
+test "ws hub broadcast_latest coalesces bursts to once per interval" {
+    provide { std.sys.Clock.Test } {
+        let hub = Hub.new()
+        hub.join("viewer", "game:1")?
+
+        let interval = 1_000_000_000u64
+        assert hub.broadcast_latest("game:1", "board", interval, std.bytes.of_str("state-1"))
+        assert !hub.broadcast_latest("game:1", "board", interval, std.bytes.of_str("state-2"))
+        assert !hub.broadcast_latest("game:1", "board", interval, std.bytes.of_str("state-3"))
+
+        assert hub.flush_coalesced() == 0
+        std.sys.Clock.Test.advance(std.time.seconds(2))
+        assert hub.flush_coalesced() == 1
+
+        let frames = hub.drain_client("viewer")
+        assert frames.len() == 2
+        assert match http.ws_decode_frame(frames[1], 1024u64) {
+            .Frame { frame, .. } => std.text.from_utf8(frame.payload)? == "state-3",
+            _ => false,
+        }
+        assert hub.stats().coalesced_updates == 2
+    }
+}

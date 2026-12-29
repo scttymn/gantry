@@ -1,0 +1,54 @@
+features:
+  - name: public_pages
+    routes: [GET /, GET /about, GET /programs, GET /pricing, GET /blue-springs-crossfit, GET /oak-grove-crossfit, GET /lees-summit-crossfit, GET /schedule, GET /wod, GET /privacy-policy, GET /terms-of-use]
+    role: public
+    cacheable: true
+    visit:
+      - path: /
+        selector: h1
+      - path: /about
+        selector: h1
+      - path: /programs
+        selector: h1
+      - path: /pricing
+        selector: h1
+      - path: /blue-springs-crossfit
+        selector: h1
+      - path: /oak-grove-crossfit
+        selector: h1
+      - path: /lees-summit-crossfit
+        selector: h1
+      - path: /schedule
+        selector: h1
+      - path: /wod
+        selector: main
+      - path: /privacy-policy
+        selector: h1
+      - path: /terms-of-use
+        selector: h1
+  - name: icons_and_seo
+    routes: [GET /favicon.svg, GET /manifest.json, GET /robots.txt, GET /sitemap.xml]
+    role: public
+    cacheable: true
+  - name: static_and_photos
+    routes: ["GET /assets/{path...}", "GET /photos/{path...}", GET /app-icon.png, GET /app-icon-192.png, GET /og-image.jpg]
+    role: public
+  - name: legacy_redirects
+    routes: [GET /membership-pricing-request, GET /membership-pricing-request/, GET /programs/crossfit, GET /programs/crossfit/, GET /programs/recovery, GET /programs/recovery/, GET /programs/personal-training, GET /programs/personal-training/, GET /programs/drop-in, GET /programs/drop-in/, GET /programs/get-started, GET /programs/get-started/, GET /coaches, GET /coaches/, GET /coach-bio-request, GET /coach-bio-request/, GET /contact, GET /contact/, GET /locations/grain-valley, GET /locations/grain-valley/, GET /blog, GET /blog/, GET /hsa-fsa, GET /hsa-fsa/, GET /appointments, GET /appointments/, GET /membership-pause-request, GET /membership-pause-request/, GET /membership-cancellation-request, GET /membership-cancellation-request/, GET /multi-location-homepage, GET /multi-location-homepage/, GET /home---self-book, GET /home---self-book/]
+    role: public
+  - name: error_pages
+    routes: [GET /404, GET /422, GET /500]
+    role: public
+  - name: auth
+    routes: [GET /login, POST /login, POST /logout, GET /passwords/new, POST /passwords, "GET /passwords/{token}/edit", "PUT /passwords/{token}", "PATCH /passwords/{token}"]
+    role: public
+  - name: admin
+    routes: [GET /admin, POST /admin/schedule/refresh, "GET /admin/{rest...}", GET /admin/pillars, GET /admin/pillars/new, POST /admin/pillars, "GET /admin/pillars/{id}/edit", "PATCH /admin/pillars/{id}", "PUT /admin/pillars/{id}", "DELETE /admin/pillars/{id}", GET /admin/services, GET /admin/services/new, POST /admin/services, "GET /admin/services/{id}/edit", "PATCH /admin/services/{id}", "PUT /admin/services/{id}", "DELETE /admin/services/{id}", GET /admin/steps, GET /admin/steps/new, POST /admin/steps, "GET /admin/steps/{id}/edit", "PATCH /admin/steps/{id}", "PUT /admin/steps/{id}", "DELETE /admin/steps/{id}", GET /admin/membership_options, GET /admin/membership_options/new, POST /admin/membership_options, "GET /admin/membership_options/{id}/edit", "PATCH /admin/membership_options/{id}", "PUT /admin/membership_options/{id}", "DELETE /admin/membership_options/{id}", GET /admin/staff_members, GET /admin/staff_members/new, POST /admin/staff_members, "GET /admin/staff_members/{id}/edit", "PATCH /admin/staff_members/{id}", "PUT /admin/staff_members/{id}", "DELETE /admin/staff_members/{id}", GET /admin/faqs, GET /admin/faqs/new, POST /admin/faqs, "GET /admin/faqs/{id}/edit", "PATCH /admin/faqs/{id}", "PUT /admin/faqs/{id}", "DELETE /admin/faqs/{id}", GET /admin/users, GET /admin/users/new, POST /admin/users, "GET /admin/users/{id}/edit", "PATCH /admin/users/{id}", "PUT /admin/users/{id}", "DELETE /admin/users/{id}", GET /admin/site/edit, "GET /admin/site/{section}/edit", "PATCH /admin/site/{section}", "PUT /admin/site/{section}", GET /admin/announcement/edit, PATCH /admin/announcement, PUT /admin/announcement, GET /admin/settings, GET /admin/settings/edit, GET /admin/settings/theme/edit, PATCH /admin/settings/theme, PUT /admin/settings/theme, GET /admin/settings/theme/preview, GET /admin/settings/photos/edit, PATCH /admin/settings/photos, PUT /admin/settings/photos, GET /admin/settings/pushpress/edit, PATCH /admin/settings/pushpress, PUT /admin/settings/pushpress, GET /admin/settings/instagram/edit, PATCH /admin/settings/instagram/feed, PUT /admin/settings/instagram/feed, DELETE /admin/settings/instagram]
+    role: signed-in
+    visit:
+      - path: /admin
+        selector: h1
+      - path: /admin/services
+        selector: h1
+      - path: /admin/settings/theme/edit
+        selector: h1
