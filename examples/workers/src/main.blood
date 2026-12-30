@@ -34,7 +34,11 @@ priv fn setup() needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { gantry.jo
 priv fn add_from_lines(path: str, stop: std.sync.WaitFlag) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, gantry.native.Native } {
     let lines = std.io.StdinLineReader.new(.{})
     while !stop.is_set() {
-        let line = try { lines.next_line()? } catch { _ => .None }
+        let line = try {
+            lines.next_line()?
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } | std.io.TooLong { .. } => .None,
+        }
         let .Some(text) = line else { break }
         let words = text.trim().split(" ")
         if words.len() < 2u64 { continue }
@@ -43,7 +47,10 @@ priv fn add_from_lines(path: str, stop: std.sync.WaitFlag) needs { std.sys.Fs, s
                 let _ = gantry.jobs.enqueue(words[0].clone(), "{}", gantry.jobs.EnqueueOpts { queue: words[1].clone() })?
             }
         } catch {
-            _ => std.sys.Stdio.eprintln("could not add ${words[0]}"),
+            gantry.jobs.Error.InvalidCron { .. }
+            | gantry.jobs.Error.StaleFence
+            | gantry.jobs.Error.Db(_) => std.sys.Stdio.eprintln("could not add ${words[0]}"),
+            err => std.sys.Stdio.eprintln("could not open the database: $err"),
         }
     }
     stop.notify_all()
@@ -62,8 +69,12 @@ priv fn work(path: str, group: str, proc_id: str) -> u8 needs { std.sys.Fs, std.
             }
             return 0u8
         } catch {
-            _ => {
-                std.sys.Stdio.eprintln("working: could not open the database or report back")
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("working: could not report back: $kind")
+                return 1u8
+            }
+            err => {
+                std.sys.Stdio.eprintln("working: could not open the database: $err")
                 return 1u8
             }
         }
@@ -82,8 +93,30 @@ pub fn main() -> u8 {
         try {
             provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}) } { setup()? }
         } catch {
-            _ => {
-                std.sys.Stdio.eprintln("could not set up the database")
+            gantry.jobs.Error.InvalidCron { .. } | gantry.jobs.Error.StaleFence => return 1u8,
+            gantry.jobs.Error.Db(e) => {
+                std.sys.Stdio.eprintln("could not set up the jobs: $e")
+                return 1u8
+            }
+            gantry.db.Error.Sql(e) => {
+                std.sys.Stdio.eprintln("could not set up the runs: $e")
+                return 1u8
+            }
+            gantry.db.Error.Io(e) => {
+                std.sys.Stdio.eprintln("could not set up the runs: $e")
+                return 1u8
+            }
+            gantry.db.Error.InvalidUrl { .. }
+            | gantry.db.Error.InvalidMigration { .. }
+            | gantry.db.Error.DuplicateVersion { .. }
+            | gantry.db.Error.UnknownAppliedVersion { .. }
+            | gantry.db.Error.Irreversible { .. }
+            | gantry.db.Error.InvalidTableName { .. }
+            | gantry.db.Error.Stale
+            | gantry.db.Error.NoVersion
+            | gantry.db.Error.MalformedUtf8 => return 1u8,
+            err => {
+                std.sys.Stdio.eprintln("could not open the database: $err")
                 return 1u8
             }
         }

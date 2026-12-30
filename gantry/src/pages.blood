@@ -17,7 +17,11 @@ priv fn Pages.dir(p: Pages) -> str { std.path.join(p.root, p.release) }
 priv fn Pages.file(p: Pages, name: str) -> str { std.path.join(p.dir(), name) }
 
 pub fn Pages.read(p: Pages, name: str) -> Option<str> needs { std.sys.Fs } {
-    try { .Some(std.sys.Fs.read_text(p.file(name))?) } catch { _ => .None }
+    try {
+        .Some(std.sys.Fs.read_text(p.file(name))?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
 }
 
 pub fn Pages.html(p: Pages, name: str) -> Option<html.Html> needs { std.sys.Fs } {
@@ -42,7 +46,12 @@ priv fn Pages.saved(p: Pages, name: str) -> Option<str> needs { std.sys.Fs } {
     try {
         .Some(std.text.from_utf8(gantry.compress.gunzip_bytes(std.sys.Fs.read(p.file("$name.gz"))?)?)?)
     } catch {
-        _ => .None
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+        std.compress.gzip.Error.BadMagic
+        | std.compress.gzip.Error.Corrupt
+        | std.compress.gzip.Error.Truncated
+        | std.compress.gzip.Error.ChecksumMismatch
+        | std.compress.gzip.Error.OutputTooLarge => .None,
     }
 }
 

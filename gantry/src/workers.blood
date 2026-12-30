@@ -215,11 +215,11 @@ priv fn stop_late(
             continue
         }
         try {
-            let _ = gantry.jobs.fail_job(r.id, proc_id, "stopped after ${lane.limit_secs} seconds", lane.tries)?
-            std.sys.Stdio.eprintln("gantry.workers: ${r.name} was stopped after ${lane.limit_secs} seconds")
+            let next = if gantry.jobs.fail_job(r.id, proc_id, "stopped after ${lane.limit_secs} seconds", lane.tries)? { "will try again" } else { "gave up" }
+            std.sys.Stdio.eprintln("gantry.workers: ${r.name} was stopped after ${lane.limit_secs} seconds, $next")
             stopped = true
         } catch {
-            gantry.jobs.Error.StaleFence => {}
+            gantry.jobs.Error.StaleFence => std.sys.Stdio.eprintln("gantry.workers: ${r.name} finished just as its time was up"),
             other => {
                 if !stopped { fail other }
                 std.sys.Stdio.eprintln("gantry.workers: ${r.name}: $other")

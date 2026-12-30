@@ -498,7 +498,7 @@ test "admin auth guard, full CMS CRUD, multipart photo upload and serving, site 
 test "features.yaml matches all routes and passes gantry.testkit.verify_features" {
     let yaml = ""
     provide { std.sys.SystemFs } {
-        yaml = std.sys.Fs.read_text("web/test/features.yaml")?
+        yaml = std.sys.Fs.read_text("examples/valleybuiltcrossfit/test/features.yaml")?
     }
     let features = gantry.testkit.parse_features_yaml(yaml)?
     provide {
@@ -542,8 +542,8 @@ test "features.yaml matches all routes and passes gantry.testkit.verify_features
 
 test "gantry strict check reports zero violations for valleybuiltcrossfit" {
     provide { std.sys.SystemFs } {
-        let dir = if std.sys.Fs.exists("web/package.blood")? {
-            "web"
+        let dir = if std.sys.Fs.exists("examples/valleybuiltcrossfit/package.blood")? {
+            "examples/valleybuiltcrossfit"
         } else {
             "."
         }
