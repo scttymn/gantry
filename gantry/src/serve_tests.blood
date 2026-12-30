@@ -18,7 +18,7 @@ priv layer PlainWorker: http.WorkerHandler {
     }
 }
 
-priv fn answers_on_one_connection(port: u16, requests: [str]) -> Vec<str> needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.tasks.Cancelled } {
+priv fn answers_on_one_connection(port: u16, requests: [str], extra: str = "") -> Vec<str> needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError, std.tasks.Cancelled } {
     let at = std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port)
     let tries = 0u64
     let conn = loop {
@@ -35,7 +35,7 @@ priv fn answers_on_one_connection(port: u16, requests: [str]) -> Vec<str> needs 
     defer std.sys.Net.close_quiet(move conn)
     let out: Vec<str> = []
     for request in requests {
-        std.sys.Net.send(conn, std.bytes.of_str("$request HTTP/1.1\r\nHost: a.test\r\nContent-Length: 0\r\n\r\n"))?
+        std.sys.Net.send(conn, std.bytes.of_str("$request HTTP/1.1\r\nHost: a.test\r\n${extra}Content-Length: 0\r\n\r\n"))?
         let acc = std.bytes.Bytes.new()
         while !(acc.to_str() ?? "").contains(";") {
             if std.sys.Net.recv_upto(conn, mut acc, 4096u64)? == 0u64 { return out }
@@ -74,6 +74,47 @@ test "a browser can ask for many pages over one connection" {
             }
             answers = try {
                 answers_on_one_connection(port, requests)?
+            } catch {
+                std.sys.IoError { kind, .. } => ["broken: $kind"],
+                std.tasks.Cancelled { .. } => ["cancelled"],
+            }
+            stop.notify_all()
+            std.tasks.Task.join_ok(move serving)
+        }
+        std.sync.WaitFlag.close(move stop)
+        assert answers.len() == paths.len()
+        for i in 0u64..paths.len() { assert answers[i].contains("answer from ${paths[i]};") }
+    }
+}
+
+test "a browser with many cookies gets through, behind proxies that add their own headers" {
+    provide { std.sys.Host, gantry.native.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let port = spare_port()?
+        let paths = ["/quick", "/slow"]
+        let headers = ""
+        for i in 0u64..100u64 { headers = "${headers}X-Added-$i: by a proxy\r\n" }
+        let long = "x"
+        for _ in 0u64..11u64 { long = "$long$long" }
+        for i in 0u64..20u64 { headers = "${headers}Cookie: kept$i=$long\r\n" }
+        let stop = std.sync.WaitFlag.new()
+        let answers: Vec<str> = []
+        let requests: Vec<str> = []
+        for path in paths { requests.push("GET $path") }
+        scope {
+            let serving = fork {
+                try {
+                    provide { http.SseHub.Memory(http.SseHubConfig {}), PeerBook, PlainPages, PlainWorker } {
+                        serve_until(stop, "127.0.0.1:$port", ServeOptions { workers: 1u64, drain_ms: 100u64 })?
+                    }
+                } catch {
+                    std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("serving: $kind"),
+                    ServeError.Io(e) => std.sys.Stdio.eprintln("serving: $e"),
+                    ServeError.Routes(e) => std.sys.Stdio.eprintln("serving: $e"),
+                    ServeError.TooManyWorkers => std.sys.Stdio.eprintln("serving: too many workers"),
+                }
+            }
+            answers = try {
+                answers_on_one_connection(port, requests, headers)?
             } catch {
                 std.sys.IoError { kind, .. } => ["broken: $kind"],
                 std.tasks.Cancelled { .. } => ["cancelled"],
