@@ -95,6 +95,9 @@ pub fn compress_response(req: http.Request, move resp: http.Response) -> http.Re
         return out
     }
     let gz = std.compress.gzip.compress(raw)
+    if gz.len() >= raw.len() {
+        return out
+    }
     let status = out.status
     let content_type = out.content_type
     let headers = out.headers
