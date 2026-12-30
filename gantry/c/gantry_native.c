@@ -2,9 +2,11 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 #include <malloc.h>
 #include <pthread.h>
+#include <dlfcn.h>
 #include <time.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -14,13 +16,30 @@
 #include <sodium.h>
 #include <openssl/evp.h>
 #include <crypt.h>
-#include <webp/encode.h>
 #include <avif/avif.h>
+#if defined(__has_include) && __has_include(<libheif/heif.h>)
 #include <libheif/heif.h>
+#else
+struct heif_context;
+struct heif_image_handle;
+struct heif_image;
+struct heif_reading_options;
+struct heif_decoding_options;
+enum heif_error_code { heif_error_Ok = 0 };
+enum heif_colorspace { heif_colorspace_RGB = 1 };
+enum heif_chroma { heif_chroma_interleaved_RGBA = 11 };
+enum heif_channel { heif_channel_interleaved = 10 };
+struct heif_error {
+    int code;
+    int subcode;
+    const char *message;
+};
+#endif
 #include <curl/curl.h>
 
 static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
 static int g_init_ok = 0;
+static pthread_mutex_t g_argon2_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static void do_init(void) {
     if (sodium_init() < 0) {
@@ -133,7 +152,8 @@ int32_t gantry_native_argon2id(
         return -1;
     }
     const char *p = (pw && pw_len > 0) ? (const char *)pw : (const char *)&EMPTY_BYTE;
-    if (crypto_pwhash(
+    pthread_mutex_lock(&g_argon2_mu);
+    int rc = crypto_pwhash(
             out,
             (unsigned long long)out_len,
             p,
@@ -141,7 +161,9 @@ int32_t gantry_native_argon2id(
             salt,
             (unsigned long long)ops,
             memlimit,
-            crypto_pwhash_ALG_ARGON2ID13) != 0) {
+            crypto_pwhash_ALG_ARGON2ID13);
+    pthread_mutex_unlock(&g_argon2_mu);
+    if (rc != 0) {
         return -1;
     }
     return 0;
@@ -337,8 +359,167 @@ int32_t gantry_native_aes256gcm_open(
 }
 
 /* -------------------------------------------------------------------------- */
-/* Lossy WebP & AVIF Image Codecs (libwebp + libavif)                         */
+/* Lossy WebP, AVIF & HEIF Image Codecs (lazy dlopen: zero startup RSS)       */
 /* -------------------------------------------------------------------------- */
+
+static void *dlopen_first(const char *label, const char *const *names) {
+    char errs[1024] = "";
+    size_t len = 0;
+    for (size_t i = 0; names[i] != NULL; i++) {
+        void *h = dlopen(names[i], RTLD_LAZY | RTLD_LOCAL);
+        if (h) {
+            return h;
+        }
+        const char *e = dlerror();
+        int n = snprintf(errs + len, sizeof(errs) - len, "%s%s",
+                         len ? "; " : "", e ? e : "unknown error");
+        if (n > 0) {
+            len += (size_t)n;
+            if (len >= sizeof(errs)) {
+                len = sizeof(errs) - 1;
+            }
+        }
+    }
+    fprintf(stderr, "gantry_native: failed to load %s: %s\n", label, errs);
+    return NULL;
+}
+
+typedef struct {
+    size_t (*encode_rgba)(const uint8_t *, int, int, int, float, uint8_t **);
+    void (*free_fn)(void *);
+    int ok;
+} WebpApi;
+
+static pthread_once_t g_webp_once = PTHREAD_ONCE_INIT;
+static WebpApi g_webp;
+
+static void load_webp_once(void) {
+    static const char *const names[] = { "libwebp.so.7", "libwebp.so", "libwebp.dylib", NULL };
+    void *h = dlopen_first("libwebp", names);
+    if (!h) {
+        return;
+    }
+    g_webp.encode_rgba = (size_t (*)(const uint8_t *, int, int, int, float, uint8_t **))dlsym(h, "WebPEncodeRGBA");
+    g_webp.free_fn = (void (*)(void *))dlsym(h, "WebPFree");
+    if (g_webp.encode_rgba && g_webp.free_fn) {
+        g_webp.ok = 1;
+    } else {
+        fprintf(stderr, "gantry_native: libwebp loaded but required symbols are missing\n");
+    }
+}
+
+static int ensure_webp(void) {
+    pthread_once(&g_webp_once, load_webp_once);
+    return g_webp.ok;
+}
+
+typedef struct {
+    const char *(*version)(void);
+    avifImage *(*image_create)(uint32_t, uint32_t, uint32_t, avifPixelFormat);
+    void (*image_destroy)(avifImage *);
+    void (*rgb_set_defaults)(avifRGBImage *, const avifImage *);
+    avifResult (*rgb_to_yuv)(avifImage *, const avifRGBImage *);
+    avifEncoder *(*encoder_create)(void);
+    void (*encoder_destroy)(avifEncoder *);
+    avifResult (*encoder_write)(avifEncoder *, const avifImage *, avifRWData *);
+    void (*rw_data_free)(avifRWData *);
+    int ok;
+} AvifApi;
+
+static pthread_once_t g_avif_once = PTHREAD_ONCE_INIT;
+static AvifApi g_avif;
+
+static void load_avif_once(void) {
+    static const char *const names[] = { "libavif.so.16", "libavif.16.dylib", NULL };
+    void *h = dlopen_first("libavif", names);
+    if (!h) {
+        return;
+    }
+    g_avif.version = (const char *(*)(void))dlsym(h, "avifVersion");
+    g_avif.image_create = (avifImage *(*)(uint32_t, uint32_t, uint32_t, avifPixelFormat))dlsym(h, "avifImageCreate");
+    g_avif.image_destroy = (void (*)(avifImage *))dlsym(h, "avifImageDestroy");
+    g_avif.rgb_set_defaults = (void (*)(avifRGBImage *, const avifImage *))dlsym(h, "avifRGBImageSetDefaults");
+    g_avif.rgb_to_yuv = (avifResult (*)(avifImage *, const avifRGBImage *))dlsym(h, "avifImageRGBToYUV");
+    g_avif.encoder_create = (avifEncoder *(*)(void))dlsym(h, "avifEncoderCreate");
+    g_avif.encoder_destroy = (void (*)(avifEncoder *))dlsym(h, "avifEncoderDestroy");
+    g_avif.encoder_write = (avifResult (*)(avifEncoder *, const avifImage *, avifRWData *))dlsym(h, "avifEncoderWrite");
+    g_avif.rw_data_free = (void (*)(avifRWData *))dlsym(h, "avifRWDataFree");
+    if (g_avif.version && g_avif.image_create && g_avif.image_destroy && g_avif.rgb_set_defaults &&
+        g_avif.rgb_to_yuv && g_avif.encoder_create && g_avif.encoder_destroy &&
+        g_avif.encoder_write && g_avif.rw_data_free) {
+        const char *ver = g_avif.version();
+        char want_prefix[16];
+        snprintf(want_prefix, sizeof(want_prefix), "%d.", AVIF_VERSION_MAJOR);
+        if (ver && strncmp(ver, want_prefix, strlen(want_prefix)) == 0) {
+            g_avif.ok = 1;
+        } else {
+            fprintf(stderr, "gantry_native: libavif ABI mismatch (got %s, expected %s*)\n",
+                    ver ? ver : "null", want_prefix);
+        }
+    } else {
+        fprintf(stderr, "gantry_native: libavif loaded but required symbols are missing\n");
+    }
+}
+
+static int ensure_avif(void) {
+    pthread_once(&g_avif_once, load_avif_once);
+    return g_avif.ok;
+}
+
+typedef struct {
+    struct heif_context *(*context_alloc)(void);
+    void (*context_free)(struct heif_context *);
+    void (*set_max_size)(struct heif_context *, int);
+    struct heif_error (*read_from_memory)(struct heif_context *, const void *, size_t, const struct heif_reading_options *);
+    struct heif_error (*get_primary_handle)(struct heif_context *, struct heif_image_handle **);
+    int (*handle_get_width)(const struct heif_image_handle *);
+    int (*handle_get_height)(const struct heif_image_handle *);
+    void (*handle_release)(const struct heif_image_handle *);
+    struct heif_error (*decode_image)(const struct heif_image_handle *, struct heif_image **, enum heif_colorspace, enum heif_chroma, const struct heif_decoding_options *);
+    int (*image_get_primary_width)(const struct heif_image *);
+    int (*image_get_primary_height)(const struct heif_image *);
+    const uint8_t *(*image_get_plane_ro)(const struct heif_image *, enum heif_channel, int *);
+    void (*image_release)(const struct heif_image *);
+    int ok;
+} HeifApi;
+
+static pthread_once_t g_heif_once = PTHREAD_ONCE_INIT;
+static HeifApi g_heif;
+
+static void load_heif_once(void) {
+    static const char *const names[] = { "libheif.so.1", "libheif.so", "libheif.dylib", NULL };
+    void *h = dlopen_first("libheif", names);
+    if (!h) {
+        return;
+    }
+    g_heif.context_alloc = (struct heif_context *(*)(void))dlsym(h, "heif_context_alloc");
+    g_heif.context_free = (void (*)(struct heif_context *))dlsym(h, "heif_context_free");
+    g_heif.set_max_size = (void (*)(struct heif_context *, int))dlsym(h, "heif_context_set_maximum_image_size_limit");
+    g_heif.read_from_memory = (struct heif_error (*)(struct heif_context *, const void *, size_t, const struct heif_reading_options *))dlsym(h, "heif_context_read_from_memory_without_copy");
+    g_heif.get_primary_handle = (struct heif_error (*)(struct heif_context *, struct heif_image_handle **))dlsym(h, "heif_context_get_primary_image_handle");
+    g_heif.handle_get_width = (int (*)(const struct heif_image_handle *))dlsym(h, "heif_image_handle_get_width");
+    g_heif.handle_get_height = (int (*)(const struct heif_image_handle *))dlsym(h, "heif_image_handle_get_height");
+    g_heif.handle_release = (void (*)(const struct heif_image_handle *))dlsym(h, "heif_image_handle_release");
+    g_heif.decode_image = (struct heif_error (*)(const struct heif_image_handle *, struct heif_image **, enum heif_colorspace, enum heif_chroma, const struct heif_decoding_options *))dlsym(h, "heif_decode_image");
+    g_heif.image_get_primary_width = (int (*)(const struct heif_image *))dlsym(h, "heif_image_get_primary_width");
+    g_heif.image_get_primary_height = (int (*)(const struct heif_image *))dlsym(h, "heif_image_get_primary_height");
+    g_heif.image_get_plane_ro = (const uint8_t *(*)(const struct heif_image *, enum heif_channel, int *))dlsym(h, "heif_image_get_plane_readonly");
+    g_heif.image_release = (void (*)(const struct heif_image *))dlsym(h, "heif_image_release");
+    if (g_heif.context_alloc && g_heif.context_free && g_heif.set_max_size &&
+        g_heif.read_from_memory && g_heif.get_primary_handle &&
+        g_heif.handle_get_width && g_heif.handle_get_height && g_heif.handle_release &&
+        g_heif.decode_image && g_heif.image_get_primary_width &&
+        g_heif.image_get_primary_height && g_heif.image_get_plane_ro && g_heif.image_release) {
+        g_heif.ok = 1;
+    } else {
+        fprintf(stderr, "gantry_native: libheif loaded but required symbols are missing\n");
+    }
+}
+
+static int ensure_heif(void) {
+    pthread_once(&g_heif_once, load_heif_once);
+    return g_heif.ok;
+}
 
 enum {
     GANTRY_BUF_WEBP = 1,
@@ -359,7 +540,7 @@ uint64_t gantry_native_webp_encode_rgba(
     uint32_t quality,
     uint64_t *out_len
 ) {
-    if (!rgba || !out_len || w == 0 || h == 0) {
+    if (!rgba || !out_len || w == 0 || h == 0 || !ensure_webp()) {
         return 0;
     }
     if ((uint64_t)w * (uint64_t)h * 4ULL != (uint64_t)rgba_len) {
@@ -367,16 +548,16 @@ uint64_t gantry_native_webp_encode_rgba(
     }
     float q = (quality < 1) ? 1.0f : (quality > 100 ? 100.0f : (float)quality);
     uint8_t *encoded = NULL;
-    size_t sz = WebPEncodeRGBA(rgba, (int)w, (int)h, (int)(w * 4U), q, &encoded);
+    size_t sz = g_webp.encode_rgba(rgba, (int)w, (int)h, (int)(w * 4U), q, &encoded);
     if (sz == 0 || !encoded) {
         if (encoded) {
-            WebPFree(encoded);
+            g_webp.free_fn(encoded);
         }
         return 0;
     }
     GantryBuf *buf = (GantryBuf *)calloc(1, sizeof(GantryBuf));
     if (!buf) {
-        WebPFree(encoded);
+        g_webp.free_fn(encoded);
         return 0;
     }
     buf->kind = GANTRY_BUF_WEBP;
@@ -392,13 +573,13 @@ uint64_t gantry_native_avif_encode_rgba(
     uint32_t quality, uint32_t speed,
     uint64_t *out_len
 ) {
-    if (!rgba || !out_len || w == 0 || h == 0) {
+    if (!rgba || !out_len || w == 0 || h == 0 || !ensure_avif()) {
         return 0;
     }
     if ((uint64_t)w * (uint64_t)h * 4ULL != (uint64_t)rgba_len) {
         return 0;
     }
-    avifImage *image = avifImageCreate(w, h, 8, AVIF_PIXEL_FORMAT_YUV420);
+    avifImage *image = g_avif.image_create(w, h, 8, AVIF_PIXEL_FORMAT_YUV420);
     if (!image) {
         return 0;
     }
@@ -407,20 +588,20 @@ uint64_t gantry_native_avif_encode_rgba(
     image->matrixCoefficients = AVIF_MATRIX_COEFFICIENTS_BT601;
 
     avifRGBImage rgb;
-    avifRGBImageSetDefaults(&rgb, image);
+    g_avif.rgb_set_defaults(&rgb, image);
     rgb.format = AVIF_RGB_FORMAT_RGBA;
     rgb.depth = 8;
     rgb.pixels = (uint8_t *)rgba;
     rgb.rowBytes = w * 4U;
 
-    if (avifImageRGBToYUV(image, &rgb) != AVIF_RESULT_OK) {
-        avifImageDestroy(image);
+    if (g_avif.rgb_to_yuv(image, &rgb) != AVIF_RESULT_OK) {
+        g_avif.image_destroy(image);
         return 0;
     }
 
-    avifEncoder *encoder = avifEncoderCreate();
+    avifEncoder *encoder = g_avif.encoder_create();
     if (!encoder) {
-        avifImageDestroy(image);
+        g_avif.image_destroy(image);
         return 0;
     }
     int q = (quality < 1) ? 1 : (quality > 100 ? 100 : (int)quality);
@@ -431,17 +612,17 @@ uint64_t gantry_native_avif_encode_rgba(
     encoder->maxThreads = 2;
 
     avifRWData raw = AVIF_DATA_EMPTY;
-    avifResult res = avifEncoderWrite(encoder, image, &raw);
-    avifEncoderDestroy(encoder);
-    avifImageDestroy(image);
+    avifResult res = g_avif.encoder_write(encoder, image, &raw);
+    g_avif.encoder_destroy(encoder);
+    g_avif.image_destroy(image);
     if (res != AVIF_RESULT_OK || raw.size == 0 || !raw.data) {
-        avifRWDataFree(&raw);
+        g_avif.rw_data_free(&raw);
         return 0;
     }
 
     GantryBuf *buf = (GantryBuf *)calloc(1, sizeof(GantryBuf));
     if (!buf) {
-        avifRWDataFree(&raw);
+        g_avif.rw_data_free(&raw);
         return 0;
     }
     buf->kind = GANTRY_BUF_AVIF;
@@ -457,21 +638,21 @@ static struct heif_context *heif_open_primary(
     uint64_t max_pixels,
     struct heif_image_handle **out_handle
 ) {
-    if (!data || data_len < 12 || !out_handle) {
+    if (!data || data_len < 12 || !out_handle || !ensure_heif()) {
         return NULL;
     }
-    struct heif_context *ctx = heif_context_alloc();
+    struct heif_context *ctx = g_heif.context_alloc();
     if (!ctx) {
         return NULL;
     }
     uint64_t side = max_pixels < 32768ULL ? max_pixels : 32768ULL;
-    heif_context_set_maximum_image_size_limit(ctx, (int)side);
-    struct heif_error err = heif_context_read_from_memory_without_copy(ctx, data, data_len, NULL);
+    g_heif.set_max_size(ctx, (int)side);
+    struct heif_error err = g_heif.read_from_memory(ctx, data, data_len, NULL);
     if (err.code == heif_error_Ok) {
-        err = heif_context_get_primary_image_handle(ctx, out_handle);
+        err = g_heif.get_primary_handle(ctx, out_handle);
     }
     if (err.code != heif_error_Ok) {
-        heif_context_free(ctx);
+        g_heif.context_free(ctx);
         return NULL;
     }
     return ctx;
@@ -489,10 +670,10 @@ int32_t gantry_native_heif_size(
     if (!ctx) {
         return -1;
     }
-    int w = heif_image_handle_get_width(handle);
-    int h = heif_image_handle_get_height(handle);
-    heif_image_handle_release(handle);
-    heif_context_free(ctx);
+    int w = g_heif.handle_get_width(handle);
+    int h = g_heif.handle_get_height(handle);
+    g_heif.handle_release(handle);
+    g_heif.context_free(ctx);
     if (w <= 0 || h <= 0) {
         return -1;
     }
@@ -518,21 +699,21 @@ uint64_t gantry_native_heif_decode_rgba(
     GantryBuf *buf = NULL;
     uint8_t *pixels = NULL;
     struct heif_image *img = NULL;
-    int declared_w = heif_image_handle_get_width(handle);
-    int declared_h = heif_image_handle_get_height(handle);
+    int declared_w = g_heif.handle_get_width(handle);
+    int declared_h = g_heif.handle_get_height(handle);
     if (declared_w <= 0 || declared_h <= 0 ||
         (uint64_t)declared_w * (uint64_t)declared_h > max_pixels) {
         goto done;
     }
-    struct heif_error err = heif_decode_image(
+    struct heif_error err = g_heif.decode_image(
         handle, &img, heif_colorspace_RGB, heif_chroma_interleaved_RGBA, NULL);
     if (err.code != heif_error_Ok || !img) {
         goto done;
     }
-    int w = heif_image_get_primary_width(img);
-    int h = heif_image_get_primary_height(img);
+    int w = g_heif.image_get_primary_width(img);
+    int h = g_heif.image_get_primary_height(img);
     int stride = 0;
-    const uint8_t *plane = heif_image_get_plane_readonly(img, heif_channel_interleaved, &stride);
+    const uint8_t *plane = g_heif.image_get_plane_ro(img, heif_channel_interleaved, &stride);
     if (!plane || w <= 0 || h <= 0 || stride < w * 4 ||
         (uint64_t)w * (uint64_t)h > max_pixels) {
         goto done;
@@ -559,10 +740,10 @@ uint64_t gantry_native_heif_decode_rgba(
 
 done:
     if (img) {
-        heif_image_release(img);
+        g_heif.image_release(img);
     }
-    heif_image_handle_release(handle);
-    heif_context_free(ctx);
+    g_heif.handle_release(handle);
+    g_heif.context_free(ctx);
     return (uint64_t)(uintptr_t)buf;
 }
 
@@ -580,10 +761,10 @@ int32_t gantry_native_buf_copy_and_free(
     } else if (buf->len > 0) {
         memcpy(dst, buf->data, buf->len);
     }
-    if (buf->kind == GANTRY_BUF_WEBP) {
-        WebPFree(buf->data);
-    } else if (buf->kind == GANTRY_BUF_AVIF) {
-        avifRWDataFree(&buf->avif_raw);
+    if (buf->kind == GANTRY_BUF_WEBP && g_webp.free_fn) {
+        g_webp.free_fn(buf->data);
+    } else if (buf->kind == GANTRY_BUF_AVIF && g_avif.rw_data_free) {
+        g_avif.rw_data_free(&buf->avif_raw);
     } else if (buf->kind == GANTRY_BUF_PIXELS) {
         free(buf->data);
     }
@@ -1019,11 +1200,17 @@ static int format_sockaddr_ip(const struct sockaddr *sa, char *buf, size_t cap) 
     return 0;
 }
 
-enum { KEPT_FREE_BYTES = 2 * 1024 * 1024 };
+enum { KEPT_FREE_BYTES = 2 * 1024 * 1024, MAX_ARENAS = 4 };
 
 int32_t gantry_native_keep_little_free_memory(void) {
 #ifdef __GLIBC__
-    return mallopt(M_TRIM_THRESHOLD, KEPT_FREE_BYTES);
+    int32_t ok = mallopt(M_TRIM_THRESHOLD, KEPT_FREE_BYTES);
+#ifdef M_ARENA_MAX
+    if (getenv("MALLOC_ARENA_MAX") == NULL) {
+        (void)mallopt(M_ARENA_MAX, MAX_ARENAS);
+    }
+#endif
+    return ok;
 #else
     return 0;
 #endif

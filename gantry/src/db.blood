@@ -103,9 +103,36 @@ pub fn val_str(v: sql.Val) -> str {
     }
 }
 
+priv fn is_cacheable_sql(s: str) -> bool {
+    let t = s.trim()
+    if t.is_empty() || t.len() > 768u64 { return false }
+    if t.starts_with("--") || t.starts_with("/*") { return false }
+    let n = if t.len() > 7u64 { 7u64 } else { t.len() }
+    let head = std.text.ascii_upper_str(t[0u64..n].clone())
+    if head.starts_with("PRAGMA")
+        || head.starts_with("CREATE")
+        || head.starts_with("DROP")
+        || head.starts_with("ALTER")
+        || head.starts_with("VACUUM")
+        || head.starts_with("ATTACH")
+        || head.starts_with("DETACH") {
+        return false
+    }
+    let upper = std.text.ascii_upper_str(t)
+    if upper.contains(" IN (") || upper.contains(" IN(") || upper.contains(" IN\n") || upper.contains("\nIN (") {
+        return false
+    }
+    true
+}
+
+pub fn stmt_id_for(s: str) -> u64 {
+    if !is_cacheable_sql(s) { return 0u64 }
+    std.hash.xxh64(std.bytes.of_str(s), 0u64) | 1u64
+}
+
 pub fn query_rows(s: str, params: [sql.Val]) -> sql.Rows needs { sql.Db } fails { Error } {
     let out = try {
-        sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Query, s, params, 0u64)?
+        sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Query, s, params, stmt_id_for(s))?
     } catch {
         e => fail Error.Sql(e),
     }
@@ -117,7 +144,7 @@ pub fn query_rows(s: str, params: [sql.Val]) -> sql.Rows needs { sql.Db } fails 
 
 pub fn tx_query_rows(tx: sql.Tx, s: str, params: [sql.Val]) -> sql.Rows needs { sql.Db } fails { Error } {
     let out = try {
-        sql.Db.run(sql.TxScope.In(tx.id()), sql.BatchKind.Query, s, params, 0u64)?
+        sql.Db.run(sql.TxScope.In(tx.id()), sql.BatchKind.Query, s, params, stmt_id_for(s))?
     } catch {
         e => fail Error.Sql(e),
     }
@@ -129,7 +156,7 @@ pub fn tx_query_rows(tx: sql.Tx, s: str, params: [sql.Val]) -> sql.Rows needs { 
 
 pub fn tx_exec(tx: sql.Tx, s: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { Error } {
     let out = try {
-        sql.Db.run(sql.TxScope.In(tx.id()), sql.BatchKind.Exec, s, params, 0u64)?
+        sql.Db.run(sql.TxScope.In(tx.id()), sql.BatchKind.Exec, s, params, stmt_id_for(s))?
     } catch {
         e => fail Error.Sql(e),
     }
@@ -140,10 +167,14 @@ pub fn tx_exec(tx: sql.Tx, s: str, params: [sql.Val]) -> i64 needs { sql.Db } fa
 }
 
 pub fn exec(s: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { Error } {
-    try {
-        sql.exec(s, params)?
+    let out = try {
+        sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Exec, s, params, stmt_id_for(s))?
     } catch {
         e => fail Error.Sql(e),
+    }
+    match out {
+        sql.BatchOut.Exec { changes } => changes,
+        sql.BatchOut.Rows { .. } => 0,
     }
 }
 
@@ -325,7 +356,7 @@ priv fn exec_section_in_tx_id(tx_id: u64, script: str) needs { sql.Db } fails { 
 
 pub fn tx_query_rows_id(tx_id: u64, s: str, params: [sql.Val]) -> sql.Rows needs { sql.Db } fails { Error } {
     let out = try {
-        sql.Db.run(sql.TxScope.In(tx_id), sql.BatchKind.Query, s, params, 0u64)?
+        sql.Db.run(sql.TxScope.In(tx_id), sql.BatchKind.Query, s, params, stmt_id_for(s))?
     } catch {
         e => fail Error.Sql(e),
     }
@@ -337,7 +368,7 @@ pub fn tx_query_rows_id(tx_id: u64, s: str, params: [sql.Val]) -> sql.Rows needs
 
 pub fn tx_exec_id(tx_id: u64, s: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { Error } {
     let out = try {
-        sql.Db.run(sql.TxScope.In(tx_id), sql.BatchKind.Exec, s, params, 0u64)?
+        sql.Db.run(sql.TxScope.In(tx_id), sql.BatchKind.Exec, s, params, stmt_id_for(s))?
     } catch {
         e => fail Error.Sql(e),
     }
@@ -594,6 +625,65 @@ pub fn sqlite_cache_size() -> Option<i64> needs { sql.Db } fails { Error } {
     rows.items[0].vals[0].as_i64()
 }
 
+pub const DEFAULT_SQLITE_READERS: u64 = 2u64
+pub const DEFAULT_SQLITE_CACHE_KIB: i64 = 1024
+
+@derive(Copy, Eq, Show)
+pub struct SqliteOptions {
+    pub readers: u64 = DEFAULT_SQLITE_READERS
+    pub cache_kib: i64 = DEFAULT_SQLITE_CACHE_KIB
+    pub busy_ms: u64 = sql.sqlite.DEFAULT_BUSY_TIMEOUT_MS
+    pub trusted: bool = true
+}
+
+pub fn sqlite_boot_options(busy_ms: u64 = sql.sqlite.DEFAULT_BUSY_TIMEOUT_MS) -> sql.sqlite.OpenOptions {
+    sql.sqlite.OpenOptions {
+        readers: 0u64,
+        busy_ms,
+        trusted: false,
+    }
+}
+
+pub fn sqlite_options(opts: SqliteOptions = SqliteOptions {}) -> sql.sqlite.OpenOptions {
+    sql.sqlite.OpenOptions {
+        readers: opts.readers,
+        busy_ms: opts.busy_ms,
+        trusted: opts.trusted,
+    }
+}
+
+pub fn configure_sqlite(opts: SqliteOptions = SqliteOptions {}) needs { sql.Db, std.sys.Stdio } {
+    if !(engine() is .Sqlite) {
+        return
+    }
+    tune_sqlite_cache_kib(opts.cache_kib)
+    if opts.readers > 0u64 {
+        if opts.cache_kib > 0 {
+            let kib = opts.cache_kib
+            for _ in 0u64..opts.readers {
+                try {
+                    let _ = query_rows("PRAGMA cache_size = -$kib", [])?
+                } catch {
+                    err => std.sys.Stdio.eprintln("gantry.db.configure_sqlite: failed to set reader PRAGMA cache_size: $err"),
+                }
+            }
+        }
+        try {
+            let rows = query_rows("PRAGMA journal_mode", [])?
+            let mode = if !rows.items.is_empty() && !rows.items[0].vals.is_empty() {
+                std.text.ascii_lower_str(val_str(rows.items[0].vals[0]))
+            } else {
+                ""
+            }
+            if mode != "wal" {
+                std.sys.Stdio.eprintln("gantry.db.configure_sqlite: journal_mode is '$mode' (expected wal); WAL readers may fall back to single writer")
+            }
+        } catch {
+            err => std.sys.Stdio.eprintln("gantry.db.configure_sqlite: failed to verify journal_mode: $err"),
+        }
+    }
+}
+
 pub fn tune_sqlite_cache_kib(kib: i64 = 256) needs { sql.Db, std.sys.Stdio } {
     if !(engine() is .Sqlite) || kib <= 0 {
         return
@@ -603,4 +693,34 @@ pub fn tune_sqlite_cache_kib(kib: i64 = 256) needs { sql.Db, std.sys.Stdio } {
     } catch {
         err => std.sys.Stdio.eprintln("gantry.db.tune_sqlite_cache_kib: failed to set PRAGMA cache_size: $err")
     }
+}
+
+pub fn shrink_sqlite_cache(opts: SqliteOptions = SqliteOptions {}) needs { sql.Db, std.sys.Stdio, gantry.native.Native } {
+    if engine() is .Sqlite && opts.cache_kib > 0 {
+        let kib = opts.cache_kib
+        let restore = "PRAGMA cache_size = -$kib"
+        let writer_ops: Vec<sql.BatchOp> = [
+            sql.BatchOp { kind: sql.BatchKind.Exec, sql: "PRAGMA cache_size = 0", params: [], stmt_id: 0u64 },
+            sql.BatchOp { kind: sql.BatchKind.Exec, sql: restore.clone(), params: [], stmt_id: 0u64 },
+        ]
+        try {
+            let _ = sql.Db.run_batch(sql.TxScope.Auto, writer_ops)?
+        } catch {
+            err => std.sys.Stdio.eprintln("gantry.db.shrink_sqlite_cache: writer shrink failed: $err"),
+        }
+        if opts.readers > 0u64 {
+            let reader_ops: Vec<sql.BatchOp> = [
+                sql.BatchOp { kind: sql.BatchKind.Query, sql: "PRAGMA cache_size = 0", params: [], stmt_id: 0u64 },
+                sql.BatchOp { kind: sql.BatchKind.Query, sql: restore, params: [], stmt_id: 0u64 },
+            ]
+            for _ in 0u64..opts.readers {
+                try {
+                    let _ = sql.Db.run_batch(sql.TxScope.Auto, reader_ops)?
+                } catch {
+                    err => std.sys.Stdio.eprintln("gantry.db.shrink_sqlite_cache: reader shrink failed: $err"),
+                }
+            }
+        }
+    }
+    gantry.native.Native.give_back_memory()
 }

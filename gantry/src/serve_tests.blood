@@ -177,3 +177,53 @@ test "writes go to a helper, except the quick ones an app names" {
         for i in 0u64..by.len() { assert answers[i].contains("by ${by[i]};") }
     }
 }
+
+priv layer SharedDbLane: LaneHandler needs { sql.Db } {
+    fn handle(_meta: http.RequestMeta, move _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let count_str = try {
+            let _ = gantry.db.exec("INSERT INTO hits(note) VALUES ($1)", [sql.Val.Text("ok")])?
+            let rows = gantry.db.query_rows("SELECT COUNT(*) FROM hits", [])?
+            let n = if !rows.items.is_empty() { rows.items[0].vals[0].as_i64() ?? 0 } else { 0 }
+            "$n"
+        } catch {
+            err => "err:$err",
+        }
+        http.Outcome.Reply(http.Response.text(200u16, "hits=$count_str;"))
+    }
+}
+
+test "serve_until_lanes shares one sql.Db across worker requests without reopening" {
+    provide { std.sys.Host, gantry.native.Live, std.tasks.Tasks = std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let _ = gantry.db.exec("CREATE TABLE hits (id INTEGER PRIMARY KEY AUTOINCREMENT, note TEXT NOT NULL)", [])?
+        let port = spare_port()?
+        let stop = std.sync.WaitFlag.new()
+        let answers: Vec<str> = []
+        scope {
+            let serving = fork {
+                try {
+                    provide { http.SseHub.Memory(http.SseHubConfig {}), PeerBook, PlainPages, SharedDbLane } {
+                        serve_until_lanes(stop, "127.0.0.1:$port", ServeOptions { workers: 2u64, waiting: 16u64, drain_ms: 100u64 })?
+                    }
+                } catch {
+                    std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("serving: $kind"),
+                    ServeError.Io(e) => std.sys.Stdio.eprintln("serving: $e"),
+                    ServeError.Routes(e) => std.sys.Stdio.eprintln("serving: $e"),
+                    ServeError.TooManyWorkers => std.sys.Stdio.eprintln("serving: too many workers"),
+                }
+            }
+            answers = try {
+                answers_on_one_connection(port, ["GET /slow", "GET /slow", "GET /slow"])?
+            } catch {
+                std.sys.IoError { kind, .. } => ["broken: $kind"],
+                std.tasks.Cancelled { .. } => ["cancelled"],
+            }
+            stop.notify_all()
+            std.tasks.Task.join_ok(move serving)
+        }
+        std.sync.WaitFlag.close(move stop)
+        assert answers.len() == 3u64
+        assert answers[0].contains("hits=1;")
+        assert answers[1].contains("hits=2;")
+        assert answers[2].contains("hits=3;")
+    }
+}
