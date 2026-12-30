@@ -12,6 +12,7 @@ priv const WATCH_NS: u64 = 1_000_000_000u64
 priv const SIGN_IN_AGAIN_SECS: i64 = 5
 priv const BEAT_SECS: i64 = 60
 priv const LONGEST_BACKOFF_SECS: i64 = 60
+priv const CRASHING_PAUSE_NS: u64 = 1_000_000_000u64
 priv const EVERY_BELL: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
 priv const STUCK_EXIT: u8 = 4u8
 
@@ -421,8 +422,9 @@ priv fn supervise_one(
             }
             .None => {
                 gantry.native.Native.bell_ring(others)
+                if failures > 0 && stop.wait_timeout(CRASHING_PAUSE_NS) { return }
                 failures = std.num.min<i64>(failures * 2 + 1, LONGEST_BACKOFF_SECS)
-                if stop.wait_timeout(failures.to_u64() * 1_000_000_000u64) { return }
+                sleep_until(g, .Some(gantry.jobs.wall_secs() + failures), heard, stop)
             }
         }
     }
