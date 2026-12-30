@@ -6,6 +6,8 @@
 #include <string.h>
 #include <malloc.h>
 #include <pthread.h>
+#include <errno.h>
+#include <unistd.h>
 #include <dlfcn.h>
 #include <time.h>
 #include <sys/socket.h>
@@ -1200,7 +1202,7 @@ static int format_sockaddr_ip(const struct sockaddr *sa, char *buf, size_t cap) 
     return 0;
 }
 
-enum { KEPT_FREE_BYTES = 2 * 1024 * 1024, MAX_ARENAS = 4 };
+enum { KEPT_FREE_BYTES = 256 * 1024, MAX_ARENAS = 2 };
 
 int32_t gantry_native_keep_little_free_memory(void) {
 #ifdef __GLIBC__
@@ -1214,6 +1216,94 @@ int32_t gantry_native_keep_little_free_memory(void) {
 #else
     return 0;
 #endif
+}
+
+static pthread_mutex_t g_bell_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_bell_cv;
+static pthread_once_t g_bell_once = PTHREAD_ONCE_INIT;
+static uint64_t g_bells = 0;
+static int g_parent_gone = 0;
+
+static void bell_init(void) {
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    pthread_cond_init(&g_bell_cv, &attr);
+    pthread_condattr_destroy(&attr);
+}
+
+void gantry_native_bell_ring(uint64_t bells) {
+    pthread_once(&g_bell_once, bell_init);
+    pthread_mutex_lock(&g_bell_mu);
+    g_bells |= bells;
+    pthread_cond_broadcast(&g_bell_cv);
+    pthread_mutex_unlock(&g_bell_mu);
+}
+
+uint64_t gantry_native_bell_take(uint64_t bells) {
+    pthread_mutex_lock(&g_bell_mu);
+    uint64_t rang = g_bells & bells;
+    g_bells &= ~bells;
+    pthread_mutex_unlock(&g_bell_mu);
+    return rang;
+}
+
+uint64_t gantry_native_bell_wait(uint64_t bells, uint64_t timeout_ms) {
+    pthread_once(&g_bell_once, bell_init);
+    struct timespec until;
+    clock_gettime(CLOCK_MONOTONIC, &until);
+    until.tv_sec += (time_t)(timeout_ms / 1000);
+    until.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+    if (until.tv_nsec >= 1000000000L) {
+        until.tv_sec += 1;
+        until.tv_nsec -= 1000000000L;
+    }
+    pthread_mutex_lock(&g_bell_mu);
+    while ((g_bells & bells) == 0) {
+        if (pthread_cond_timedwait(&g_bell_cv, &g_bell_mu, &until) != 0) {
+            break;
+        }
+    }
+    uint64_t rang = g_bells & bells;
+    g_bells &= ~bells;
+    pthread_mutex_unlock(&g_bell_mu);
+    return rang;
+}
+
+static void *watch_stdin(void *unused) {
+    char buf[64];
+    for (;;) {
+        ssize_t n = read(STDIN_FILENO, buf, sizeof buf);
+        if (n > 0 || (n < 0 && errno == EINTR)) {
+            continue;
+        }
+        break;
+    }
+    pthread_once(&g_bell_once, bell_init);
+    pthread_mutex_lock(&g_bell_mu);
+    g_parent_gone = 1;
+    g_bells = UINT64_MAX;
+    pthread_cond_broadcast(&g_bell_cv);
+    pthread_mutex_unlock(&g_bell_mu);
+    return unused;
+}
+
+int32_t gantry_native_watch_parent(void) {
+    pthread_t t;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&attr, 64 * 1024);
+    int rc = pthread_create(&t, &attr, watch_stdin, NULL);
+    pthread_attr_destroy(&attr);
+    return rc == 0 ? 0 : -1;
+}
+
+int32_t gantry_native_parent_gone(void) {
+    pthread_mutex_lock(&g_bell_mu);
+    int gone = g_parent_gone;
+    pthread_mutex_unlock(&g_bell_mu);
+    return gone;
 }
 
 int32_t gantry_native_give_back_memory(void) {

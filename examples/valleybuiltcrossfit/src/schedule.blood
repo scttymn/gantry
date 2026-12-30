@@ -170,42 +170,89 @@ pub shareable service PushPressMemory {
     fn stay_quiet_until(ms: i64) -> i64
     fn coach(id: str, now_secs: i64) -> Option<str>
     fn keep_coach(id: str, name: str, until_secs: i64)
+    fn changed_notes(now_secs: i64) -> Option<str>
 }
 
+@derive(std.Json)
+priv struct CoachNote {
+    id: str
+    name: str
+    until: i64
+}
+
+@derive(std.Json)
 priv struct PushPressNotes {
     quiet_until_ms: i64 = 0
-    coaches: Map<str, (str, i64)>
+    coaches: Vec<CoachNote> = []
+    changed: bool = false
 }
 
-priv fn new_notes() -> std.sync.Mutex<PushPressNotes> {
-    std.sync.Mutex.new(PushPressNotes { coaches: Map.new<str, (str, i64)>() })
+priv fn new_notes(saved: str) -> std.sync.Mutex<PushPressNotes> {
+    std.sync.Mutex.new(try { std.json.decode<PushPressNotes>(saved)? } catch { std.json.Bad { .. } => PushPressNotes {} })
+}
+
+pub fn saved_notes() -> str needs { sql.Db, std.sys.Stdio } {
+    try {
+        let rows = gantry.db.query_rows("SELECT notes FROM pushpress_notes WHERE id = 1", [])?
+        if rows.items.is_empty() { "" } else { gantry.db.val_str(rows.items[0].vals[0]) }
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("vbc: reading the PushPress notes: $err")
+            ""
+        }
+    }
+}
+
+pub fn save_notes() needs { sql.Db, std.sys.Clock, std.sys.Stdio, PushPressMemory } {
+    let .Some(notes) = PushPressMemory.changed_notes(wall_ms() / 1_000) else { return }
+    try {
+        let _ = gantry.db.exec("INSERT INTO pushpress_notes (id, notes) VALUES (1, $1) ON CONFLICT(id) DO UPDATE SET notes = excluded.notes", [sql.Val.Text(notes)])?
+    } catch {
+        err => std.sys.Stdio.eprintln("vbc: saving the PushPress notes: $err"),
+    }
 }
 
 priv fn drop_notes(move m: std.sync.Mutex<PushPressNotes>) {
     let _ = std.sync.Mutex.into_inner(move m)
 }
 
-pub layer PushPressNotebook: PushPressMemory {
-    let notes: std.sync.Mutex<PushPressNotes> = new_notes()
+pub layer PushPressNotebook(saved: str): PushPressMemory {
+    let notes: std.sync.Mutex<PushPressNotes> = new_notes(saved)
     defer drop_notes(move notes)
 
     fn quiet_until_ms() -> i64 { notes.with { mut n => n.quiet_until_ms } }
     fn stay_quiet_until(ms: i64) -> i64 {
         notes.with { mut n =>
-            if ms > n.quiet_until_ms { n.quiet_until_ms = ms }
+            if ms > n.quiet_until_ms {
+                n.quiet_until_ms = ms
+                n.changed = true
+            }
             n.quiet_until_ms
         }
     }
     fn coach(id: str, now_secs: i64) -> Option<str> {
         notes.with { mut n =>
-            match n.coaches.lookup(id) {
-                .Some((name, until)) => if now_secs < until { .Some(name) } else { .None },
-                .None => .None,
-            }
+            for c in n.coaches { if c.id == id && now_secs < c.until { return .Some(c.name.clone()) } }
+            .None
         }
     }
     fn keep_coach(id: str, name: str, until_secs: i64) {
-        notes.with { mut n => n.coaches.insert(id.clone(), (name.clone(), until_secs)) }
+        notes.with { mut n =>
+            let others: Vec<CoachNote> = []
+            for c in n.coaches { if c.id != id { others.push(c.clone()) } }
+            others.push(CoachNote { id: id.clone(), name: name.clone(), until: until_secs })
+            n.coaches = move others
+            n.changed = true
+        }
+    }
+    fn changed_notes(now_secs: i64) -> Option<str> {
+        notes.with { mut n =>
+            if !n.changed { return .None }
+            n.changed = false
+            let current: Vec<CoachNote> = []
+            for c in n.coaches { if now_secs < c.until { current.push(c.clone()) } }
+            .Some(std.json.encode<PushPressNotes>(PushPressNotes { quiet_until_ms: n.quiet_until_ms, coaches: move current }))
+        }
     }
 }
 
@@ -617,7 +664,7 @@ pub struct ScheduleRefresh {
     pub force: bool = false
 }
 
-pub fn queue_schedule_refresh(r: ScheduleRefresh, not_within_secs: i64 = 0) -> Option<i64> needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+pub fn queue_schedule_refresh(r: ScheduleRefresh, not_within_secs: i64 = 0) -> Option<i64> needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native } {
     let queue = if r.only_cold { VISITOR_QUEUE } else { SCHEDULE_QUEUE }
     try {
         gantry.jobs.enqueue_once(JOB_SCHEDULE_REFRESH, std.json.encode<ScheduleRefresh>(r), gantry.jobs.OnceOpts {
@@ -723,7 +770,7 @@ pub fn stored_schedule_week(
     now_secs: i64,
     offset: i64,
     set: ScheduleSettings,
-) -> Option<ScheduleWeek> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { gantry.db.Error } {
+) -> Option<ScheduleWeek> needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native } fails { gantry.db.Error } {
     let start = week_start_date(now_secs, offset)
     match stored_week(schedule_week_key(start, set))? {
         .Some(w) => {
@@ -746,7 +793,7 @@ pub fn load_schedule_week(
     offset: i64,
     set: ScheduleSettings,
     wait_ms: u64 = SCHEDULE_PAGE_WAIT_MS,
-) -> ScheduleWeek needs { sql.Db, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { gantry.db.Error } {
+) -> ScheduleWeek needs { sql.Db, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, gantry.native.Native } fails { gantry.db.Error } {
     if stored_schedule_week(pp, now_secs, offset, set)? is .Some(week) { return week }
     let start = week_start_date(now_secs, offset)
     let .Some(job_id) = queue_schedule_refresh(ScheduleRefresh { starting: offset, only_cold: true }) else {
@@ -784,7 +831,7 @@ pub fn prefetch_schedule(
     now_secs: i64,
     offset: i64,
     set: ScheduleSettings,
-) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { gantry.db.Error } {
+) needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native } fails { gantry.db.Error } {
     if pp.api_key.is_empty() { return }
     let first: i64 = -1
     let last: i64 = -1

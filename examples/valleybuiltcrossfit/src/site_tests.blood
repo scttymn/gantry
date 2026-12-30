@@ -1,7 +1,7 @@
 namespace valleybuiltcrossfit
 
-priv fn page_of(app: App, path: str, cookie: str, mut cache: gantry.web.PageCache) -> str needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, gantry.native.Native, http.Client, gantry.mail.Mailer, std.tasks.Tasks, PushPressMemory } fails { http.Rejected } {
-    let resp = dispatch_test(app, gantry.web.test_request("GET", path, [("Cookie", cookie.clone())])?, mut cache)
+priv fn page_of(app: App, path: str, cookie: str) -> str needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, gantry.native.Native, http.Client, gantry.mail.Mailer, std.tasks.Tasks, PushPressMemory } fails { http.Rejected } {
+    let resp = dispatch_test(app, gantry.web.test_request("GET", path, [("Cookie", cookie.clone())])?)
     assert resp.status == 200u16
     resp_body(resp)
 }
@@ -18,19 +18,18 @@ test "the admin's dropdowns are on the page with the saved choice picked" {
         std.sys.SystemStdio,
         gantry.native.Live,
         std.tasks.Tasks = std.tasks.PoolTasks,
-        PushPressNotebook,
+        PushPressNotebook(""),
         std.sys.MemFs,
         sql.sqlite.Memory,
         http.Client.Stub(http.ClientStubConfig {}),
         gantry.mail.Mailer.DbInbox,
     } {
         let app = make_test_app()?
-        let cache = gantry.web.PageCache.new()
-        let cookie = login_as_admin(app, mut cache)?
-        let staff = page_of(app, "/admin/staff_members/new", cookie, mut cache)?
+        let cookie = login_as_admin(app)?
+        let staff = page_of(app, "/admin/staff_members/new", cookie)?
         assert staff.contains("<select name=\"staff_member[kind]\"")
         assert staff.contains("</option></select>")
-        let theme = page_of(app, "/admin/settings/theme/edit", cookie, mut cache)?
+        let theme = page_of(app, "/admin/settings/theme/edit", cookie)?
         assert theme.contains("name=\"site[theme_border_width]\"")
         assert theme.contains("name=\"site[theme_photo_style]\"")
         assert theme.split("<select ").len() == 3u64
@@ -45,19 +44,18 @@ test "changing your own password signs out other browsers and keeps this one" {
         std.sys.SystemStdio,
         gantry.native.Live,
         std.tasks.Tasks = std.tasks.PoolTasks,
-        PushPressNotebook,
+        PushPressNotebook(""),
         std.sys.MemFs,
         sql.sqlite.Memory,
         http.Client.Stub(http.ClientStubConfig {}),
         gantry.mail.Mailer.DbInbox,
     } {
         let app = make_test_app()?
-        let cache = gantry.web.PageCache.new()
-        let mine = login_as_admin(app, mut cache)?
+        let mine = login_as_admin(app)?
         let again = dispatch_test(app, form_req("POST", "/login", [
             ("email_address", "admin@valleybuiltcrossfit.localhost"),
             ("password", "ValleyBuilt2026!"),
-        ])?, mut cache)
+        ])?)
         assert (again.headers.lines().map { l => l.clone() }).any { l => l.contains("Max-Age=7776000") }
         let other = cookie_header_from(again)
         let rows = gantry.db.query_rows("SELECT id FROM users", [])?
@@ -67,12 +65,12 @@ test "changing your own password signs out other browsers and keeps this one" {
             ("user[email_address]", "admin@valleybuiltcrossfit.localhost"),
             ("user[password]", "Another-long-one-2027"),
             ("user[password_confirmation]", "Another-long-one-2027"),
-        ], [("Cookie", mine.clone())])?, mut cache)
+        ], [("Cookie", mine.clone())])?)
         assert changed.status == 303u16
         let fresh = cookie_header_from(changed)
         assert fresh.contains("session=")
         for (cookie, status) in [(fresh, 200u16), (mine, 302u16), (other, 302u16)] {
-            assert dispatch_test(app, gantry.web.test_request("GET", "/admin", [("Cookie", cookie.clone())])?, mut cache).status == status
+            assert dispatch_test(app, gantry.web.test_request("GET", "/admin", [("Cookie", cookie.clone())])?).status == status
         }
     }
 }
@@ -84,20 +82,19 @@ test "password pages keep their secret address to themselves and sign-in is neve
         std.sys.SystemStdio,
         gantry.native.Live,
         std.tasks.Tasks = std.tasks.PoolTasks,
-        PushPressNotebook,
+        PushPressNotebook(""),
         std.sys.MemFs,
         sql.sqlite.Memory,
         http.Client.Stub(http.ClientStubConfig {}),
         gantry.mail.Mailer.DbInbox,
     } {
         let app = make_test_app()?
-        let cache = gantry.web.PageCache.new()
         for path in ["/passwords/new", "/passwords/abc/edit"] {
-            let resp = dispatch_test(app, gantry.web.test_request("GET", path, [])?, mut cache)
+            let resp = dispatch_test(app, gantry.web.test_request("GET", path, [])?)
             assert resp.header("Referrer-Policy") == .Some("no-referrer")
             assert resp.header("Cache-Control") == .Some("no-store")
         }
-        let login = dispatch_test(app, gantry.web.test_request("GET", "/login", [])?, mut cache)
+        let login = dispatch_test(app, gantry.web.test_request("GET", "/login", [])?)
         assert login.header("Cache-Control") == .Some("no-store")
     }
 }
@@ -109,26 +106,26 @@ test "photo quality changes the photo addresses and rebuilds the copies in the b
         std.sys.SystemStdio,
         gantry.native.Live,
         std.tasks.Tasks = std.tasks.PoolTasks,
-        PushPressNotebook,
+        PushPressNotebook(""),
         std.sys.MemFs,
         sql.sqlite.Memory,
         http.Client.Stub(http.ClientStubConfig {}),
         gantry.mail.Mailer.DbInbox,
     } {
         let app = make_test_app()?
-        let cache = gantry.web.PageCache.new()
-        let cookie = login_as_admin(app, mut cache)?
+        let cookie = login_as_admin(app)?
         let at = gantry.storage.Ref { record_type: "Site", record_id: get_or_create_site()?.id, name: "hero_photo" }
         let _ = app.photos.attach(at, gantry.storage.UploadFile { filename: "hero.png", data: tiny_png_bytes() })?
-        assert page_of(app, "/", "", mut cache)?.contains("w-q80.webp")
+        remake_pages(app, app.assets, Changed.Everything)
+        assert page_of(app, "/", "")?.contains("w-q80.webp")
         assert queued(JOB_PHOTOS)? == 0
         let saved = dispatch_test(app, form_req("POST", "/admin/settings/photos", [
             ("_method", "patch"),
             ("site[image_quality]", "65"),
-        ], [("Cookie", cookie)])?, mut cache)
+        ], [("Cookie", cookie)])?)
         assert saved.status == 303u16
         assert queued(JOB_PHOTOS)? == 1
-        let home = page_of(app, "/", "", mut cache)?
+        let home = page_of(app, "/", "")?
         assert home.contains("w-q65.webp") && !home.contains("w-q80.webp")
         assert home.contains("w-q50.avif")
     }
@@ -141,16 +138,15 @@ test "the color preview shows the controls and says when no shade would help" {
         std.sys.SystemStdio,
         gantry.native.Live,
         std.tasks.Tasks = std.tasks.PoolTasks,
-        PushPressNotebook,
+        PushPressNotebook(""),
         std.sys.MemFs,
         sql.sqlite.Memory,
         http.Client.Stub(http.ClientStubConfig {}),
         gantry.mail.Mailer.DbInbox,
     } {
         let app = make_test_app()?
-        let cache = gantry.web.PageCache.new()
-        let cookie = login_as_admin(app, mut cache)?
-        let sample = page_of(app, "/admin/settings/theme/preview", cookie, mut cache)?
+        let cookie = login_as_admin(app)?
+        let sample = page_of(app, "/admin/settings/theme/preview", cookie)?
         for part in ["slot slot--over", "service-card__name", "type=\"radio\"", "form-errors", "link-button--danger", "3:1", "4.5:1"] {
             assert sample.contains(part)
         }
@@ -177,15 +173,14 @@ test "the terms of use keep every clause" {
         std.sys.SystemStdio,
         gantry.native.Live,
         std.tasks.Tasks = std.tasks.PoolTasks,
-        PushPressNotebook,
+        PushPressNotebook(""),
         std.sys.MemFs,
         sql.sqlite.Memory,
         http.Client.Stub(http.ClientStubConfig {}),
         gantry.mail.Mailer.DbInbox,
     } {
         let app = make_test_app()?
-        let cache = gantry.web.PageCache.new()
-        let page = page_of(app, "/terms-of-use", "", mut cache)?
+        let page = page_of(app, "/terms-of-use", "")?
         for clause in ["1. Terms", "2. Use license", "3. Disclaimer", "4. Limitations", "5. Revisions and errata", "6. Links", "7. Site terms of use modifications", "8. Governing law", "9. Messaging"] {
             assert page.contains("<h2>$clause</h2>")
         }

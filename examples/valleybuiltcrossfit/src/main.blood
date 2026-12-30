@@ -115,6 +115,8 @@ pub struct App {
     pub mail_from: str
     pub hash_cfg: gantry.auth.HashConfig
     pub instagram_feed_base: str = ""
+    pub assets_dir: str = ""
+    pub pages: Option<gantry.pages.Pages> = .None
 }
 
 pub fn build_app(
@@ -132,17 +134,41 @@ pub fn build_app_with_signer(
     fast_hash: bool = false,
     panel_html: str = "",
 ) -> App needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let app = bare_app(cfg, move signer, fast_hash)
+    app.assets = load_assets(cfg.assets_dir)?
+    app.router = build_router(cfg, panel_html)
+    app
+}
+
+pub fn load_assets(dir: str) -> gantry.assets.Assets needs { std.sys.Fs } fails { std.sys.IoError } {
     let assets = gantry.assets.Assets.new("/assets/")
-    assets.load_dir(cfg.assets_dir)?
+    assets.load_dir(dir)?
     assets.bundle_css("site-bundle.css", ["application.css", "fonts.css", "site.css"])
     assets.bundle_css("wod-bundle.css", ["fonts.css", "wod.css"])
     assets.bundle_css("admin-bundle.css", ["admin.css", "application.css", "fonts.css", "site.css"])
+    assets
+}
 
+pub fn bare_app(cfg: Config, move signer: gantry.sign.Signer, fast_hash: bool = false) -> App {
     let photos = gantry.storage.Store.new(cfg.data_dir, "/photos/")
     photos.images.format = gantry.images.Format.WebP
     photos.images.avif_enabled = true
     photos.images.placeholder_width = 32u32
+    App {
+        router: gantry.web.Router.new(),
+        signer,
+        assets: gantry.assets.Assets.new("/assets/"),
+        photos: move photos,
+        pp: PushPressConfig { api_key: cfg.pushpress_api_key.clone() },
+        btwb: BtwbConfig { api_key: cfg.btwb_api_key.clone(), tracks: cfg.btwb_tracks.clone() },
+        origin: site_url(cfg.site_host, ""),
+        assets_dir: cfg.assets_dir.clone(),
+        mail_from: cfg.mail_from.clone(),
+        hash_cfg: if fast_hash { gantry.auth.HashConfig.fast_test() } else { gantry.auth.HashConfig {} },
+    }
+}
 
+priv fn build_router(cfg: Config, panel_html: str) -> gantry.web.Router needs { std.sys.Random } {
     let rt = gantry.web.Router.new()
     rt.custom_error_pages = true
     rt.security = gantry.web.Security {
@@ -228,7 +254,6 @@ pub fn build_app_with_signer(
     rt.add("GET", "/admin/{rest...}", R_ADMIN_FALLBACK, adm)
 
     rt.add("GET", "/schedule", R_SCHEDULE_HTMX, gantry.web.RouteOpts {
-        cached: true,
         constraints: [
             gantry.web.HeaderConstraint { name: "HX-Request", equals: .Some("true") },
             gantry.web.HeaderConstraint { name: "HX-Boosted", not_equals: .Some("true") },
@@ -236,25 +261,24 @@ pub fn build_app_with_signer(
         vary: ["HX-Request", "HX-Boosted"],
     })
     rt.add("GET", "/schedule", R_SCHEDULE, gantry.web.RouteOpts {
-        cached: true,
         vary: ["HX-Request", "HX-Boosted"],
     })
 
-    rt.cached_get("/", R_HOME)
-    rt.cached_get("/about", R_ABOUT)
-    rt.cached_get("/programs", R_PROGRAMS)
-    rt.cached_get("/pricing", R_PRICING)
+    rt.get("/", R_HOME)
+    rt.get("/about", R_ABOUT)
+    rt.get("/programs", R_PROGRAMS)
+    rt.get("/pricing", R_PRICING)
     for a in area_specs() {
-        rt.cached_get(a.path, R_AREA)
+        rt.get(a.path, R_AREA)
     }
-    rt.cached_get("/wod", R_WOD)
-    rt.cached_get("/privacy-policy", R_PRIVACY)
-    rt.cached_get("/terms-of-use", R_TERMS)
+    rt.get("/wod", R_WOD)
+    rt.get("/privacy-policy", R_PRIVACY)
+    rt.get("/terms-of-use", R_TERMS)
     rt.get("/photos/{path...}", R_PHOTOS)
-    rt.cached_get("/favicon.svg", R_FAVICON)
-    rt.cached_get("/manifest.json", R_MANIFEST)
-    rt.cached_get("/robots.txt", R_ROBOTS)
-    rt.cached_get("/sitemap.xml", R_SITEMAP)
+    rt.get("/favicon.svg", R_FAVICON)
+    rt.get("/manifest.json", R_MANIFEST)
+    rt.get("/robots.txt", R_ROBOTS)
+    rt.get("/sitemap.xml", R_SITEMAP)
     for red in legacy_redirects() {
         rt.get(red.0, R_LEGACY)
         rt.get("${red.0}/", R_LEGACY)
@@ -267,18 +291,7 @@ pub fn build_app_with_signer(
     rt.get("/422", R_ERR_422)
     rt.get("/500", R_ERR_500)
 
-    let hash_cfg = if fast_hash { gantry.auth.HashConfig.fast_test() } else { gantry.auth.HashConfig {} }
-    App {
-        router: move rt,
-        signer,
-        assets: move assets,
-        photos: move photos,
-        pp: PushPressConfig { api_key: cfg.pushpress_api_key.clone() },
-        btwb: BtwbConfig { api_key: cfg.btwb_api_key.clone(), tracks: cfg.btwb_tracks.clone() },
-        origin: site_url(cfg.site_host, ""),
-        mail_from: cfg.mail_from.clone(),
-        hash_cfg,
-    }
+    rt
 }
 
 priv fn current_admin(ctx: gantry.web.Context) -> Option<gantry.auth.User> needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native } fails { gantry.auth.Error } {
@@ -395,23 +408,52 @@ priv fn map_dispatch_error(
     }
 }
 
-pub fn handle_request(
+pub fn answer(
     app: App,
     move req: http.Request,
     peer_ip: str,
-    mut page_cache: gantry.web.PageCache,
-) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, gantry.native.Native, http.Client, gantry.mail.Mailer, std.tasks.Tasks, PushPressMemory } {
-    let ver: Option<i64> = try {
-        .Some(gantry.db.data_version()?)
-    } catch {
-        db_err => {
-            std.sys.Stdio.eprintln("vbc: data_version check failed (bypassing page cache): $db_err")
-            .None
+    from_data: (u32, mut gantry.web.Context) -> Result<http.Response, gantry.web.Error> from { from_data },
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, gantry.native.Native } {
+    let no_cache = gantry.web.PageCache.new()
+    app.router.dispatch(move req, peer_ip, .None, mut no_cache) { route_id, mut ctx =>
+        match answer_without_data(app, route_id, ctx) {
+            .Some(ready) => .Ok(ready),
+            .None => from_data(route_id, mut ctx),
         }
     }
-    app.router.dispatch(move req, peer_ip, ver, mut page_cache) { route_id, mut ctx =>
-        try {
-            map_dispatch_error(app, route_id, mut ctx)?
+}
+
+priv fn answer_without_data(app: App, route_id: u32, ctx: gantry.web.Context) -> Option<http.Response> needs { std.sys.Fs, std.sys.Stdio } {
+    match route_id {
+        R_PHOTOS => app.photos.serve_ready(ctx.req, ctx.path),
+        R_LEGACY => match lookup_legacy_redirect(ctx.path) {
+            .Some(to) => .Some(ctx.redirect_permanent(to)),
+            .None => .None,
+        },
+        R_ASSETS => app.assets.serve(ctx.req, ctx.path),
+        R_PUBLIC_FILE => app.assets.serve_public(ctx.req, ctx.path),
+        _ => made_page(app, route_id, ctx),
+    }
+}
+
+pub fn answer_from_data(
+    app: App,
+    route_id: u32,
+    mut ctx: gantry.web.Context,
+) -> Result<http.Response, gantry.web.Error> needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, gantry.native.Native, http.Client, gantry.mail.Mailer, std.tasks.Tasks, PushPressMemory } {
+    let before = content_version()
+    let out: Result<http.Response, gantry.web.Error> = try { map_dispatch_error(app, route_id, mut ctx)? }
+    if content_version() != before { remake_pages(app, app.assets, Changed.Everything) }
+    out
+}
+
+pub fn content_version() -> i64 needs { sql.Db, std.sys.Stdio } {
+    try {
+        gantry.db.data_version()?
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("vbc: reading the content version: $err")
+            0
         }
     }
 }
@@ -423,13 +465,7 @@ priv fn dispatch_route(
 ) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, gantry.native.Native, http.Client, gantry.mail.Mailer, std.tasks.Tasks, PushPressMemory } fails { gantry.web.Error, gantry.db.Error, gantry.storage.Error, gantry.auth.Error } {
     let now_s = chicago_now_secs()
     if route_id == gantry.web.ROUTE_ERROR {
-        let code_str = ctx.get_value("_error_status") ?? "500"
-        let code = (try {
-            std.num.parse_u64(code_str)?
-        } catch {
-            std.Malformed { .. } | std.Overflow { .. } => 500u64,
-        }).to_u16()
-        let (st_code, doc) = render_error_page(app.assets, app.origin, now_s, code)
+        let (st_code, doc) = render_error_page(app.assets, app.origin, now_s, error_code(ctx))
         return ctx.html(st_code, move doc)
     }
 
@@ -459,7 +495,6 @@ priv fn dispatch_route(
         R_PRIVACY => ctx.html(200u16, render_legal_page(app.assets, app.origin, now_s, true)?),
         R_TERMS => ctx.html(200u16, render_legal_page(app.assets, app.origin, now_s, false)?),
         R_PHOTOS => {
-            if app.photos.serve_ready(ctx.req, ctx.path) is .Some(ready) { return ready }
             let photos = app.photos.with_quality(get_or_create_site()?.quality())
             let .Some(resp) = photos.serve(ctx.req, ctx.path) else { fail gantry.web.Error.NotFound }
             resp
@@ -468,18 +503,7 @@ priv fn dispatch_route(
         R_MANIFEST => render_manifest_response(app.assets)?,
         R_ROBOTS => render_robots_response(app.origin),
         R_SITEMAP => render_sitemap_response(app.origin),
-        R_LEGACY => {
-            let .Some(to) = lookup_legacy_redirect(ctx.path) else { fail gantry.web.Error.NotFound }
-            ctx.redirect_permanent(to)
-        }
-        R_ASSETS => {
-            let .Some(resp) = app.assets.serve(ctx.req, ctx.path) else { fail gantry.web.Error.NotFound }
-            resp
-        }
-        R_PUBLIC_FILE => {
-            let .Some(resp) = app.assets.serve_public(ctx.req, ctx.path) else { fail gantry.web.Error.NotFound }
-            resp
-        }
+        R_LEGACY | R_ASSETS | R_PUBLIC_FILE => fail gantry.web.Error.NotFound,
         R_ERR_404 => {
             let (c, d) = render_error_page(app.assets, app.origin, now_s, 404u16)
             ctx.html(c, move d)
@@ -1224,8 +1248,166 @@ priv fn add_user(args: [str], hash_cfg: gantry.auth.HashConfig) -> u8 needs { sq
     }
 }
 
+pub fn open_signer(cfg: Config) -> Result<gantry.sign.Signer, u8> needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native } {
+    let signer_key = try {
+        gantry.sign.key_from_db(cfg.secret_key, cfg.is_dev() || cfg.gantry_env == "test")?
+    } catch {
+        gantry.sign.Error.BlankSecretInProd => {
+            std.sys.Stdio.eprintln("valleybuiltcrossfit: SECRET_KEY env var (>= 32 bytes) is required in production")
+            return .Err(1u8)
+        }
+        gantry.sign.Error.ShortKey { len } => {
+            std.sys.Stdio.eprintln("valleybuiltcrossfit: SECRET_KEY must be at least 32 bytes (got $len)")
+            return .Err(1u8)
+        }
+        other => {
+            std.sys.Stdio.eprintln("valleybuiltcrossfit: failed to load signing key: $other")
+            return .Err(1u8)
+        }
+    }
+    let signer = try {
+        gantry.sign.Signer.new(signer_key)?
+    } catch {
+        sign_err => {
+            std.sys.Stdio.eprintln("valleybuiltcrossfit: failed to create signer: $sign_err")
+            return .Err(1u8)
+        }
+    }
+    .Ok(move signer)
+}
+
+priv fn prepare(
+    args: [str],
+    cfg: Config,
+    panel_html: str,
+) -> Result<App, u8> needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, gantry.native.Native } {
+    let signer = match open_signer(cfg) {
+        .Ok(s) => s,
+        .Err(code) => return .Err(code),
+    }
+    let app = try {
+        build_app_with_signer(cfg.clone(), move signer, false, panel_html.clone())?
+    } catch {
+        io_err => {
+            std.sys.Stdio.eprintln("valleybuiltcrossfit: failed to load assets: $io_err")
+            return .Err(1u8)
+        }
+    }
+    try {
+        migrate_all()?
+    } catch {
+        gantry.db.Error.Sql(e) => {
+            std.sys.Stdio.eprintln("valleybuiltcrossfit: migration SQL error: $e")
+            return .Err(1u8)
+        }
+        gantry.db.Error.Io(e) => {
+            std.sys.Stdio.eprintln("valleybuiltcrossfit: migration I/O error: $e")
+            return .Err(1u8)
+        }
+        gantry.db.Error.InvalidUrl { detail }
+        | gantry.db.Error.InvalidMigration { detail, .. } => {
+            std.sys.Stdio.eprintln("valleybuiltcrossfit: migration error: $detail")
+            return .Err(1u8)
+        }
+        gantry.db.Error.DuplicateVersion { .. }
+        | gantry.db.Error.UnknownAppliedVersion { .. }
+        | gantry.db.Error.Irreversible { .. }
+        | gantry.db.Error.InvalidTableName { .. }
+        | gantry.db.Error.Stale
+        | gantry.db.Error.NoVersion
+        | gantry.db.Error.MalformedUtf8 => {
+            std.sys.Stdio.eprintln("valleybuiltcrossfit: migration failed")
+            return .Err(1u8)
+        }
+        gantry.auth.Error.Db(e) => {
+            std.sys.Stdio.eprintln("valleybuiltcrossfit: auth identity migration failed: $e")
+            return .Err(1u8)
+        }
+        gantry.auth.Error.InvalidCredentials
+        | gantry.auth.Error.InvalidEmail
+        | gantry.auth.Error.EmailAlreadyTaken
+        | gantry.auth.Error.EmailUnchanged
+        | gantry.auth.Error.WeakPassword { .. }
+        | gantry.auth.Error.InvalidToken
+        | gantry.auth.Error.ExpiredToken
+        | gantry.auth.Error.RateLimited { .. }
+        | gantry.auth.Error.TooManyAttempts
+        | gantry.auth.Error.DeliveryFailed
+        | gantry.auth.Error.InvalidConfig { .. }
+        | gantry.auth.Error.NoSession
+        | gantry.auth.Error.SignupDisabled
+        | gantry.auth.Error.SetupAlreadyDone
+        | gantry.auth.Error.UnverifiedEmail
+        | gantry.auth.Error.HashFailed
+        | gantry.auth.Error.RandomFailed
+        | gantry.auth.Error.Mail(_) => {
+            std.sys.Stdio.eprintln("valleybuiltcrossfit: auth identity migration failed")
+            return .Err(1u8)
+        }
+    }
+    if !args.is_empty() && args[0] == "adduser" {
+        return .Err(add_user(args, app.hash_cfg))
+    }
+    if args.len() >= 2 && args[0] == "--db" && args[1] == "status" {
+        let st = try {
+            gantry.db.status(app_migrations(), "vbc_app_migrations")?
+        } catch {
+            db_err => {
+                std.sys.Stdio.eprintln("valleybuiltcrossfit: failed to read migration status: $db_err")
+                return .Err(1u8)
+            }
+        }
+        for m in st {
+            let state = if m.applied { "applied" } else { "pending" }
+            try {
+                std.sys.Stdio.write_out("${m.version} ${m.name}: $state\n")?
+            } catch {
+                io_err => {
+                    std.sys.Stdio.eprintln("valleybuiltcrossfit: failed to write status output: $io_err")
+                    return .Err(1u8)
+                }
+            }
+        }
+        return .Err(0u8)
+    }
+    try {
+        seed_all(app.photos, cfg.seed_photos_dir)?
+    } catch {
+        db_err => {
+            std.sys.Stdio.eprintln("valleybuiltcrossfit: failed to seed database: $db_err")
+            return .Err(1u8)
+        }
+    }
+    if cfg.is_dev() {
+        try {
+            ensure_dev_admin(app.hash_cfg)?
+        } catch {
+            auth_err => {
+                std.sys.Stdio.eprintln("valleybuiltcrossfit: failed to ensure dev admin: $auth_err")
+                return .Err(1u8)
+            }
+        }
+    }
+    if !cfg.is_dev() {
+        let pages = try {
+            gantry.pages.Pages.for_release(cfg.data_dir)?
+        } catch {
+            io_err => {
+                std.sys.Stdio.eprintln("valleybuiltcrossfit: failed to find this release's pages: $io_err")
+                return .Err(1u8)
+            }
+        }
+        pages.drop_old_releases()
+        app.pages = .Some(pages)
+        remake_pages(app, app.assets, Changed.Everything)
+    }
+    queue_startup_jobs()
+    .Ok(app)
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, gantry.native.Live } {
+        gantry.native.Native.keep_little_free_memory()
         let args = std.os.args()
         let cfg = try {
             load_config()?
@@ -1287,183 +1469,49 @@ pub fn main() -> u8 {
                 return 1u8
             }
         }
-        try {
-            provide {
-                sql.sqlite.Open(cfg.database_path, sql.sqlite.OpenOptions {}),
-                gantry.native.CurlClient,
-                gantry.mail.Mailer.Configured(mail_cfg.clone()),
-                http.SseHub.Memory(http.SseHubConfig {}),
-            } {
-                let signer_key = try {
-                    gantry.sign.key_from_db(cfg.secret_key, cfg.is_dev() || cfg.gantry_env == "test")?
-                } catch {
-                    gantry.sign.Error.BlankSecretInProd => {
-                        std.sys.Stdio.eprintln("valleybuiltcrossfit: SECRET_KEY env var (>= 32 bytes) is required in production")
-                        return 1u8
-                    }
-                    gantry.sign.Error.ShortKey { len } => {
-                        std.sys.Stdio.eprintln("valleybuiltcrossfit: SECRET_KEY must be at least 32 bytes (got $len)")
-                        return 1u8
-                    }
-                    other => {
-                        std.sys.Stdio.eprintln("valleybuiltcrossfit: failed to load signing key: $other")
-                        return 1u8
-                    }
-                }
-                let signer = try {
-                    gantry.sign.Signer.new(signer_key)?
-                } catch {
-                    sign_err => {
-                        std.sys.Stdio.eprintln("valleybuiltcrossfit: failed to create signer: $sign_err")
-                        return 1u8
-                    }
-                }
-                let app = try {
-                    build_app_with_signer(cfg.clone(), move signer, false, panel_html.clone())?
-                } catch {
-                    io_err => {
-                        std.sys.Stdio.eprintln("valleybuiltcrossfit: failed to load assets: $io_err")
-                        return 1u8
-                    }
-                }
-                try {
-                    migrate_all()?
-                } catch {
-                    gantry.db.Error.Sql(e) => {
-                        std.sys.Stdio.eprintln("valleybuiltcrossfit: migration SQL error: $e")
-                        return 1u8
-                    }
-                    gantry.db.Error.Io(e) => {
-                        std.sys.Stdio.eprintln("valleybuiltcrossfit: migration I/O error: $e")
-                        return 1u8
-                    }
-                    gantry.db.Error.InvalidUrl { detail }
-                    | gantry.db.Error.InvalidMigration { detail, .. } => {
-                        std.sys.Stdio.eprintln("valleybuiltcrossfit: migration error: $detail")
-                        return 1u8
-                    }
-                    gantry.db.Error.DuplicateVersion { .. }
-                    | gantry.db.Error.UnknownAppliedVersion { .. }
-                    | gantry.db.Error.Irreversible { .. }
-                    | gantry.db.Error.InvalidTableName { .. }
-                    | gantry.db.Error.Stale
-                    | gantry.db.Error.NoVersion
-                    | gantry.db.Error.MalformedUtf8 => {
-                        std.sys.Stdio.eprintln("valleybuiltcrossfit: migration failed")
-                        return 1u8
-                    }
-                    gantry.auth.Error.Db(e) => {
-                        std.sys.Stdio.eprintln("valleybuiltcrossfit: auth identity migration failed: $e")
-                        return 1u8
-                    }
-                    gantry.auth.Error.InvalidCredentials
-                    | gantry.auth.Error.InvalidEmail
-                    | gantry.auth.Error.EmailAlreadyTaken
-                    | gantry.auth.Error.EmailUnchanged
-                    | gantry.auth.Error.WeakPassword { .. }
-                    | gantry.auth.Error.InvalidToken
-                    | gantry.auth.Error.ExpiredToken
-                    | gantry.auth.Error.RateLimited { .. }
-                    | gantry.auth.Error.TooManyAttempts
-                    | gantry.auth.Error.DeliveryFailed
-                    | gantry.auth.Error.InvalidConfig { .. }
-                    | gantry.auth.Error.NoSession
-                    | gantry.auth.Error.SignupDisabled
-                    | gantry.auth.Error.SetupAlreadyDone
-                    | gantry.auth.Error.UnverifiedEmail
-                    | gantry.auth.Error.HashFailed
-                    | gantry.auth.Error.RandomFailed
-                    | gantry.auth.Error.Mail(_) => {
-                        std.sys.Stdio.eprintln("valleybuiltcrossfit: auth identity migration failed")
-                        return 1u8
-                    }
-                }
-                if !args.is_empty() && args[0] == "adduser" {
-                    return add_user(args, app.hash_cfg)
-                }
-                if args.len() >= 2 && args[0] == "--db" && args[1] == "status" {
-                    let st = try {
-                        gantry.db.status(app_migrations(), "vbc_app_migrations")?
-                    } catch {
-                        db_err => {
-                            std.sys.Stdio.eprintln("valleybuiltcrossfit: failed to read migration status: $db_err")
-                            return 1u8
-                        }
-                    }
-                    for m in st {
-                        let state = if m.applied { "applied" } else { "pending" }
-                        try {
-                            std.sys.Stdio.write_out("${m.version} ${m.name}: $state\n")?
-                        } catch {
-                            io_err => {
-                                std.sys.Stdio.eprintln("valleybuiltcrossfit: failed to write status output: $io_err")
-                                return 1u8
-                            }
-                        }
-                    }
-                    return 0u8
-                }
-                try {
-                    seed_all(app.photos, cfg.seed_photos_dir)?
-                } catch {
-                    db_err => {
-                        std.sys.Stdio.eprintln("valleybuiltcrossfit: failed to seed database: $db_err")
-                        return 1u8
-                    }
-                }
-                if cfg.is_dev() {
-                    try {
-                        ensure_dev_admin(app.hash_cfg)?
-                    } catch {
-                        auth_err => {
-                            std.sys.Stdio.eprintln("valleybuiltcrossfit: failed to ensure dev admin: $auth_err")
-                            return 1u8
-                        }
-                    }
-                }
-                try {
-                    std.sys.Stdio.write_out("Valley Built CrossFit (Blood) listening on http://${cfg.addr} (env=${cfg.gantry_env}, data=${cfg.data_dir})\n")?
-                } catch {
-                    io_err => std.sys.Stdio.eprintln("valleybuiltcrossfit: failed to write startup banner: $io_err"),
-                }
-                let reactors = try {
-                    std.num.parse_u64((std.sys.Env.var("GANTRY_WORKERS") ?? "1").trim())?
-                } catch {
-                    std.Malformed { .. } | std.Overflow { .. } => {
-                        std.sys.Stdio.eprintln("valleybuiltcrossfit: invalid GANTRY_WORKERS value")
-                        return 1u8
-                    }
-                }
-                let watcher = try {
-                    std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
-                } catch {
-                    std.sys.IoError { kind, .. } => {
-                        std.sys.Stdio.eprintln("valleybuiltcrossfit: can't listen for a stop signal: $kind")
-                        return 1u8
-                    }
-                }
-                gantry.db.tune_sqlite_cache_kib(256)
-                queue_startup_jobs()
-                provide { std.tasks.Tasks = std.tasks.PoolTasks, PushPressNotebook, std.os.Libc } {
-                    let ok = serve_site(app, cfg, mail_cfg, std.num.max<u64>(reactors, 1u64), watcher)
-                    try {
-                        std.sys.Signals.close(move watcher)?
-                    } catch {
-                        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("valleybuiltcrossfit: letting go of the stop signal: $kind"),
-                    }
-                    return if ok { 0u8 } else { 1u8 }
+        let work_cmd = args.len() == 3u64 && args[0] == gantry.workers.WORK_COMMAND
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, std.os.Libc, gantry.native.CurlClient } {
+            if work_cmd { return work(cfg, mail_cfg, args[1], args[2]) }
+            let prepared: Result<App, u8> = try {
+                provide { sql.sqlite.Open(cfg.database_path, sql.sqlite.OpenOptions {}) } { prepare(args, cfg, panel_html) }
+            } catch {
+                sql_err => {
+                    std.sys.Stdio.eprintln("valleybuiltcrossfit: failed to open database at ${cfg.database_path}: $sql_err")
+                    return 1u8
                 }
             }
-        } catch {
-            std.sys.IoError { path, kind } => {
-                std.sys.Stdio.eprintln("valleybuiltcrossfit: SSE hub I/O error ($path): $kind")
-                return 1u8
+            let app = match prepared {
+                .Ok(a) => a,
+                .Err(code) => return code,
             }
-            sql_err => {
-                std.sys.Stdio.eprintln("valleybuiltcrossfit: failed to open database at ${cfg.database_path}: $sql_err")
-                return 1u8
+            try {
+                std.sys.Stdio.write_out("Valley Built CrossFit (Blood) listening on http://${cfg.addr} (env=${cfg.gantry_env}, data=${cfg.data_dir})\n")?
+            } catch {
+                io_err => std.sys.Stdio.eprintln("valleybuiltcrossfit: failed to write startup banner: $io_err"),
             }
+            let reactors = try {
+                std.num.parse_u64((std.sys.Env.var("GANTRY_WORKERS") ?? "1").trim())?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => {
+                    std.sys.Stdio.eprintln("valleybuiltcrossfit: invalid GANTRY_WORKERS value")
+                    return 1u8
+                }
+            }
+            let watcher = try {
+                std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    std.sys.Stdio.eprintln("valleybuiltcrossfit: can't listen for a stop signal: $kind")
+                    return 1u8
+                }
+            }
+            let ok = serve_site(app, cfg, mail_cfg, std.num.max<u64>(reactors, 1u64), watcher)
+            try {
+                std.sys.Signals.close(move watcher)?
+            } catch {
+                std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("valleybuiltcrossfit: letting go of the stop signal: $kind"),
+            }
+            if ok { 0u8 } else { 1u8 }
         }
-        0u8
     }
 }

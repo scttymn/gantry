@@ -1,0 +1,390 @@
+namespace gantry.workers
+
+pub const WORK_COMMAND: str = "work"
+pub const DEFAULT_TRIES: i64 = 5
+pub const DEFAULT_LIMIT_SECS: i64 = 120
+pub const FINISH_SECS: i64 = 4
+
+priv const LONGEST_SLEEP_SECS: i64 = 3_600
+priv const WHILE_OTHERS_WORK_MS: u64 = 250u64
+priv const WATCH_NS: u64 = 1_000_000_000u64
+priv const BEAT_SECS: i64 = 60
+priv const LONGEST_BACKOFF_SECS: i64 = 60
+priv const EVERY_BELL: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+priv const STUCK_EXIT: u8 = 4u8
+
+pub struct Lane {
+    pub queue: str
+    pub at_once: u64 = 1u64
+    pub tries: i64 = DEFAULT_TRIES
+    pub limit_secs: i64 = DEFAULT_LIMIT_SECS
+}
+
+pub struct Group {
+    pub name: str
+    pub lanes: Vec<Lane>
+    pub recurring: Vec<gantry.jobs.Recurring> = []
+}
+
+@derive(Eq, Show)
+pub struct Report {
+    pub next: Option<i64>
+    pub rang: u64 = 0u64
+}
+
+priv struct Running {
+    id: i64
+    name: str
+    lane: u64
+    until: i64
+}
+
+priv struct Board {
+    running: Vec<Running>
+    checking: u64
+}
+
+pub fn Group.queues(g: Group) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in g.lanes { out.push(l.queue.clone()) }
+    out
+}
+
+pub fn Group.bells(g: Group) -> u64 {
+    let all: u64 = 0u64
+    for l in g.lanes { all = all | gantry.jobs.bell_of(l.queue) }
+    all
+}
+
+pub fn new_proc_id() -> str needs { gantry.native.Native } fails { gantry.native.Error } {
+    std.enc.hex_str(gantry.native.Native.random_bytes(12u64)?)
+}
+
+pub fn report_line(r: Report) -> str {
+    let next = match r.next { .Some(at) => "$at", .None => "-" }
+    "gantry-worker next=$next rang=${r.rang}"
+}
+
+pub fn read_report(out: str) -> Option<Report> {
+    for line in out.split("\n") {
+        if !line.starts_with("gantry-worker ") { continue }
+        let next: Option<i64> = .None
+        let rang: Option<u64> = .None
+        let understood = false
+        for word in line.trim().split(" ") {
+            if word.starts_with("next=") {
+                let text = word[5u64..word.len()]
+                understood = true
+                if text != "-" {
+                    next = try { .Some(std.num.parse_i64(text)?) } catch { std.Overflow { .. } | std.Malformed { .. } => .None }
+                    understood = next.is_some()
+                }
+            } else if word.starts_with("rang=") {
+                rang = try { .Some(std.num.parse_u64(word[5u64..word.len()])?) } catch { std.Overflow { .. } | std.Malformed { .. } => .None }
+            }
+        }
+        if understood && rang is .Some(bells) { return .Some(Report { next, rang: bells }) }
+    }
+    .None
+}
+
+priv fn stopping(stop: std.sync.WaitFlag) -> bool needs { gantry.native.Native } {
+    stop.is_set() || gantry.native.Native.parent_gone()
+}
+
+pub fn seat_of(proc_id: str) -> str {
+    let parts = proc_id.split(".")
+    if parts.len() < 2u64 { return "" }
+    "${parts[0]}."
+}
+
+priv fn upkeep(g: Group, proc_id: str) needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    try {
+        let back = gantry.jobs.recover_dead_processes(gantry.jobs.DEFAULT_DEAD_SECS, seat_of(proc_id))?
+        gantry.jobs.heartbeat(proc_id)?
+        if back > 0u64 { std.sys.Stdio.eprintln("gantry.workers: put back $back job(s) of a worker that died") }
+    } catch {
+        err => std.sys.Stdio.eprintln("gantry.workers: ${g.name}: upkeep: $err"),
+    }
+    for t in g.recurring {
+        try {
+            let _ = gantry.jobs.tick_latest(t)?
+        } catch {
+            err => std.sys.Stdio.eprintln("gantry.workers: ${t.task}: $err"),
+        }
+    }
+}
+
+priv fn Board.idle(b: Board) -> bool { b.running.is_empty() && b.checking == 0u64 }
+
+priv fn Board.finish(mut b: Board, id: i64) {
+    let left: Vec<Running> = []
+    for r in b.running {
+        if r.id != id { left.push(r.clone()) }
+    }
+    b.running = move left
+}
+
+priv fn run_one(
+    lane: Lane,
+    index: u64,
+    proc_id: str,
+    board: std.sync.Mutex<Board>,
+) -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.jobs.Handler } fails { gantry.jobs.Error } {
+    if !gantry.jobs.any_due(lane.queue)? { return false }
+    let .Some(job) = gantry.jobs.claim_next(proc_id, lane.queue)? else { return false }
+    let until = gantry.jobs.wall_secs() + lane.limit_secs
+    board.with { mut b => b.running.push(Running { id: job.id, name: job.name.clone(), lane: index, until }) }
+    defer board.with { mut b => b.finish(job.id) }
+    match gantry.jobs.Handler.run(job) {
+        .Ok(_) => gantry.jobs.complete(job.id, proc_id)?,
+        .Err(why) => {
+            let again = gantry.jobs.fail_job(job.id, proc_id, why, lane.tries)?
+            let next = if again { "will try again" } else { "gave up" }
+            std.sys.Stdio.eprintln("gantry.workers: ${job.name} failed, $next: $why")
+        }
+    }
+    true
+}
+
+priv fn run_lane(
+    lane: Lane,
+    index: u64,
+    proc_id: str,
+    board: std.sync.Mutex<Board>,
+    stop: std.sync.WaitFlag,
+) needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native, gantry.jobs.Handler } {
+    let bell = gantry.jobs.bell_of(lane.queue)
+    while !stopping(stop) {
+        board.with { mut b => b.checking += 1u64 }
+        let worked = try {
+            run_one(lane, index, proc_id, board)?
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("gantry.workers: ${lane.queue}: $err")
+                false
+            }
+        }
+        let quiet = board.with { mut b =>
+            b.checking -= 1u64
+            b.idle()
+        }
+        if worked { continue }
+        if quiet { return }
+        let _ = gantry.native.Native.bell_wait(bell, WHILE_OTHERS_WORK_MS)
+    }
+}
+
+priv fn watch(
+    g: Group,
+    proc_id: str,
+    board: std.sync.Mutex<Board>,
+    done: std.sync.WaitFlag,
+    stop: std.sync.WaitFlag,
+    own_process: bool,
+) needs { sql.Db, std.sys.Clock, std.sys.Stdio, std.os.Libc, gantry.native.Native } {
+    let last_beat = gantry.jobs.wall_secs()
+    let leave_at: Option<i64> = .None
+    while !done.wait_timeout(WATCH_NS) {
+        let now_s = gantry.jobs.wall_secs()
+        try {
+            if now_s - last_beat >= BEAT_SECS {
+                gantry.jobs.heartbeat(proc_id)?
+                last_beat = now_s
+            }
+            let late: Vec<Running> = board.with { mut b =>
+                let out: Vec<Running> = []
+                for r in b.running { if now_s >= r.until { out.push(r.clone()) } }
+                out
+            }
+            for r in late {
+                let lane = g.lanes[r.lane]
+                std.sys.Stdio.eprintln("gantry.workers: ${r.name} was stopped after ${lane.limit_secs} seconds")
+                let _ = gantry.jobs.fail_job(r.id, proc_id, "stopped after ${lane.limit_secs} seconds", lane.tries)?
+                board.with { mut b => b.finish(r.id) }
+            }
+            if own_process && !late.is_empty() {
+                gantry.jobs.leave(proc_id)?
+                std.os.exit(STUCK_EXIT)
+            }
+            if stopping(stop) {
+                let at = leave_at ?? (now_s + FINISH_SECS)
+                leave_at = .Some(at)
+                if own_process && now_s >= at {
+                    gantry.jobs.leave(proc_id)?
+                    std.os.exit(0u8)
+                }
+            }
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("gantry.workers: ${g.name}: watching: $err")
+                if own_process { std.os.exit(STUCK_EXIT) }
+            }
+        }
+    }
+}
+
+pub fn run_group(
+    g: Group,
+    proc_id: str,
+    stop: std.sync.WaitFlag,
+    own_process: bool = false,
+) -> Report needs { sql.Db, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, gantry.native.Native, gantry.jobs.Handler } {
+    upkeep(g, proc_id)
+    let board = std.sync.Mutex.new(Board { running: [], checking: 0u64 })
+    let done = std.sync.WaitFlag.new()
+    let seats: Vec<u64> = []
+    for i in 0u64..g.lanes.len() {
+        for _ in 0u64..g.lanes[i].at_once { seats.push(i) }
+    }
+    scope {
+        let watching = fork { watch(g, proc_id, board, done, stop, own_process) }
+        let lanes: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for seat in seats {
+            let one = fork { run_lane(g.lanes[seat], seat, proc_id, board, stop) }
+            lanes.push_linear(move one)
+        }
+        for one in move lanes { std.tasks.Task.join_ok(move one) }
+        done.notify_all()
+        std.tasks.Task.join_ok(move watching)
+    }
+    std.sync.WaitFlag.close(move done)
+    let _ = std.sync.Mutex.into_inner(move board)
+    let next: Option<i64> = try {
+        gantry.jobs.leave(proc_id)?
+        let soon = gantry.jobs.sooner(gantry.jobs.next_due(g.queues())?, gantry.jobs.next_tick(g.recurring)?)
+        match soon {
+            .Some(at) => .Some(std.num.max<i64>(at, gantry.jobs.wall_secs() + 1)),
+            .None => .None,
+        }
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("gantry.workers: ${g.name}: what is next: $err")
+            .Some(gantry.jobs.wall_secs() + LONGEST_BACKOFF_SECS)
+        }
+    }
+    Report { next, rang: gantry.native.Native.bell_take(EVERY_BELL ^ g.bells()) }
+}
+
+priv fn sleep_until(g: Group, next: Option<i64>, stop: std.sync.WaitFlag) needs { std.sys.Clock, gantry.native.Native } {
+    while !stop.is_set() {
+        let left = match next {
+            .Some(at) => at - gantry.jobs.wall_secs(),
+            .None => LONGEST_SLEEP_SECS,
+        }
+        if left <= 0 { return }
+        let secs = std.num.min<i64>(left, LONGEST_SLEEP_SECS)
+        if gantry.native.Native.bell_wait(g.bells(), secs.to_u64() * 1_000u64) != 0u64 { return }
+    }
+}
+
+pub fn run_persistent(
+    g: Group,
+    stop: std.sync.WaitFlag,
+) needs { sql.Db, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, gantry.native.Native, gantry.jobs.Handler } {
+    while !stop.is_set() {
+        let proc_id = try {
+            new_proc_id()?
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("gantry.workers: ${g.name}: $err")
+                if stop.wait_timeout(WATCH_NS) { return }
+                continue
+            }
+        }
+        let report = run_group(g, proc_id, stop)
+        gantry.native.Native.bell_ring(report.rang)
+        sleep_until(g, report.next, stop)
+    }
+}
+
+priv fn run_child(
+    program: str,
+    group: str,
+    proc_id: str,
+    stop: std.sync.WaitFlag,
+) -> std.sys.Output needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = [WORK_COMMAND, group.clone(), proc_id.clone()]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Inherit,
+        own_group: true,
+        reset_sigpipe: true,
+    })?
+    let told = false
+    loop {
+        let ended = try {
+            child.wait_within(200_000_000u64)?.is_some()
+        } catch {
+            e => {
+                child.abort()
+                fail e
+            }
+        }
+        if ended { break }
+        if stop.is_set() && !told {
+            child.close_stdin()
+            told = true
+        }
+    }
+    child.close()?
+}
+
+priv fn supervise_one(
+    g: Group,
+    program: str,
+    stop: std.sync.WaitFlag,
+) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, gantry.native.Native } {
+    let seat = ""
+    let next: Option<i64> = .Some(0)
+    let failures: i64 = 0
+    loop {
+        sleep_until(g, next, stop)
+        if stop.is_set() { return }
+        let report: Option<Report> = try {
+            if seat.is_empty() { seat = new_proc_id()? }
+            let out = run_child(program, g.name, "$seat.${new_proc_id()?}", stop)?
+            if out.status is .Code { code } && code == 0u8 { read_report(out.stdout) } else {
+                std.sys.Stdio.eprintln("gantry.workers: the ${g.name} worker ended with ${out.status}")
+                .None
+            }
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("gantry.workers: starting the ${g.name} worker: $kind $path")
+                .None
+            }
+            err => {
+                std.sys.Stdio.eprintln("gantry.workers: naming the ${g.name} worker: $err")
+                .None
+            }
+        }
+        match report {
+            .Some(r) => {
+                failures = 0
+                next = r.next
+                if r.rang != 0u64 { gantry.native.Native.bell_ring(r.rang) }
+            }
+            .None => {
+                failures = std.num.min<i64>(failures * 2 + 1, LONGEST_BACKOFF_SECS)
+                next = .Some(gantry.jobs.wall_secs() + failures)
+            }
+        }
+    }
+}
+
+pub fn supervise(
+    groups: [Group],
+    program: str,
+    stop: std.sync.WaitFlag,
+) needs { std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, gantry.native.Native } {
+    scope {
+        let bell_ringer = fork {
+            while !stop.wait_timeout(LONGEST_SLEEP_SECS.to_u64() * 1_000_000_000u64) {}
+            gantry.native.Native.bell_ring(EVERY_BELL)
+        }
+        std.tasks.for_n_bounded(groups.len(), groups.len()) { i => supervise_one(groups[i], program, stop) }
+        std.tasks.Task.join_ok(move bell_ringer)
+    }
+}

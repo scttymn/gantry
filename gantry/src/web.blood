@@ -1449,7 +1449,7 @@ priv fn PageCache.should_skip(c: PageCache, ctx: Context) -> bool {
     false
 }
 
-priv fn etag_matches(if_none_match: str, etag: str) -> bool {
+pub fn etag_matches(if_none_match: str, etag: str) -> bool {
     for part in if_none_match.split(",") {
         let t = part.trim()
         if t == "*" || t == etag || t == "W/$etag" {

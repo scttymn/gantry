@@ -1,0 +1,31 @@
+namespace gantry.pages
+
+test "a saved page is served as it is, gzipped when asked, and not sent again when unchanged" {
+    provide { std.sys.Host, gantry.native.Live } {
+        let p = Pages { root: "/tmp/gantry-pages-${std.sys.Clock.now()}", release: "one" }
+        let html_text = "<h1>Hello</h1>"
+        let held = p.lock()?
+        p.unlock(move held)
+        p.keep("home.frame", "<h1>${slot("greeting").into_str()}</h1>")?
+        assert p.filled("home.frame", [("greeting", "greeting")]).is_none()
+        p.keep("greeting", "Hello")?
+        p.save("home", p.filled("home.frame", [("greeting", "greeting")]) ?? "")?
+        let plain = gantry.web.test_request("GET", "/")?
+        let .Some(first) = p.serve(plain, "home") else { assert false; return }
+        assert first.status == 200u16 && (std.text.from_utf8_slice(first.body.as_bytes()) ?? "") == html_text
+        let etag = first.header("ETag") ?? ""
+        let again = gantry.web.test_request("GET", "/", [("If-None-Match", etag.clone())])?
+        assert p.serve(again, "home") is .Some(same) && same.status == 304u16
+        let zipped = gantry.web.test_request("GET", "/", [("Accept-Encoding", "gzip")])?
+        let .Some(gz) = p.serve(zipped, "home") else { assert false; return }
+        assert gz.header("Content-Encoding") == .Some("gzip")
+        assert (std.text.from_utf8(gantry.compress.gunzip_bytes(gz.body.as_bytes())?) ?? "") == html_text
+        p.save("home", html_text)?
+        assert p.serve(plain, "home") is .Some(kept) && kept.header("ETag") == .Some(etag)
+        p.save("home", "<h1>Changed</h1>")?
+        assert p.serve(again, "home") is .Some(fresh) && fresh.status == 200u16
+        assert p.serve(plain, "missing").is_none()
+        p.remove("home")?
+        assert p.serve(zipped, "home").is_none()
+    }
+}

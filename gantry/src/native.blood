@@ -57,6 +57,11 @@ pub shareable extern service Sys {
     ) -> i32 = "gantry_native_smtp_send"
     fn keep_little_free_memory() -> i32 = "gantry_native_keep_little_free_memory"
     fn give_back_memory() -> i32 = "gantry_native_give_back_memory"
+    fn bell_ring(bells: u64) = "gantry_native_bell_ring"
+    fn bell_take(bells: u64) -> u64 = "gantry_native_bell_take"
+    fn bell_wait(bells: u64, timeout_ms: u64) -> u64 = "gantry_native_bell_wait"
+    fn watch_parent() -> i32 = "gantry_native_watch_parent"
+    fn parent_gone() -> i32 = "gantry_native_parent_gone"
     fn peer_ip(fd: i32, mut out: [u8]) -> i32 = "gantry_native_peer_ip"
     fn resolve_host(host: [u8], mut out: [u8]) -> i32 = "gantry_native_resolve_host"
 }
@@ -86,6 +91,11 @@ pub shareable service Native {
     ) -> i32
     fn keep_little_free_memory()
     fn give_back_memory()
+    fn bell_ring(bells: u64)
+    fn bell_take(bells: u64) -> u64
+    fn bell_wait(bells: u64, timeout_ms: u64) -> u64
+    fn watch_parent() -> bool
+    fn parent_gone() -> bool
     fn peer_ip(fd: i32) -> str
     fn resolve_host(host: str) -> Vec<str>
 }
@@ -246,6 +256,16 @@ pub layer Native.Live: Native needs { Sys } {
     fn give_back_memory() {
         let _ = Sys.give_back_memory()
     }
+
+    fn bell_ring(bells: u64) { Sys.bell_ring(bells) }
+
+    fn bell_take(bells: u64) -> u64 { Sys.bell_take(bells) }
+
+    fn bell_wait(bells: u64, timeout_ms: u64) -> u64 { Sys.bell_wait(bells, timeout_ms) }
+
+    fn watch_parent() -> bool { Sys.watch_parent() == 0 }
+
+    fn parent_gone() -> bool { Sys.parent_gone() == 1 }
 
     fn peer_ip(fd: i32) -> str {
         let buf: [u8; 64] = [0u8; 64]

@@ -432,6 +432,10 @@ priv fn Store.warm_blob(
     blob: Blob,
     formats: [gantry.images.Format],
 ) -> u64 needs { sql.Db, std.sys.Fs, gantry.native.Native } fails { Error } {
+    if blob.is_image() {
+        let ready = try { s.images.is_prepared(blob.key, blob.width, formats)? } catch { e => fail Error.Image(e) }
+        if ready { return 0u64 }
+    }
     let data = s.read_bytes(blob)?
     let measured: u64 = 0u64
     if !blob.is_image() {
