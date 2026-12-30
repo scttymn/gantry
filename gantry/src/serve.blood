@@ -139,9 +139,16 @@ priv layer PeerTrackingPoll(state: std.sync.Shared<std.sync.Mutex<PeerMap>>): st
     }
 }
 
+pub const MAX_HEAD: u64 = 65_536u64;
+pub const MAX_HEADERS: u64 = 256u64;
+
+priv fn limits(max_body: u64 = 1_048_576u64) -> http.Config {
+    http.Config { max_body, max_head: MAX_HEAD, max_headers: MAX_HEADERS }
+}
+
 pub fn serve_exchange_addr(addr: str, reuseport: bool = false) needs { http.Exchange, http.SseHub, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict } {
     let (ip, port) = parse_listen_addr(addr)?
-    let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: ip, port, reuseport, drain_ms: 2_000u64 })?
+    let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: ip, port, reuseport, config: limits(), drain_ms: 2_000u64 })?
     defer handle.release()
     provide { http.Ticker.None, http.WorkerLane.None, http.PipeLane.None } {
         srv.run()?
@@ -163,7 +170,7 @@ pub fn serve_exchange_addr_with_peers(
     reuseport: bool = false,
 ) needs { http.Exchange, http.SseHub, std.sys.Net, std.sys.Poll, std.sys.Clock, gantry.native.Native } fails { std.sys.IoError, http.RouteConflict } {
     let (ip, port) = parse_listen_addr(addr)?
-    let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: ip, port, reuseport, drain_ms: 2_000u64 })?
+    let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: ip, port, reuseport, config: limits(), drain_ms: 2_000u64 })?
     defer handle.release()
     run_bound_with_peers(move srv, peers)?
 }
@@ -242,7 +249,7 @@ pub fn serve_until(
             addr: ip,
             port,
             reuseport: opts.reuseport,
-            config: http.Config { max_body: opts.max_body },
+            config: limits(opts.max_body),
             tick_ms: .Some(200u64),
             drain_ms: opts.drain_ms,
         })?
