@@ -28,7 +28,7 @@ A full experimental port of [Gantry](../gantry) to [Blood](https://blood-lang.or
   - `gantry.cache` — Bounded byte-sized LRU JSON cache with TTL via `std.sys.Clock`
   - `gantry.meta` — Canonical, Open Graph, and Twitter Card `<head>` tags
   - `gantry.turbo` — Turbo Streams (`append`, `prepend`, `replace`, `update`, `before`, `after`, `remove`, `refresh`)
-  - `gantry.db` — URL parsing (`sqlite:` / `postgres://`), transactional `-- migrate:up` / `-- migrate:down` (+goose) migrations, rollback, status, data versioning
+  - `gantry.db` — URL parsing (`sqlite:` / `postgres://`), transactional `-- migrate:up` / `-- migrate:down` (+goose) migrations, rollback, status, data versioning, `sqlite_options()` with one SQLite connection by default (`SqliteOptions { readers: 2u64 }` adds connections for apps with slow reads)
   - `gantry.web` — Scoped `Router`, RESTful `resources`, route JSON introspection, typed `Error`, security headers + HSTS + CSP, cross-origin protection, trusted proxies, `_method` override, signed cookies + flash, data-versioned `PageCache` (ETag/Last-Modified/304/gzip/session-skip), `Server-Timing`, `download_response`, `RateLimiter`, `bearer_token`, `serve_addr`, plus development auto-reload (`/_gantry/reload`, `/_gantry/reload.js`) and Strict browser panel injection
   - `gantry.mail` — Typed `Mailer` service + `Discard` & `DbInbox` layers + RFC-5322 formatting & dev inbox HTML
   - `gantry.auth` — Argon2id passwords, anti-enumeration login, hashed DB sessions (idle/lifetime/binding), signed password reset tokens, passwordless email codes + sliding-window throttling, first-user setup, verified email change, social login identities + OAuth state, named API tokens
