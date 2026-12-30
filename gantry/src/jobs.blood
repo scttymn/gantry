@@ -6,6 +6,9 @@ pub const DEFAULT_LIMIT_SECS: i64 = 180
 pub const KEEP_FINISHED_SECS: i64 = 86_400
 pub const KEEP_TICKS_SECS: i64 = 90_000
 
+pub const CATCH_UP_MINUTES: i64 = 60
+
+priv const MINUTE_NS: i64 = 60_000_000_000
 priv const POLL_NS: u64 = 100_000_000u64
 priv const AFTER_ERROR_NS: u64 = 1_000_000_000u64
 
@@ -124,7 +127,7 @@ priv fn adopt_older_tables() needs { sql.Db, std.sys.Clock, std.sys.Stdio } fail
     }?
 }
 
-priv fn wall_secs() -> i64 needs { std.sys.Clock } {
+pub fn wall_secs() -> i64 needs { std.sys.Clock } {
     std.sys.Clock.wall().ns / 1_000_000_000
 }
 
@@ -190,18 +193,20 @@ pub fn enqueue(
     name: str,
     args_json: str,
     opts: EnqueueOpts = EnqueueOpts {},
-) -> i64 needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { Error } {
+) -> i64 needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native } fails { Error } {
     let now_s = std.sys.Clock.wall().ns / 1_000_000_000
     let run_at = now_s + opts.delay_secs
     let q = if opts.queue.is_empty() { "default" } else { opts.queue.clone() }
     let ttl = if opts.limit_ttl_secs > 0 { opts.limit_ttl_secs } else { 0 }
-    try {
+    let id = try {
         gantry.db.tx_write { tx_id =>
             insert_job_row(tx_id, q, name, args_json, opts.priority, run_at, opts.limit_key, opts.limit_max, ttl, now_s)? ?? 0
         }?
     } catch {
         e => fail Error.Db(e),
     }
+    ring(q)
+    id
 }
 
 pub struct OnceOpts {
@@ -217,10 +222,10 @@ pub fn enqueue_once(
     name: str,
     args_json: str,
     opts: OnceOpts = OnceOpts {},
-) -> Option<i64> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { Error } {
+) -> Option<i64> needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native } fails { Error } {
     let now_s = wall_secs()
     let ttl = if opts.limit_ttl_secs > 0 { opts.limit_ttl_secs } else { 0 }
-    try {
+    let id = try {
         gantry.db.tx_write { tx_id =>
             let same = gantry.db.tx_query_rows_id(
                 tx_id,
@@ -245,6 +250,18 @@ pub fn enqueue_once(
     } catch {
         e => fail Error.Db(e),
     }
+    if id.is_some() { ring(opts.queue) }
+    id
+}
+
+pub fn bell_of(queue: str) -> u64 {
+    let sum: u64 = 5_381u64
+    for b in std.bytes.of_str(queue) { sum = (sum * 33u64 + b.to_u64()) % 1_000_003u64 }
+    1u64 << (sum % 62u64)
+}
+
+pub fn ring(queue: str) needs { gantry.native.Native } {
+    gantry.native.Native.bell_ring(bell_of(queue))
 }
 
 priv fn insert_ready(tx_id: u64, name: str, args_json: str, queue: str, now_s: i64) -> Option<i64> needs { sql.Db } fails { gantry.db.Error } {
@@ -400,15 +417,15 @@ pub fn fail_job(
     outcome == 1
 }
 
-pub fn recover_dead_processes(dead_after_secs: i64 = DEFAULT_DEAD_SECS) -> u64 needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { Error } {
+pub fn recover_dead_processes(dead_after_secs: i64 = DEFAULT_DEAD_SECS, seat: str = "") -> u64 needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { Error } {
     let now_s = std.sys.Clock.wall().ns / 1_000_000_000
     let cutoff = now_s - dead_after_secs
     try {
         gantry.db.tx_write { tx_id =>
             let dead = gantry.db.tx_query_rows_id(
                 tx_id,
-                "SELECT id FROM gantry_job_processes WHERE heartbeat_at <= $1 UNION SELECT claimed_by FROM gantry_jobs WHERE state = 'claimed' AND claimed_by NOT IN (SELECT id FROM gantry_job_processes)",
-                [sql.Val.Int(cutoff)],
+                "SELECT id FROM gantry_job_processes WHERE heartbeat_at <= $1 OR substr(id, 1, $2) = $3 UNION SELECT claimed_by FROM gantry_jobs WHERE state = 'claimed' AND claimed_by NOT IN (SELECT id FROM gantry_job_processes)",
+                [sql.Val.Int(cutoff), sql.Val.Int(seat.len().to_i64()), sql.Val.Text(if seat.is_empty() { "-" } else { seat.clone() })],
             )?
             let recovered: u64 = 0u64
             for drec in dead.items {
@@ -450,6 +467,14 @@ pub fn recover_dead_processes(dead_after_secs: i64 = DEFAULT_DEAD_SECS) -> u64 n
     }
 }
 
+priv fn cron_of(expr: str) -> schedule.CronSchedule fails { Error } {
+    try {
+        schedule.CronSchedule.parse(expr)?
+    } catch {
+        schedule.CronError { .. } => fail Error.InvalidCron { detail: expr.clone() },
+    }
+}
+
 pub fn tick_recurring(
     task_name: str,
     cron_expr: str,
@@ -457,18 +482,82 @@ pub fn tick_recurring(
     job_name: str,
     args_json: str,
 ) -> Option<i64> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { Error } {
-    let sched = try {
-        schedule.CronSchedule.parse(cron_expr)?
-    } catch {
-        schedule.CronError { .. } => fail Error.InvalidCron { detail: cron_expr.clone() },
-    }
-    let now_ns = std.sys.Clock.wall().ns
-    let minute_ns = (now_ns / 60_000_000_000) * 60_000_000_000
-    if !sched.matches_at_offset(minute_ns, 0) {
+    let sched = cron_of(cron_expr)?
+    let minute = wall_secs() / 60
+    if !sched.matches_at_offset(minute * MINUTE_NS, 0) {
         return .None
     }
-    let slot_secs = minute_ns / 1_000_000_000
+    insert_tick(task_name, queue, job_name, args_json, minute * 60)?
+}
+
+pub fn tick_latest(
+    t: Recurring,
+) -> Option<i64> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let sched = cron_of(t.cron)?
+    let minute = wall_secs() / 60
+    for back in 0i64..CATCH_UP_MINUTES {
+        if sched.matches_at_offset((minute - back) * MINUTE_NS, 0) {
+            return insert_tick(t.task, t.queue, t.name, t.args, (minute - back) * 60)?
+        }
+    }
+    .None
+}
+
+pub fn next_tick(tasks: [Recurring], after_secs: i64) -> Option<i64> fails { Error } {
+    let now_ns = after_secs * 1_000_000_000
+    let soonest: Option<i64> = .None
+    for t in tasks {
+        if cron_of(t.cron)?.next_after_utc(now_ns) is .Some(at) {
+            soonest = sooner(soonest, .Some(at / 1_000_000_000))
+        }
+    }
+    soonest
+}
+
+pub fn sooner(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    let .Some(x) = a else { return b }
+    let .Some(y) = b else { return a }
+    .Some(if x < y { x } else { y })
+}
+
+pub fn next_due(queues: [str]) -> Option<i64> needs { sql.Db } fails { Error } {
+    let soonest: Option<i64> = .None
     try {
+        for q in queues {
+            let rows = gantry.db.query_rows("SELECT MIN(run_at) FROM gantry_jobs WHERE queue = $1 AND state = 'ready'", [sql.Val.Text(q.clone())])?
+            if !rows.items.is_empty() { soonest = sooner(soonest, rows.items[0].vals[0].as_i64()) }
+        }
+        let others = gantry.db.query_rows("SELECT MIN(p.heartbeat_at) FROM gantry_job_processes p JOIN gantry_jobs j ON j.claimed_by = p.id WHERE j.state = 'claimed'", [])?
+        if !others.items.is_empty() && others.items[0].vals[0].as_i64() is .Some(at) {
+            soonest = sooner(soonest, .Some(at + DEFAULT_DEAD_SECS))
+        }
+    } catch {
+        e => fail Error.Db(e),
+    }
+    soonest
+}
+
+pub fn prune_hourly() needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let hour = wall_secs() / 3_600 * 3_600
+    let first = try {
+        gantry.db.exec("INSERT INTO gantry_job_ticks (task, run_at) VALUES ('gantry.prune', $1) ON CONFLICT (task, run_at) DO NOTHING", [sql.Val.Int(hour)])? > 0
+    } catch {
+        e => fail Error.Db(e),
+    }
+    if first { let _ = prune()? }
+}
+
+priv fn insert_tick(
+    task_name: str,
+    queue: str,
+    job_name: str,
+    args_json: str,
+    slot_secs: i64,
+) -> Option<i64> needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let now_s = wall_secs()
+    try {
+        let seen = gantry.db.query_rows("SELECT 1 FROM gantry_job_ticks WHERE task = $1 AND run_at = $2", [sql.Val.Text(task_name.clone()), sql.Val.Int(slot_secs)])?
+        if !seen.items.is_empty() { return .None }
         gantry.db.tx_write { tx_id =>
             let inserted = gantry.db.tx_exec_id(
                 tx_id,
@@ -486,7 +575,7 @@ pub fn tick_recurring(
             if !same.items.is_empty() {
                 return .None
             }
-            insert_ready(tx_id, job_name, args_json, queue, slot_secs)?
+            insert_ready(tx_id, job_name, args_json, queue, now_s)?
         }?
     } catch {
         e => fail Error.Db(e),
@@ -583,7 +672,7 @@ pub fn work(
     }
 }
 
-priv fn any_due(queue: str) -> bool needs { sql.Db, std.sys.Clock } fails { Error } {
+pub fn any_due(queue: str) -> bool needs { sql.Db, std.sys.Clock } fails { Error } {
     let now_s = std.sys.Clock.wall().ns / 1_000_000_000
     try {
         !gantry.db.query_rows(

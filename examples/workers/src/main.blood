@@ -1,0 +1,133 @@
+namespace workers_example
+
+priv layer Work: gantry.jobs.Handler needs { sql.Db, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    fn run(job: gantry.jobs.JobRecord) -> Result<(), str> {
+        try {
+            let _ = gantry.db.exec("INSERT INTO runs (job, started) VALUES ($1, $2)", [sql.Val.Int(job.id), sql.Val.Int(std.sys.Clock.wall().ns)])?
+            let ms = if job.name == "hang" { 60_000 } else { job.id % 40 }
+            std.tasks.sleep(std.time.millis(ms))?
+            let _ = gantry.db.exec("UPDATE runs SET ended = $1 WHERE id = (SELECT MAX(id) FROM runs WHERE job = $2)", [sql.Val.Int(std.sys.Clock.wall().ns), sql.Val.Int(job.id)])?
+            .Ok(())
+        } catch {
+            std.tasks.Cancelled { .. } => .Err("cancelled"),
+            err => .Err("$err"),
+        }
+    }
+}
+
+priv fn groups() -> Vec<gantry.workers.Group> {
+    [
+        gantry.workers.Group {
+            name: "light",
+            lanes: [gantry.workers.Lane { queue: "default", at_once: 3u64, limit_secs: 5 }],
+            recurring: [gantry.jobs.Recurring { task: "minute", cron: "* * * * *", name: "tick" }],
+        },
+        gantry.workers.Group { name: "heavy", lanes: [gantry.workers.Lane { queue: "heavy", limit_secs: 600 }] },
+    ]
+}
+
+priv fn setup() needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { gantry.jobs.Error, gantry.db.Error } {
+    gantry.jobs.migrate()?
+    let _ = gantry.db.exec("CREATE TABLE IF NOT EXISTS runs (id integer PRIMARY KEY, job integer NOT NULL, started integer NOT NULL, ended integer)", [])?
+}
+
+priv fn add_from_lines(path: str, stop: std.sync.WaitFlag) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, gantry.native.Native } {
+    let lines = std.io.StdinLineReader.new(.{})
+    while !stop.is_set() {
+        let line = try {
+            lines.next_line()?
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } | std.io.TooLong { .. } => .None,
+        }
+        let .Some(text) = line else { break }
+        let words = text.trim().split(" ")
+        if words.len() < 2u64 { continue }
+        try {
+            provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}) } {
+                let _ = gantry.jobs.enqueue(words[0].clone(), "{}", gantry.jobs.EnqueueOpts { queue: words[1].clone() })?
+            }
+        } catch {
+            gantry.jobs.Error.InvalidCron { .. }
+            | gantry.jobs.Error.StaleFence
+            | gantry.jobs.Error.Db(_) => std.sys.Stdio.eprintln("could not add ${words[0]}"),
+            err => std.sys.Stdio.eprintln("could not open the database: $err"),
+        }
+    }
+    stop.notify_all()
+}
+
+priv fn work(path: str, group: str, proc_id: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, gantry.native.Native } {
+    let _ = gantry.native.Native.watch_parent()
+    for g in groups() {
+        if g.name != group { continue }
+        try {
+            provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}), Work } {
+                let stop = std.sync.WaitFlag.new()
+                let report = gantry.workers.run_group(g, proc_id, stop, true)
+                std.sync.WaitFlag.close(move stop)
+                std.sys.Stdio.write_out("${gantry.workers.report_line(report)}\n")?
+            }
+            return 0u8
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("working: could not report back: $kind")
+                return 1u8
+            }
+            err => {
+                std.sys.Stdio.eprintln("working: could not open the database: $err")
+                return 1u8
+            }
+        }
+    }
+    2u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, gantry.native.Live, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        gantry.native.Native.keep_little_free_memory()
+        let args = std.os.args()
+        let path = std.sys.Env.var("DATABASE_PATH") ?? "jobs.sqlite3"
+        if args.len() >= 3u64 && args[0] == gantry.workers.WORK_COMMAND {
+            return work(path, args[1], args[2])
+        }
+        try {
+            provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}) } { setup()? }
+        } catch {
+            gantry.jobs.Error.InvalidCron { .. } | gantry.jobs.Error.StaleFence => return 1u8,
+            gantry.jobs.Error.Db(e) => {
+                std.sys.Stdio.eprintln("could not set up the jobs: $e")
+                return 1u8
+            }
+            gantry.db.Error.Sql(e) => {
+                std.sys.Stdio.eprintln("could not set up the runs: $e")
+                return 1u8
+            }
+            gantry.db.Error.Io(e) => {
+                std.sys.Stdio.eprintln("could not set up the runs: $e")
+                return 1u8
+            }
+            gantry.db.Error.InvalidUrl { .. }
+            | gantry.db.Error.InvalidMigration { .. }
+            | gantry.db.Error.DuplicateVersion { .. }
+            | gantry.db.Error.UnknownAppliedVersion { .. }
+            | gantry.db.Error.Irreversible { .. }
+            | gantry.db.Error.InvalidTableName { .. }
+            | gantry.db.Error.Stale
+            | gantry.db.Error.NoVersion
+            | gantry.db.Error.MalformedUtf8 => return 1u8,
+            err => {
+                std.sys.Stdio.eprintln("could not open the database: $err")
+                return 1u8
+            }
+        }
+        let program = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => return 1u8 }
+        let stop = std.sync.WaitFlag.new()
+        scope {
+            let supervising = fork { gantry.workers.supervise(groups(), program, stop) }
+            add_from_lines(path, stop)
+            std.tasks.Task.join_ok(move supervising)
+        }
+        std.sync.WaitFlag.close(move stop)
+        0u8
+    }
+}

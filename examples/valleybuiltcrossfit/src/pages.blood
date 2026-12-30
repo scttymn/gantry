@@ -1,0 +1,199 @@
+namespace valleybuiltcrossfit
+
+priv const HOME_FRAME: str = "home.frame"
+priv const SCHEDULE_FRAME: str = "schedule.frame"
+priv const WORKOUT_FRAME: str = "wod.frame"
+priv const GALLERY_PIECE: str = "gallery.piece"
+priv const FULL_SCHEDULE_PIECE: str = "schedule.piece"
+priv const HOME_SCHEDULE_PIECE: str = "home-schedule.piece"
+priv const WORKOUT_PIECE: str = "wod.piece"
+priv const FAVICON_VERSION: str = "favicon.version"
+priv const MADE_FOR_YEAR: str = "year"
+
+pub enum Changed {
+    Everything,
+    Gallery,
+    Classes,
+}
+
+priv fn week_page(offset: i64) -> str { "week-$offset" }
+
+priv fn page_file(path: str) -> str { if path == "/" { "home" } else { path[1u64..path.len()].clone() } }
+
+pub fn made_page(app: App, route_id: u32, ctx: gantry.web.Context) -> Option<http.Response> needs { std.sys.Fs } {
+    let .Some(pages) = app.pages else { return .None }
+    match route_id {
+        R_HOME | R_ABOUT | R_PROGRAMS | R_PRICING | R_AREA | R_PRIVACY | R_TERMS => pages.serve(ctx.req, page_file(ctx.path)),
+        R_WOD => if ctx.query_value("date").is_some() { .None } else { pages.serve(ctx.req, "wod") },
+        R_SCHEDULE => if ctx.query_value("week").is_some() { .None } else { pages.serve(ctx.req, "schedule") },
+        R_SCHEDULE_HTMX => {
+            let .Some(resp) = pages.serve(ctx.req, week_page(parse_week_offset(ctx.query_value("week")))) else { return .None }
+            .Some(resp.with_header("X-Robots-Tag", "noindex"))
+        }
+        R_FAVICON => {
+            let .Some(resp) = pages.serve(ctx.req, "favicon.svg", "image/svg+xml; charset=utf-8") else { return .None }
+            let .Some(version) = pages.read(FAVICON_VERSION) else { return .None }
+            .Some(resp.with_header("Cache-Control", favicon_cache(ctx.query_value("v"), version)))
+        }
+        R_ROBOTS => pages.serve(ctx.req, "robots.txt", "text/plain; charset=utf-8"),
+        R_SITEMAP => pages.serve(ctx.req, "sitemap.xml", "application/xml; charset=utf-8"),
+        R_MANIFEST => pages.serve(ctx.req, "manifest.json", MANIFEST_TYPE),
+        R_ERR_404 => made_error(pages, 404u16),
+        R_ERR_422 => made_error(pages, 422u16),
+        R_ERR_500 => made_error(pages, 500u16),
+        gantry.web.ROUTE_ERROR => made_error(pages, error_code(ctx)),
+        _ => .None,
+    }
+}
+
+priv fn made_error(pages: gantry.pages.Pages, code: u16) -> Option<http.Response> needs { std.sys.Fs } {
+    let shown = known_error(code)
+    let .Some(page) = pages.html("error-$shown") else { return .None }
+    .Some(http.Response.html(shown, move page))
+}
+
+pub fn error_code(ctx: gantry.web.Context) -> u16 {
+    (try {
+        std.num.parse_u64(ctx.get_value("_error_status") ?? "500")?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => 500u64,
+    }).to_u16()
+}
+
+pub fn remake_pages(app: App, assets: gantry.assets.Assets, what: Changed) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio, gantry.native.Native } {
+    let .Some(pages) = app.pages else { return }
+    try {
+        let held = pages.lock()?
+        defer pages.unlock(move held)
+        let now_s = chicago_now_secs()
+        match what {
+            .Everything => make_everything(app, assets, pages, now_s)?,
+            .Gallery => {
+                make_gallery(app, pages)?
+                join_home(pages)?
+            }
+            .Classes => {
+                make_classes(app, pages, now_s)?
+                join_home(pages)?
+                join_schedule(pages)?
+                make_workout(pages, now_s)?
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, path } => std.sys.Stdio.eprintln("vbc: remaking pages: $kind $path"),
+        gantry.db.Error.Sql(e) => std.sys.Stdio.eprintln("vbc: remaking pages: $e"),
+        gantry.db.Error.Io(e) => std.sys.Stdio.eprintln("vbc: remaking pages: $e"),
+        gantry.db.Error.InvalidUrl { .. }
+        | gantry.db.Error.InvalidMigration { .. }
+        | gantry.db.Error.DuplicateVersion { .. }
+        | gantry.db.Error.UnknownAppliedVersion { .. }
+        | gantry.db.Error.Irreversible { .. }
+        | gantry.db.Error.InvalidTableName { .. }
+        | gantry.db.Error.Stale
+        | gantry.db.Error.NoVersion
+        | gantry.db.Error.MalformedUtf8 => std.sys.Stdio.eprintln("vbc: remaking pages: the content can't be read"),
+        gantry.storage.Error.Db(e) => std.sys.Stdio.eprintln("vbc: remaking pages: $e"),
+        gantry.storage.Error.Io(e) => std.sys.Stdio.eprintln("vbc: remaking pages: $e"),
+        gantry.storage.Error.Image(e) => std.sys.Stdio.eprintln("vbc: remaking pages: $e"),
+        gantry.storage.Error.TooManyPixels { .. }
+        | gantry.storage.Error.NotFound
+        | gantry.storage.Error.RandomFailed => std.sys.Stdio.eprintln("vbc: remaking pages: a photo can't be read"),
+    }
+}
+
+pub fn needs_everything(app: App) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(pages) = app.pages else { return false }
+    pages.read(MADE_FOR_YEAR) != .Some("${chicago_today(chicago_now_secs()).year}")
+}
+
+priv fn make_everything(
+    app: App,
+    assets: gantry.assets.Assets,
+    pages: gantry.pages.Pages,
+    now_s: i64,
+) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio, gantry.native.Native } fails { gantry.db.Error, gantry.storage.Error, std.sys.IoError } {
+    pages.keep(HOME_FRAME, render_home_with(assets, app.photos, app.origin, now_s, gantry.pages.slot("gallery"), gantry.pages.slot("classes"))?.into_str())?
+    pages.keep(SCHEDULE_FRAME, render_schedule_with(assets, app.origin, now_s, false, gantry.pages.slot("classes"))?.into_str())?
+    pages.keep(WORKOUT_FRAME, render_wod_with(assets, gantry.pages.slot("workout")).into_str())?
+    make_gallery(app, pages)?
+    make_classes(app, pages, now_s)?
+    join_home(pages)?
+    join_schedule(pages)?
+    make_workout(pages, now_s)?
+    pages.save("about", render_about_page(assets, app.photos, app.origin, now_s)?.into_str())?
+    pages.save("programs", render_programs_page(assets, app.photos, app.origin, now_s)?.into_str())?
+    pages.save("pricing", render_pricing_page(assets, app.origin, now_s)?.into_str())?
+    for area in area_specs() {
+        pages.save(page_file(area.path), render_area_page(assets, app.photos, app.origin, now_s, area)?.into_str())?
+    }
+    pages.save("privacy-policy", render_legal_page(assets, app.origin, now_s, true)?.into_str())?
+    pages.save("terms-of-use", render_legal_page(assets, app.origin, now_s, false)?.into_str())?
+    for code in ERROR_CODES {
+        pages.keep("error-$code", render_error_page(assets, app.origin, now_s, code).1.into_str())?
+    }
+    let accent = get_or_create_site()?.theme().accent
+    pages.save("favicon.svg", favicon_svg(assets, accent))?
+    pages.keep(FAVICON_VERSION, favicon_version(assets, accent))?
+    for made in [
+        ("manifest.json", render_manifest_response(assets)?),
+        ("robots.txt", render_robots_response(app.origin)),
+        ("sitemap.xml", render_sitemap_response(app.origin)),
+    ] {
+        pages.save(made.0, std.text.from_utf8_slice(made.1.body.as_bytes()) ?? "")?
+    }
+    pages.keep(MADE_FOR_YEAR, "${chicago_today(now_s).year}")?
+}
+
+priv fn make_gallery(
+    app: App,
+    pages: gantry.pages.Pages,
+) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio, gantry.native.Native } fails { gantry.db.Error, gantry.storage.Error, std.sys.IoError } {
+    pages.keep(GALLERY_PIECE, render_gallery(app.photos, get_or_create_site()?)?.into_str())?
+}
+
+priv fn make_classes(
+    app: App,
+    pages: gantry.pages.Pages,
+    now_s: i64,
+) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio, gantry.native.Native } fails { gantry.db.Error, std.sys.IoError } {
+    let s = get_or_create_site()?
+    for offset in 0i64..SCHEDULE_HORIZON_WEEKS {
+        match stored_schedule_week(app.pp, now_s, offset, schedule_settings_of(s))? {
+            .Some(week) => {
+                let text = render_schedule_fragment(s, week, offset, now_s, false).into_str()
+                pages.save(week_page(offset), text)?
+                if offset == 0 {
+                    pages.keep(HOME_SCHEDULE_PIECE, text)?
+                    pages.keep(FULL_SCHEDULE_PIECE, render_schedule_fragment(s, week, 0, now_s, true).into_str())?
+                }
+            }
+            .None => {
+                pages.remove(week_page(offset))?
+                if offset == 0 {
+                    pages.keep(HOME_SCHEDULE_PIECE, render_schedule_loading(s).into_str())?
+                    pages.remove(FULL_SCHEDULE_PIECE)?
+                }
+            }
+        }
+    }
+}
+
+priv fn make_workout(pages: gantry.pages.Pages, now_s: i64) needs { sql.Db, std.sys.Fs, gantry.native.Native } fails { gantry.db.Error, std.sys.IoError } {
+    pages.keep(WORKOUT_PIECE, render_wod(chicago_today(now_s))?.into_str())?
+    save_filled(pages, "wod", WORKOUT_FRAME, [("workout", WORKOUT_PIECE)])?
+}
+
+priv fn join_home(pages: gantry.pages.Pages) needs { std.sys.Fs, gantry.native.Native } fails { std.sys.IoError } {
+    save_filled(pages, "home", HOME_FRAME, [("gallery", GALLERY_PIECE), ("classes", HOME_SCHEDULE_PIECE)])?
+}
+
+priv fn join_schedule(pages: gantry.pages.Pages) needs { std.sys.Fs, gantry.native.Native } fails { std.sys.IoError } {
+    save_filled(pages, "schedule", SCHEDULE_FRAME, [("classes", FULL_SCHEDULE_PIECE)])?
+}
+
+priv fn save_filled(pages: gantry.pages.Pages, name: str, frame: str, slots: [(str, str)]) needs { std.sys.Fs, gantry.native.Native } fails { std.sys.IoError } {
+    match pages.filled(frame, slots) {
+        .Some(text) => pages.save(name, text)?,
+        .None => pages.remove(name)?,
+    }
+}

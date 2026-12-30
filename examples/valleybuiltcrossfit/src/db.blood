@@ -204,6 +204,7 @@ pub fn migrate_all() needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { gant
     let _ = gantry.db.migrate(app_migrations(), "vbc_app_migrations")?
     let _ = gantry.auth.migrate_legacy_identities()?
     ensure_sessions_bound_to()?
+    let _ = gantry.db.exec("CREATE TABLE IF NOT EXISTS pushpress_notes (about TEXT PRIMARY KEY NOT NULL, note TEXT NOT NULL, until_ms INTEGER NOT NULL) WITHOUT ROWID", [])?
     gantry.db.ensure_version_table()?
 }
 

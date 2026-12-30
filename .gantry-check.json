@@ -89,6 +89,11 @@
       "rule": "js-timer",
       "file": "examples/valleybuiltcrossfit/assets/js/wod.js",
       "reason": "Gym TV kiosk burn-in drift and offline-resilient polling."
+    },
+    {
+      "rule": "raw-html",
+      "file": "gantry/src/pages.blood",
+      "reason": "A made page is the site's own escaped output read back from its data folder, and a slot is a fixed comment that marks where a piece goes."
     }
   ]
 }

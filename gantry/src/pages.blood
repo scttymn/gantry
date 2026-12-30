@@ -1,0 +1,142 @@
+namespace gantry.pages
+
+pub struct Pages {
+    pub root: str
+    pub release: str
+}
+
+priv const OLD_RELEASE_NS: i64 = 86_400_000_000_000
+
+pub fn Pages.for_release(data_dir: str) -> Pages needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let me = std.sys.Fs.stat(std.sys.Process.self_path()?)?
+    Pages { root: std.path.join(data_dir, "pages"), release: "${me.len}-${me.modified.ns}" }
+}
+
+priv fn Pages.dir(p: Pages) -> str { std.path.join(p.root, p.release) }
+
+priv fn Pages.file(p: Pages, name: str) -> str { std.path.join(p.dir(), name) }
+
+pub fn Pages.read(p: Pages, name: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(p.file(name))?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+    }
+}
+
+pub fn Pages.html(p: Pages, name: str) -> Option<html.Html> needs { std.sys.Fs } {
+    let .Some(text) = p.read(name) else { return .None }
+    .Some(html.Html.raw_trusted(move text))
+}
+
+pub fn slot(name: str) -> html.Html { html.Html.raw_trusted(slot_text(name)) }
+
+priv fn slot_text(name: str) -> str { "<!--gantry:slot:$name-->" }
+
+pub fn Pages.filled(p: Pages, frame: str, slots: [(str, str)]) -> Option<str> needs { std.sys.Fs } {
+    let .Some(out) = p.read(frame) else { return .None }
+    for pair in slots {
+        let .Some(piece) = p.read(pair.1) else { return .None }
+        out = out.replace(slot_text(pair.0), piece)
+    }
+    .Some(out)
+}
+
+priv fn Pages.saved(p: Pages, name: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.text.from_utf8(gantry.compress.gunzip_bytes(std.sys.Fs.read(p.file("$name.gz"))?)?)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => .None,
+        std.compress.gzip.Error.BadMagic
+        | std.compress.gzip.Error.Corrupt
+        | std.compress.gzip.Error.Truncated
+        | std.compress.gzip.Error.ChecksumMismatch
+        | std.compress.gzip.Error.OutputTooLarge => .None,
+    }
+}
+
+pub fn Pages.save(p: Pages, name: str, text: str) needs { std.sys.Fs, gantry.native.Native } fails { std.sys.IoError } {
+    if p.saved(name) is .Some(now) && now == text { return }
+    gantry.images.write_atomically(p.file("$name.gz"), gantry.compress.gzip_bytes(std.bytes.of_str(text)))?
+}
+
+pub fn Pages.keep(p: Pages, name: str, text: str) needs { std.sys.Fs, gantry.native.Native } fails { std.sys.IoError } {
+    if p.read(name) is .Some(now) && now == text { return }
+    gantry.images.write_atomically(p.file(name), std.bytes.of_str(text))?
+}
+
+pub fn Pages.remove(p: Pages, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for file in [name.clone(), "$name.gz"] {
+        if std.sys.Fs.exists(p.file(file))? { std.sys.Fs.remove(p.file(file))? }
+    }
+}
+
+pub fn Pages.lock(p: Pages) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(p.dir())?
+    let fd = std.sys.Fs.open(p.file("lock"), std.sys.OpenHow.ReadWriteCreate)?
+    try {
+        std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)?
+    } catch {
+        e => {
+            std.sys.Fs.close(move fd) ?? ()
+            fail e
+        }
+    }
+    fd
+}
+
+pub fn Pages.unlock(p: Pages, move held: std.os.Fd) needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        std.sys.Fs.close(move held)?
+    } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("gantry.pages: letting go of ${p.dir()}: $kind"),
+    }
+}
+
+pub fn Pages.serve(
+    p: Pages,
+    req: http.Request,
+    name: str,
+    content_type: str = "text/html; charset=utf-8",
+) -> Option<http.Response> needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(p.file("$name.gz"))?
+        let gz = gantry.compress.accepts_gzip(req.header("Accept-Encoding") ?? "")
+        let kind = if gz { "-gz" } else { "" }
+        let etag = "\"${st.len}-${st.modified.ns}$kind\""
+        let changed = http.format_date(st.modified)
+        let base = http.Response.empty(200u16)
+            .with_content_type(content_type)
+            .with_header("ETag", etag)
+            .with_header("Last-Modified", changed)
+            .with_header("Cache-Control", "no-cache")
+            .with_header("Vary", "Accept-Encoding")
+        let same = match req.header("If-None-Match") {
+            .Some(tags) => gantry.web.etag_matches(tags, etag),
+            .None => (req.header("If-Modified-Since") ?? "").trim() == changed,
+        }
+        if same { return .Some(http.Response { status: 304u16, content_type: "", headers: base.headers, body: http.Body.Empty }) }
+        if req.method() is .Head { return .Some(if gz { base.with_header("Content-Encoding", "gzip") } else { base }) }
+        if !gz {
+            let .Some(text) = p.saved(name) else { return .None }
+            return .Some(http.Response { status: 200u16, content_type: base.content_type, headers: base.headers, body: http.Body.Text(move text) })
+        }
+        let packed = http.Response { status: 200u16, content_type: base.content_type, headers: base.headers, body: http.Body.Bytes(std.sys.Fs.read(p.file("$name.gz"))?) }
+        .Some(packed.with_header("Content-Encoding", "gzip"))
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+pub fn Pages.drop_old_releases(p: Pages) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    try {
+        for item in std.sys.Fs.list(p.root)? {
+            let path = std.path.join(p.root, item.name)
+            if item.name == p.release { continue }
+            if std.sys.Clock.wall().ns - std.sys.Fs.stat(path)?.modified.ns < OLD_RELEASE_NS { continue }
+            std.sys.Fs.remove_tree(path)?
+        }
+    } catch {
+        std.sys.IoError { kind, path } => std.sys.Stdio.eprintln("gantry.pages: clearing old pages: $kind $path"),
+    }
+}

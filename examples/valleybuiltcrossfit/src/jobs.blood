@@ -18,8 +18,19 @@ pub struct ResetMail {
     pub email: str
 }
 
-pub fn job_lanes() -> Vec<str> {
-    [DEFAULT_QUEUE, DEFAULT_QUEUE, SCHEDULE_QUEUE, VISITOR_QUEUE, PHOTOS_QUEUE]
+pub fn job_groups() -> Vec<gantry.workers.Group> {
+    [
+        gantry.workers.Group {
+            name: "light",
+            lanes: [
+                gantry.workers.Lane { queue: DEFAULT_QUEUE, at_once: 2u64 },
+                gantry.workers.Lane { queue: SCHEDULE_QUEUE, tries: 3 },
+                gantry.workers.Lane { queue: VISITOR_QUEUE, tries: 1 },
+            ],
+            recurring: recurring_jobs(),
+        },
+        gantry.workers.Group { name: "heavy", lanes: [gantry.workers.Lane { queue: PHOTOS_QUEUE, limit_secs: 600 }] },
+    ]
 }
 
 pub fn recurring_jobs() -> Vec<gantry.jobs.Recurring> {
@@ -27,11 +38,11 @@ pub fn recurring_jobs() -> Vec<gantry.jobs.Recurring> {
         gantry.jobs.Recurring { task: JOB_BTWB, cron: "*/10 * * * *", name: JOB_BTWB },
         gantry.jobs.Recurring { task: JOB_INSTAGRAM, cron: "0 */3 * * *", name: JOB_INSTAGRAM },
         gantry.jobs.Recurring { task: JOB_SCHEDULE_PERIODIC, cron: "*/15 * * * *", name: JOB_SCHEDULE_PERIODIC, queue: SCHEDULE_QUEUE },
-        gantry.jobs.Recurring { task: JOB_SCHEDULE_IMMINENT, cron: "* * * * *", name: JOB_SCHEDULE_IMMINENT, queue: SCHEDULE_QUEUE },
+        gantry.jobs.Recurring { task: JOB_SCHEDULE_IMMINENT, cron: "*/5 * * * *", name: JOB_SCHEDULE_IMMINENT, queue: SCHEDULE_QUEUE },
     ]
 }
 
-pub fn queue_job(name: str, queue: str = DEFAULT_QUEUE) needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+pub fn queue_job(name: str, queue: str = DEFAULT_QUEUE) needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native } {
     try {
         let _ = gantry.jobs.enqueue_once(name, "{}", gantry.jobs.OnceOpts { queue: queue.clone() })?
     } catch {
@@ -39,7 +50,7 @@ pub fn queue_job(name: str, queue: str = DEFAULT_QUEUE) needs { sql.Db, std.sys.
     }
 }
 
-pub fn queue_reset_mail(email: str) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { gantry.web.Error } {
+pub fn queue_reset_mail(email: str) needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native } fails { gantry.web.Error } {
     try {
         let _ = gantry.jobs.enqueue_once(JOB_RESET_MAIL, std.json.encode(ResetMail { email: email.clone() }), gantry.jobs.OnceOpts {})?
     } catch {
@@ -80,21 +91,42 @@ priv fn send_reset_mail(app: App, args: str) needs { sql.Db, std.sys.Clock, std.
     }
 }
 
-pub fn queue_startup_jobs() needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+pub fn queue_startup_jobs() needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native } {
     let _ = queue_schedule_refresh(ScheduleRefresh { weeks: SCHEDULE_HORIZON_WEEKS, force: true })
     queue_job(JOB_BTWB)
     queue_job(JOB_INSTAGRAM)
     queue_job(JOB_PHOTOS, PHOTOS_QUEUE)
 }
 
+priv fn remake_after(app: App, job: gantry.jobs.JobRecord, changed: bool) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio, gantry.native.Native } {
+    if app.pages.is_none() { return }
+    let on_the_clock = job.queue == SCHEDULE_QUEUE
+    if !changed && !on_the_clock { return }
+    if job.name == JOB_PHOTOS || needs_everything(app) {
+        try {
+            remake_pages(app, load_assets(app.assets_dir)?, Changed.Everything)
+        } catch {
+            std.sys.IoError { kind, path } => std.sys.Stdio.eprintln("vbc: loading the layout: $kind $path"),
+        }
+    } else if job.name == JOB_INSTAGRAM {
+        remake_pages(app, app.assets, Changed.Gallery)
+    } else {
+        remake_pages(app, app.assets, Changed.Classes)
+    }
+}
+
 pub layer VbcJobs(app: App): gantry.jobs.Handler needs { sql.Db, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, gantry.native.Native, gantry.mail.Mailer, PushPressMemory } {
     fn run(job: gantry.jobs.JobRecord) -> Result<(), str> {
-        try {
+        let before = content_version()
+        let out: Result<(), str> = try {
             run_job(app, job)?
             .Ok(())
         } catch {
             err => .Err(err.message),
         }
+        save_notes()
+        remake_after(app, job, content_version() != before)
+        out
     }
 }
 

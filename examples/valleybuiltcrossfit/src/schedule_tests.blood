@@ -59,7 +59,7 @@ test "a coach PushPress no longer knows doesn't lose the week" {
         std.sys.SystemStdio,
         gantry.native.Live,
         std.tasks.Tasks = std.tasks.PoolTasks,
-        PushPressNotebook,
+        PushPressNotebook([]),
         std.sys.MemFs,
         sql.sqlite.Memory,
         http.Client.Stub(http.ClientStubConfig {}),
@@ -86,7 +86,7 @@ test "a class PushPress can't count keeps the count it had, a new one says it's 
         std.sys.SystemStdio,
         gantry.native.Live,
         std.tasks.Tasks = std.tasks.PoolTasks,
-        PushPressNotebook,
+        PushPressNotebook([]),
         std.sys.MemFs,
         sql.sqlite.Memory,
         http.Client.Stub(http.ClientStubConfig {}),
@@ -115,7 +115,7 @@ test "when PushPress says wait, nothing more is asked and the kept week stays" {
         std.sys.SystemStdio,
         gantry.native.Live,
         std.tasks.Tasks = std.tasks.PoolTasks,
-        PushPressNotebook,
+        PushPressNotebook([]),
         std.sys.MemFs,
         sql.sqlite.Memory,
         http.Client.Stub(http.ClientStubConfig {}),
@@ -147,7 +147,7 @@ test "each class is counted once and a coach is looked up once" {
         std.sys.SystemStdio,
         gantry.native.Live,
         std.tasks.Tasks = std.tasks.PoolTasks,
-        PushPressNotebook,
+        PushPressNotebook([]),
         std.sys.MemFs,
         sql.sqlite.Memory,
         http.Client.Stub(http.ClientStubConfig {}),
@@ -179,7 +179,7 @@ test "just before a class only its count is asked for" {
         std.sys.SystemStdio,
         gantry.native.Live,
         std.tasks.Tasks = std.tasks.PoolTasks,
-        PushPressNotebook,
+        PushPressNotebook([]),
         std.sys.MemFs,
         sql.sqlite.Memory,
         http.Client.Stub(http.ClientStubConfig {}),
@@ -203,7 +203,7 @@ test "a visitor's page never asks PushPress itself" {
         std.sys.SystemStdio,
         gantry.native.Live,
         std.tasks.Tasks = std.tasks.PoolTasks,
-        PushPressNotebook,
+        PushPressNotebook([]),
         std.sys.MemFs,
         sql.sqlite.Memory,
         http.Client.Stub(http.ClientStubConfig {}),
@@ -211,8 +211,7 @@ test "a visitor's page never asks PushPress itself" {
     } {
         let app = make_test_app()?
         let now_s = chicago_now_secs()
-        let cache = gantry.web.PageCache.new()
-        let home = dispatch_test(app, gantry.web.test_request("GET", "/", [])?, mut cache)
+        let home = dispatch_test(app, gantry.web.test_request("GET", "/", [])?)
         assert home.status == 200u16
         assert resp_body(home).contains("class=\"schedule-loading\"")
         assert !resp_body(home).contains("Rest day")
@@ -232,7 +231,7 @@ test "a waiting visitor's week is fetched by the visitors lane" {
         std.sys.SystemStdio,
         gantry.native.Live,
         std.tasks.Tasks = std.tasks.PoolTasks,
-        PushPressNotebook,
+        PushPressNotebook([]),
         std.sys.MemFs,
         sql.sqlite.Memory,
         http.Client.Stub(http.ClientStubConfig {}),
@@ -260,7 +259,7 @@ test "opening a week prepares the ones after it, once" {
         std.sys.SystemStdio,
         gantry.native.Live,
         std.tasks.Tasks = std.tasks.PoolTasks,
-        PushPressNotebook,
+        PushPressNotebook([]),
         std.sys.MemFs,
         sql.sqlite.Memory,
         http.Client.Stub(http.ClientStubConfig {}),
@@ -294,17 +293,16 @@ test "a password reset is mailed by a job and answers the same for a stranger" {
         std.sys.SystemStdio,
         gantry.native.Live,
         std.tasks.Tasks = std.tasks.PoolTasks,
-        PushPressNotebook,
+        PushPressNotebook([]),
         std.sys.MemFs,
         sql.sqlite.Memory,
         http.Client.Stub(http.ClientStubConfig {}),
         gantry.mail.Mailer.DbInbox,
     } {
         let app = make_test_app()?
-        let cache = gantry.web.PageCache.new()
         let _ = gantry.auth.create_user_direct("owner@valleybuiltcrossfit.localhost", "ValleyBuilt2026!", app.hash_cfg)?
-        let known = dispatch_test(app, form_req("POST", "/passwords", [("email_address", "owner@valleybuiltcrossfit.localhost")])?, mut cache)
-        let stranger = dispatch_test(app, form_req("POST", "/passwords", [("email_address", "nobody@example.com")])?, mut cache)
+        let known = dispatch_test(app, form_req("POST", "/passwords", [("email_address", "owner@valleybuiltcrossfit.localhost")])?)
+        let stranger = dispatch_test(app, form_req("POST", "/passwords", [("email_address", "nobody@example.com")])?)
         assert known.status == 303u16 && stranger.status == 303u16
         assert known.header("Location") == stranger.header("Location")
         provide { VbcJobs(app) } {
@@ -326,18 +324,17 @@ test "the eleventh sign-in try in three minutes is turned away" {
         std.sys.SystemStdio,
         gantry.native.Live,
         std.tasks.Tasks = std.tasks.PoolTasks,
-        PushPressNotebook,
+        PushPressNotebook([]),
         std.sys.MemFs,
         sql.sqlite.Memory,
         http.Client.Stub(http.ClientStubConfig {}),
         gantry.mail.Mailer.DbInbox,
     } {
         let app = make_test_app()?
-        let cache = gantry.web.PageCache.new()
         let last = ""
         for _ in 0..11 {
-            let r = dispatch_test(app, form_req("POST", "/login", [("email_address", "a@example.com"), ("password", "wrong-password")])?, mut cache)
-            let page = dispatch_test(app, gantry.web.test_request("GET", "/login", [("Cookie", cookie_header_from(r))])?, mut cache)
+            let r = dispatch_test(app, form_req("POST", "/login", [("email_address", "a@example.com"), ("password", "wrong-password")])?)
+            let page = dispatch_test(app, gantry.web.test_request("GET", "/login", [("Cookie", cookie_header_from(r))])?)
             last = resp_body(page)
             assert last.contains("Try again later.") || last.contains("Try another email address or password.")
         }

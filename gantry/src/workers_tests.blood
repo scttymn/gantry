@@ -1,0 +1,236 @@
+namespace gantry.workers
+
+priv layer TestHandler: gantry.jobs.Handler needs { std.tasks.Tasks, sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native } {
+    fn run(job: gantry.jobs.JobRecord) -> Result<(), str> {
+        if job.name == "bad" { return .Err("broken") }
+        if job.name == "slow" {
+            try { std.tasks.sleep(std.time.millis(1_600))? } catch { std.tasks.Cancelled { .. } => return .Err("cancelled") }
+        }
+        if job.name == "more" {
+            try {
+                let _ = gantry.jobs.enqueue("good", "{}", gantry.jobs.EnqueueOpts { queue: "elsewhere" })?
+            } catch {
+                err => return .Err("$err"),
+            }
+        }
+        .Ok(())
+    }
+}
+
+priv fn fresh(name: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let dir = "/tmp/gantry-workers-$name-${std.sys.Clock.now()}"
+    std.sys.Fs.make_dir_all(dir)?
+    "$dir/jobs.sqlite3"
+}
+
+test "a report survives the trip and nonsense is refused" {
+    for r in [Report { next: .None, rang: 0u64 }, Report { next: .Some(1_798_000_000), rang: 9_223_372_036_854_775_808u64 }] {
+        assert read_report("noise\n${report_line(r)}\n") == .Some(r)
+    }
+    assert read_report("") == .None
+    assert read_report("gantry-worker next=soon rang=1") == .None
+    assert read_report("gantry-worker next=5") == .None
+}
+
+test "a worker runs what is due, says what is next and leaves nothing behind" {
+    provide { std.sys.Host, gantry.native.Live, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let path = fresh("due")?
+        provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}), TestHandler } {
+            gantry.jobs.migrate()?
+            let g = Group { name: "light", lanes: [Lane { queue: "a", at_once: 2u64 }, Lane { queue: "b", tries: 2 }] }
+            let stop = std.sync.WaitFlag.new()
+            let good = gantry.jobs.enqueue("good", "{}", gantry.jobs.EnqueueOpts { queue: "a" })?
+            let bad = gantry.jobs.enqueue("bad", "{}", gantry.jobs.EnqueueOpts { queue: "b" })?
+            let later = gantry.jobs.enqueue("good", "{}", gantry.jobs.EnqueueOpts { queue: "a", delay_secs: 900 })?
+            let more = gantry.jobs.enqueue("more", "{}", gantry.jobs.EnqueueOpts { queue: "a" })?
+            let now_s = gantry.jobs.wall_secs()
+            let r = run_group(g, "one", stop)
+            assert gantry.jobs.find_job(good)? is .Some(j1) && j1.state == "done"
+            assert gantry.jobs.find_job(more)? is .Some(j2) && j2.state == "done"
+            assert gantry.jobs.find_job(later)? is .Some(j3) && j3.state == "ready"
+            assert gantry.jobs.find_job(bad)? is .Some(j4) && j4.state == "ready" && j4.attempts == 1 && j4.error == "broken"
+            assert r.next is .Some(at) && at > now_s && at <= now_s + 10
+            assert r.rang & gantry.jobs.bell_of("elsewhere") != 0u64
+            let left = gantry.db.query_rows("SELECT COUNT(*) FROM gantry_job_processes", [])?
+            assert left.items[0].vals[0].as_i64() == .Some(0)
+            std.sync.WaitFlag.close(move stop)
+        }
+    }
+}
+
+test "a job over its limit in a persistent worker still runs once, to the end" {
+    provide { std.sys.Host, gantry.native.Live, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let path = fresh("late")?
+        provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}), TestHandler } {
+            gantry.jobs.migrate()?
+            let stop = std.sync.WaitFlag.new()
+            let id = gantry.jobs.enqueue("slow", "{}", gantry.jobs.EnqueueOpts { queue: "a" })?
+            let _ = run_group(Group { name: "light", lanes: [Lane { queue: "a", limit_secs: 0 }] }, "one", stop)
+            assert gantry.jobs.find_job(id)? is .Some(j) && j.state == "done" && j.attempts <= 1
+            std.sync.WaitFlag.close(move stop)
+        }
+    }
+}
+
+test "the job of a worker that died is put back at once" {
+    provide { std.sys.Host, gantry.native.Live, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let path = fresh("dead")?
+        provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}), TestHandler } {
+            gantry.jobs.migrate()?
+            let stop = std.sync.WaitFlag.new()
+            let g = Group { name: "light", lanes: [Lane { queue: "a" }] }
+            let id = gantry.jobs.enqueue("good", "{}", gantry.jobs.EnqueueOpts { queue: "a" })?
+            gantry.jobs.heartbeat("seat.gone")?
+            assert gantry.jobs.claim_next("seat.gone", "a")?.is_some()
+            let waiting = run_group(g, "other.one", stop)
+            assert gantry.jobs.find_job(id)? is .Some(held) && held.state == "claimed"
+            assert waiting.next is .Some(at) && at <= gantry.jobs.wall_secs() + gantry.jobs.DEFAULT_DEAD_SECS
+            let _ = run_group(g, "seat.two", stop)
+            assert gantry.jobs.find_job(id)? is .Some(j) && j.state == "done" && j.crashes == 1
+            std.sync.WaitFlag.close(move stop)
+        }
+    }
+}
+
+test "a timetable slot runs once, also when the worker comes late" {
+    provide { gantry.native.Live, std.sys.Clock.Test, std.sys.SystemStdio, sql.sqlite.Memory } {
+        gantry.jobs.migrate()?
+        let t = gantry.jobs.Recurring { task: "sync", cron: "*/5 * * * *", name: "sync", queue: "a" }
+        std.sys.Clock.Test.advance(std.time.seconds(300 * 1_000 + 130))
+        assert gantry.jobs.tick_latest(t)?.is_some()
+        assert gantry.jobs.tick_latest(t)?.is_none()
+        assert gantry.jobs.next_tick([t], gantry.jobs.wall_secs())? is .Some(at) && at % 300 == 0 && at > gantry.jobs.wall_secs()
+    }
+}
+
+priv fn time_a_job(path: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, gantry.native.Native } fails { gantry.jobs.Error, sql.Error, std.tasks.Cancelled } {
+    provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}) } {
+        std.tasks.sleep(std.time.millis(600))?
+        let t0 = std.sys.Clock.now()
+        let id = gantry.jobs.enqueue("good", "{}", gantry.jobs.EnqueueOpts { queue: "now" })?
+        while std.sys.Clock.now() - t0 < 5_000_000_000u64 {
+            if gantry.jobs.find_job(id)? is .Some(j) && j.state == "done" { break }
+            std.tasks.sleep(std.time.millis(2))?
+        }
+        (std.sys.Clock.now() - t0) / 1_000_000u64
+    }
+}
+
+test "a persistent worker starts a new job at once and stops when told" {
+    provide { std.sys.Host, gantry.native.Live, std.os.Libc, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let path = fresh("persistent")?
+        provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}) } { gantry.jobs.migrate()? }
+        let stop = std.sync.WaitFlag.new()
+        let took: u64 = 0u64
+        scope {
+            let working = fork {
+                try {
+                    provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}), TestHandler } {
+                        run_persistent(Group { name: "live", lanes: [Lane { queue: "now", at_once: 2u64 }] }, stop)
+                    }
+                } catch {
+                    err => {
+                        std.sys.Stdio.eprintln("opening the jobs: $err")
+                        assert false
+                    }
+                }
+            }
+            took = try {
+                time_a_job(path)?
+            } catch {
+                std.tasks.Cancelled { .. } => 9_999u64,
+                gantry.jobs.Error.InvalidCron { .. } | gantry.jobs.Error.StaleFence | gantry.jobs.Error.Db(_) => 9_998u64,
+                err => {
+                    std.sys.Stdio.eprintln("timing a job: $err")
+                    9_997u64
+                }
+            }
+            stop.notify_all()
+            std.tasks.Task.join_ok(move working)
+        }
+        assert took < 90u64
+        std.sync.WaitFlag.close(move stop)
+    }
+}
+
+test "a slot that comes due while a worker is busy is still to come" {
+    provide { std.sys.Clock.Test } {
+        let t = gantry.jobs.Recurring { task: "sync", cron: "0 */3 * * *", name: "sync", queue: "a" }
+        let three_hours: i64 = 10_800
+        let slot = gantry.jobs.wall_secs() / three_hours * three_hours + three_hours
+        assert gantry.jobs.next_tick([t.clone()], slot - 10)? == .Some(slot)
+        assert gantry.jobs.next_tick([t], slot + 10)? == .Some(slot + three_hours)
+    }
+}
+
+test "every listener hears a bell that another one heard first" {
+    provide { gantry.native.Live } {
+        let bell = gantry.jobs.bell_of("shared")
+        let heard = gantry.native.Native.bell_rings(bell)
+        gantry.native.Native.bell_ring(bell)
+        assert gantry.native.Native.bell_wait(bell, heard, 0u64)
+        assert gantry.native.Native.bell_wait(bell, heard, 0u64)
+        assert gantry.native.Native.bells_rung() & bell == bell
+    }
+}
+
+test "a job that takes too long in a persistent worker is never given to a second one" {
+    provide { std.sys.Host, gantry.native.Live, sql.sqlite.Memory } {
+        gantry.jobs.migrate()?
+        gantry.jobs.heartbeat("app.one")?
+        let id = gantry.jobs.enqueue("good", "{}", gantry.jobs.EnqueueOpts { queue: "a" })?
+        assert gantry.jobs.claim_next("app.one", "a")?.is_some()
+        let g = Group { name: "live", lanes: [Lane { queue: "a", limit_secs: 1 }] }
+        let board = std.sync.Mutex.new(Board { running: [Running { id, name: "good", lane: 0u64, until: 1 }], checking: 0u64 })
+        let stopped: Option<bool> = try { .Some(stop_late(g, "app.one", board, 5, false)?) } catch {
+            err => {
+                std.sys.Stdio.eprintln("stopping late jobs: $err")
+                .None
+            }
+        }
+        let _ = std.sync.Mutex.into_inner(move board)
+        assert stopped == .Some(false)
+        assert gantry.jobs.find_job(id)? is .Some(j) && j.state == "claimed"
+    }
+}
+
+test "a job that finished just before its time was up stops nobody" {
+    provide { std.sys.Host, gantry.native.Live, sql.sqlite.Memory } {
+        gantry.jobs.migrate()?
+        gantry.jobs.heartbeat("app.one")?
+        let id = gantry.jobs.enqueue("good", "{}", gantry.jobs.EnqueueOpts { queue: "a" })?
+        assert gantry.jobs.claim_next("app.one", "a")?.is_some()
+        gantry.jobs.complete(id, "app.one")?
+        let g = Group { name: "own", lanes: [Lane { queue: "a", limit_secs: 1 }] }
+        let board = std.sync.Mutex.new(Board { running: [Running { id, name: "good", lane: 0u64, until: 1 }], checking: 0u64 })
+        let stopped: Option<bool> = try { .Some(stop_late(g, "app.one", board, 5, true)?) } catch {
+            err => {
+                std.sys.Stdio.eprintln("stopping late jobs: $err")
+                .None
+            }
+        }
+        let _ = std.sync.Mutex.into_inner(move board)
+        assert stopped == .Some(false)
+        assert gantry.jobs.find_job(id)? is .Some(j) && j.state == "done"
+    }
+}
+
+test "a job over its limit in its own process is failed and tried again" {
+    provide { std.sys.Host, gantry.native.Live, sql.sqlite.Memory } {
+        gantry.jobs.migrate()?
+        gantry.jobs.heartbeat("app.one")?
+        let id = gantry.jobs.enqueue("good", "{}", gantry.jobs.EnqueueOpts { queue: "a" })?
+        assert gantry.jobs.claim_next("app.one", "a")?.is_some()
+        let g = Group { name: "own", lanes: [Lane { queue: "a", limit_secs: 1 }] }
+        let board = std.sync.Mutex.new(Board { running: [Running { id, name: "good", lane: 0u64, until: 1 }], checking: 0u64 })
+        let stopped: Option<bool> = try { .Some(stop_late(g, "app.one", board, 5, true)?) } catch {
+            err => {
+                std.sys.Stdio.eprintln("stopping late jobs: $err")
+                .None
+            }
+        }
+        let _ = std.sync.Mutex.into_inner(move board)
+        assert stopped == .Some(true)
+        assert gantry.jobs.find_job(id)? is .Some(j) && j.state == "ready" && j.attempts == 1 && j.error.contains("stopped after")
+    }
+}

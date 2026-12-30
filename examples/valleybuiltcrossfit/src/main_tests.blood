@@ -28,9 +28,8 @@ priv fn form_req(method: str, target: str, fields: [(str, str)], extra_headers: 
 priv fn dispatch_test(
     app: App,
     move req: http.Request,
-    mut cache: gantry.web.PageCache,
 ) -> http.Response needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, gantry.native.Native, http.Client, gantry.mail.Mailer, std.tasks.Tasks, PushPressMemory } {
-    handle_request(app, move req, "127.0.0.1", mut cache)
+    answer(app, move req, "127.0.0.1") { route_id, mut ctx => answer_from_data(app, route_id, mut ctx) }
 }
 
 priv fn setup_mem_assets() needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -76,6 +75,8 @@ priv fn make_test_app() -> App needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sy
     }
     let app = build_app(cfg, true)?
     seed_all(app.photos, "")?
+    app.pages = .Some(gantry.pages.Pages { root: "/storage/pages", release: "test" })
+    remake_pages(app, app.assets, Changed.Everything)
     app
 }
 
@@ -98,13 +99,13 @@ priv fn cookie_header_from(resp: http.Response) -> str {
     std.text.join(parts, "; ")
 }
 
-priv fn login_as_admin(app: App, mut cache: gantry.web.PageCache) -> str needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, gantry.native.Native, http.Client, gantry.mail.Mailer, std.tasks.Tasks, PushPressMemory } fails { http.Rejected, gantry.auth.Error } {
+priv fn login_as_admin(app: App) -> str needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, gantry.native.Native, http.Client, gantry.mail.Mailer, std.tasks.Tasks, PushPressMemory } fails { http.Rejected, gantry.auth.Error } {
     let _ = gantry.auth.create_user("admin@valleybuiltcrossfit.localhost", "ValleyBuilt2026!", "ValleyBuilt2026!", app.hash_cfg)?
     let req = form_req("POST", "/login", [
         ("email_address", "admin@valleybuiltcrossfit.localhost"),
         ("password", "ValleyBuilt2026!"),
     ])?
-    let resp = dispatch_test(app, move req, mut cache)
+    let resp = dispatch_test(app, move req)
     assert resp.status == 303u16
     assert resp.header("Location") == .Some("/admin")
     cookie_header_from(resp)
@@ -209,16 +210,15 @@ test "public pages, JSON-LD, page cache Vary HX-Request, dynamic favicon, manife
         std.sys.SystemStdio,
         gantry.native.Live,
         std.tasks.Tasks = std.tasks.PoolTasks,
-        PushPressNotebook,
+        PushPressNotebook([]),
         std.sys.MemFs,
         sql.sqlite.Memory,
         http.Client.Stub(http.ClientStubConfig {}),
         gantry.mail.Mailer.DbInbox,
     } {
         let app = make_test_app()?
-        let cache = gantry.web.PageCache.new()
 
-        let r_home = dispatch_test(app, gantry.web.test_request("GET", "/", [])?, mut cache)
+        let r_home = dispatch_test(app, gantry.web.test_request("GET", "/", [])?)
         assert r_home.status == 200u16
         let hb = resp_body(r_home)
         assert hb.contains("Valley Built CrossFit")
@@ -230,7 +230,7 @@ test "public pages, JSON-LD, page cache Vary HX-Request, dynamic favicon, manife
         let etag = r_home.header("ETag") ?? ""
         assert !etag.is_empty()
 
-        let r_home_304 = dispatch_test(app, gantry.web.test_request("GET", "/", [("If-None-Match", etag)])?, mut cache)
+        let r_home_304 = dispatch_test(app, gantry.web.test_request("GET", "/", [("If-None-Match", etag)])?)
         assert r_home_304.status == 304u16
 
         let pages: Vec<str> = [
@@ -239,59 +239,59 @@ test "public pages, JSON-LD, page cache Vary HX-Request, dynamic favicon, manife
             "/wod", "/privacy-policy", "/terms-of-use",
         ]
         for p in pages {
-            let r = dispatch_test(app, gantry.web.test_request("GET", p, [])?, mut cache)
+            let r = dispatch_test(app, gantry.web.test_request("GET", p, [])?)
             assert r.status == 200u16
         }
 
-        let r_sched_full = dispatch_test(app, gantry.web.test_request("GET", "/schedule", [])?, mut cache)
+        let r_sched_full = dispatch_test(app, gantry.web.test_request("GET", "/schedule", [])?)
         assert r_sched_full.status == 200u16
         assert resp_body(r_sched_full).contains("<!DOCTYPE html>")
         assert (r_sched_full.header("Vary") ?? "").contains("HX-Request")
 
-        let r_sched_htmx = dispatch_test(app, gantry.web.test_request("GET", "/schedule", [("HX-Request", "true")])?, mut cache)
+        let r_sched_htmx = dispatch_test(app, gantry.web.test_request("GET", "/schedule", [("HX-Request", "true")])?)
         assert r_sched_htmx.status == 200u16
         let sched_frag = resp_body(r_sched_htmx)
         assert !sched_frag.contains("<!DOCTYPE html>")
         assert sched_frag.contains("id=\"schedule_frame\"")
 
-        let r_fav = dispatch_test(app, gantry.web.test_request("GET", "/favicon.svg", [])?, mut cache)
+        let r_fav = dispatch_test(app, gantry.web.test_request("GET", "/favicon.svg", [])?)
         assert r_fav.status == 200u16
         assert resp_body(r_fav).contains("fill=\"#607248\"")
         assert (r_fav.header("Cache-Control") ?? "").contains("max-age=300")
 
         let v = favicon_version(app.assets, "#607248")
-        let r_fav_v = dispatch_test(app, gantry.web.test_request("GET", "/favicon.svg?v=$v", [])?, mut cache)
+        let r_fav_v = dispatch_test(app, gantry.web.test_request("GET", "/favicon.svg?v=$v", [])?)
         assert r_fav_v.status == 200u16
         assert (r_fav_v.header("Cache-Control") ?? "").contains("31556952")
 
-        let r_man = dispatch_test(app, gantry.web.test_request("GET", "/manifest.json", [])?, mut cache)
+        let r_man = dispatch_test(app, gantry.web.test_request("GET", "/manifest.json", [])?)
         assert r_man.status == 200u16
         let man_s = resp_body(r_man)
         assert man_s.contains("\"short_name\": \"Valley Built\"")
         assert man_s.contains("\"type\": \"image/png\"")
 
-        let r_rob = dispatch_test(app, gantry.web.test_request("GET", "/robots.txt", [])?, mut cache)
+        let r_rob = dispatch_test(app, gantry.web.test_request("GET", "/robots.txt", [])?)
         assert r_rob.status == 200u16
         assert resp_body(r_rob).contains("Sitemap: https://valleybuiltcrossfit.com/sitemap.xml")
 
-        let r_map = dispatch_test(app, gantry.web.test_request("GET", "/sitemap.xml", [])?, mut cache)
+        let r_map = dispatch_test(app, gantry.web.test_request("GET", "/sitemap.xml", [])?)
         assert r_map.status == 200u16
         assert resp_body(r_map).contains("/blue-springs-crossfit")
 
         for pair in legacy_redirects() {
-            let r1 = dispatch_test(app, gantry.web.test_request("GET", pair.0, [])?, mut cache)
+            let r1 = dispatch_test(app, gantry.web.test_request("GET", pair.0, [])?)
             assert r1.status == 301u16
             assert r1.header("Location") == .Some(pair.1.clone())
-            let r2 = dispatch_test(app, gantry.web.test_request("GET", "${pair.0}/", [])?, mut cache)
+            let r2 = dispatch_test(app, gantry.web.test_request("GET", "${pair.0}/", [])?)
             assert r2.status == 301u16
             assert r2.header("Location") == .Some(pair.1.clone())
         }
 
-        let r_404 = dispatch_test(app, gantry.web.test_request("GET", "/definitely-missing", [("Accept", "text/html")])?, mut cache)
+        let r_404 = dispatch_test(app, gantry.web.test_request("GET", "/definitely-missing", [("Accept", "text/html")])?)
         assert r_404.status == 404u16
         assert resp_body(r_404).contains("Page not found")
 
-        let r_500 = dispatch_test(app, gantry.web.test_request("GET", "/500", [])?, mut cache)
+        let r_500 = dispatch_test(app, gantry.web.test_request("GET", "/500", [])?)
         assert r_500.status == 500u16
         assert resp_body(r_500).contains("Something broke")
     }
@@ -304,7 +304,7 @@ test "PushPress schedule refresh, BTWB WOD sync, and Behold Instagram sync via s
         std.sys.SystemStdio,
         gantry.native.Live,
         std.tasks.Tasks = std.tasks.PoolTasks,
-        PushPressNotebook,
+        PushPressNotebook([]),
         std.sys.MemFs,
         sql.sqlite.Memory,
         http.Client.Stub(http.ClientStubConfig {}),
@@ -368,22 +368,23 @@ test "PushPress schedule refresh, BTWB WOD sync, and Behold Instagram sync via s
         assert feed.username == "valleybuiltcf"
         let ig_added = sync_instagram(app.photos, now_s)?
         assert ig_added == 1u64
+        remake_pages(app, app.assets, Changed.Classes)
+        remake_pages(app, app.assets, Changed.Gallery)
 
-        let cache = gantry.web.PageCache.new()
-        let r_sched = dispatch_test(app, gantry.web.test_request("GET", "/schedule", [])?, mut cache)
+        let r_sched = dispatch_test(app, gantry.web.test_request("GET", "/schedule", [])?)
         assert r_sched.status == 200u16
         let sb = resp_body(r_sched)
         assert sb.contains("Morning CrossFit")
         assert sb.contains("Chad Worman")
         assert sb.contains("17 open")
 
-        let r_wod = dispatch_test(app, gantry.web.test_request("GET", "/wod", [])?, mut cache)
+        let r_wod = dispatch_test(app, gantry.web.test_request("GET", "/wod", [])?)
         assert r_wod.status == 200u16
         let wb = resp_body(r_wod)
         assert wb.contains("Fran")
         assert wb.contains("21-15-9 thrusters and pull-ups")
 
-        let r_home = dispatch_test(app, gantry.web.test_request("GET", "/", [])?, mut cache)
+        let r_home = dispatch_test(app, gantry.web.test_request("GET", "/", [])?)
         assert r_home.status == 200u16
         let hb = resp_body(r_home)
         assert hb.contains("Saturday partner WOD!")
@@ -401,29 +402,28 @@ test "admin auth guard, full CMS CRUD, multipart photo upload and serving, site 
         std.sys.SystemStdio,
         gantry.native.Live,
         std.tasks.Tasks = std.tasks.PoolTasks,
-        PushPressNotebook,
+        PushPressNotebook([]),
         std.sys.MemFs,
         sql.sqlite.Memory,
         http.Client.Stub(http.ClientStubConfig {}),
         gantry.mail.Mailer.DbInbox,
     } {
         let app = make_test_app()?
-        let cache = gantry.web.PageCache.new()
 
-        let r_unauth = dispatch_test(app, gantry.web.test_request("GET", "/admin", [])?, mut cache)
+        let r_unauth = dispatch_test(app, gantry.web.test_request("GET", "/admin", [])?)
         assert r_unauth.status == 302u16
         assert r_unauth.header("Location") == .Some("/login")
 
-        let cookie = login_as_admin(app, mut cache)?
+        let cookie = login_as_admin(app)?
 
-        let r_dash = dispatch_test(app, gantry.web.test_request("GET", "/admin", [("Cookie", cookie.clone())])?, mut cache)
+        let r_dash = dispatch_test(app, gantry.web.test_request("GET", "/admin", [("Cookie", cookie.clone())])?)
         assert r_dash.status == 200u16
         assert resp_body(r_dash).contains("Dashboard")
 
         let r_create_pillar = dispatch_test(app, form_req("POST", "/admin/pillars", [
             ("pillar[title]", "Strength"),
             ("pillar[body]", "Progressive barbell coaching."),
-        ], [("Cookie", cookie.clone())])?, mut cache)
+        ], [("Cookie", cookie.clone())])?)
         assert r_create_pillar.status == 303u16
         assert list_pillars()?.len() == 5u64
 
@@ -439,7 +439,6 @@ test "admin auth guard, full CMS CRUD, multipart photo upload and serving, site 
                 ("Cookie", cookie.clone()),
                 ("Content-Type", "multipart/form-data; boundary=$boundary"),
             ], body_bytes)?,
-            mut cache,
         )
         assert r_create_svc.status == 303u16
 
@@ -451,11 +450,11 @@ test "admin auth guard, full CMS CRUD, multipart photo upload and serving, site 
         assert oly_id > 0
         let blob_opt = app.photos.find(gantry.storage.Ref { record_type: "Service", record_id: oly_id, name: "photo" })?
         let .Some(blob) = blob_opt else { assert false; return }
-        let r_photo = dispatch_test(app, gantry.web.test_request("GET", "/photos/${blob.key}/${blob.width}w-q80.webp", [])?, mut cache)
+        let r_photo = dispatch_test(app, gantry.web.test_request("GET", "/photos/${blob.key}/${blob.width}w-q80.webp", [])?)
         assert r_photo.status == 200u16
         assert (r_photo.header("Content-Type") ?? "").contains("image/webp")
 
-        let r_avif = dispatch_test(app, gantry.web.test_request("GET", "/photos/${blob.key}/${blob.width}w-q50.avif", [])?, mut cache)
+        let r_avif = dispatch_test(app, gantry.web.test_request("GET", "/photos/${blob.key}/${blob.width}w-q50.avif", [])?)
         assert r_avif.status == 200u16
         assert (r_avif.header("Content-Type") ?? "").contains("image/avif")
 
@@ -463,26 +462,26 @@ test "admin auth guard, full CMS CRUD, multipart photo upload and serving, site 
             ("_method", "patch"),
             ("site[announcement_visible]", "1"),
             ("site[announcement]", "Memorial Day Murph at 8am!"),
-        ], [("Cookie", cookie.clone())])?, mut cache)
+        ], [("Cookie", cookie.clone())])?)
         assert r_ann.status == 303u16
-        let r_home_ann = dispatch_test(app, gantry.web.test_request("GET", "/", [])?, mut cache)
+        let r_home_ann = dispatch_test(app, gantry.web.test_request("GET", "/", [])?)
         assert resp_body(r_home_ann).contains("Memorial Day Murph at 8am!")
 
         let r_site_edit = dispatch_test(app, form_req("POST", "/admin/site/contact", [
             ("_method", "patch"),
             ("site[phone]", "(816) 555-0199"),
-        ], [("Cookie", cookie.clone())])?, mut cache)
+        ], [("Cookie", cookie.clone())])?)
         assert r_site_edit.status == 303u16
         assert get_or_create_site()?.phone == "(816) 555-0199"
 
-        let r_theme_prev = dispatch_test(app, gantry.web.test_request("GET", "/admin/settings/theme/preview?accent=%23ff5500", [("Cookie", cookie.clone())])?, mut cache)
+        let r_theme_prev = dispatch_test(app, gantry.web.test_request("GET", "/admin/settings/theme/preview?accent=%23ff5500", [("Cookie", cookie.clone())])?)
         assert r_theme_prev.status == 200u16
         assert resp_body(r_theme_prev).contains("--accent:#ff5500")
 
         let r_faq_new = dispatch_test(app, form_req("POST", "/admin/faqs", [
             ("faq[question]", "Do you have showers?"),
             ("faq[answer]", "Yes, clean locker rooms on site."),
-        ], [("Cookie", cookie.clone())])?, mut cache)
+        ], [("Cookie", cookie.clone())])?)
         assert r_faq_new.status == 303u16
         assert list_faqs()?.len() == 7u64
 
@@ -490,7 +489,7 @@ test "admin auth guard, full CMS CRUD, multipart photo upload and serving, site 
             ("user[email_address]", "coach@valleybuiltcrossfit.localhost"),
             ("user[password]", "CoachPass1!"),
             ("user[password_confirmation]", "CoachPass1!"),
-        ], [("Cookie", cookie.clone())])?, mut cache)
+        ], [("Cookie", cookie.clone())])?)
         assert r_user_new.status == 303u16
         assert list_users()?.len() == 2u64
     }
@@ -508,7 +507,7 @@ test "features.yaml matches all routes and passes gantry.testkit.verify_features
         std.sys.SystemStdio,
         gantry.native.Live,
         std.tasks.Tasks = std.tasks.PoolTasks,
-        PushPressNotebook,
+        PushPressNotebook([]),
         std.sys.MemFs,
         sql.sqlite.Memory,
         http.Client.Stub(http.ClientStubConfig {}),
@@ -516,8 +515,8 @@ test "features.yaml matches all routes and passes gantry.testkit.verify_features
     } {
         let app = make_test_app()?
         keep_week(0, [], chicago_now_secs())?
-        let cache = gantry.web.PageCache.new()
-        let cookie = login_as_admin(app, mut cache)?
+        remake_pages(app, app.assets, Changed.Classes)
+        let cookie = login_as_admin(app)?
         let report = gantry.testkit.verify_features(app.router.routes(), features) { role, path, inm =>
             let hdrs: Vec<(str, str)> = []
             if role is .SignedIn {
@@ -534,7 +533,7 @@ test "features.yaml matches all routes and passes gantry.testkit.verify_features
                     return http.Response.text(500u16, "bad req")
                 }
             }
-            dispatch_test(app, move req, mut cache)
+            dispatch_test(app, move req)
         }
         assert report.passed
         assert report.unmapped_routes.is_empty()
@@ -561,18 +560,20 @@ test "database read failure returns 500 rather than empty or not found" {
         std.sys.SystemStdio,
         gantry.native.Live,
         std.tasks.Tasks = std.tasks.PoolTasks,
-        PushPressNotebook,
+        PushPressNotebook([]),
         std.sys.MemFs,
         sql.sqlite.Memory,
         http.Client.Stub(http.ClientStubConfig {}),
         gantry.mail.Mailer.DbInbox,
     } {
         let app = make_test_app()?
-        let cache = gantry.web.PageCache.new()
         let _ = gantry.db.exec("DROP TABLE pillars", [])?
-        let r_home = dispatch_test(app, gantry.web.test_request("GET", "/", [])?, mut cache)
+        let r_kept = dispatch_test(app, gantry.web.test_request("GET", "/", [])?)
+        assert r_kept.status == 200u16
+        app.pages = .None
+        let r_home = dispatch_test(app, gantry.web.test_request("GET", "/", [])?)
         assert r_home.status == 500u16
-        let r_bad_date = dispatch_test(app, gantry.web.test_request("GET", "/wod?date=not-a-date", [])?, mut cache)
+        let r_bad_date = dispatch_test(app, gantry.web.test_request("GET", "/wod?date=not-a-date", [])?)
         assert r_bad_date.status == 400u16
     }
 }
@@ -584,14 +585,13 @@ test "password reset form refuses 6 characters and takes 7" {
         std.sys.SystemStdio,
         gantry.native.Live,
         std.tasks.Tasks = std.tasks.PoolTasks,
-        PushPressNotebook,
+        PushPressNotebook([]),
         std.sys.MemFs,
         sql.sqlite.Memory,
         http.Client.Stub(http.ClientStubConfig {}),
         gantry.mail.Mailer.DbInbox,
     } {
         let app = make_test_app()?
-        let cache = gantry.web.PageCache.new()
         let user = gantry.auth.create_user_direct("coach@valleybuilt.test", "InitialPass1!", app.hash_cfg)?
         let tok = gantry.auth.reset_token(app.signer, user)
 
@@ -601,7 +601,7 @@ test "password reset form refuses 6 characters and takes 7" {
             [("Content-Type", "application/x-www-form-urlencoded")],
             "_method=PATCH&password=Pass0%21&password_confirmation=Pass0%21",
         )?
-        let short_resp = dispatch_test(app, move short_req, mut cache)
+        let short_resp = dispatch_test(app, move short_req)
         assert short_resp.status == 303u16
         assert short_resp.header("Location") == .Some("/passwords/$tok/edit")
 
@@ -611,11 +611,22 @@ test "password reset form refuses 6 characters and takes 7" {
             [("Content-Type", "application/x-www-form-urlencoded")],
             "_method=PATCH&password=Passw0%21&password_confirmation=Passw0%21",
         )?
-        let ok_resp = dispatch_test(app, move ok_req, mut cache)
+        let ok_resp = dispatch_test(app, move ok_req)
         assert ok_resp.status == 303u16
         assert ok_resp.header("Location") == .Some("/login")
 
         let signed = gantry.auth.sign_in_with_password("coach@valleybuilt.test", "Passw0!", "127.0.0.1", "Test", "", app.hash_cfg)?
         assert signed.user.id == user.id
+    }
+}
+
+test "an upload pass works only with the session it was made for" {
+    provide { gantry.native.Live } {
+        let signer = gantry.sign.Signer.from_str("0123456789abcdef0123456789abcdef")?
+        let pass = signer.sign(UPLOAD_PASS, gantry.token.digest("mine"))
+        assert holds_upload_pass(signer, "session=mine; $UPLOAD_PASS=$pass", "mine")
+        assert !holds_upload_pass(signer, "session=other; $UPLOAD_PASS=$pass", "other")
+        assert !holds_upload_pass(signer, "session=mine", "mine")
+        assert !holds_upload_pass(signer, "session=mine; $UPLOAD_PASS=x$pass", "mine")
     }
 }

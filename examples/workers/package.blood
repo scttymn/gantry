@@ -1,0 +1,10 @@
+Package {
+    name: "workers_example"
+    entry: "workers_example.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "gantry", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

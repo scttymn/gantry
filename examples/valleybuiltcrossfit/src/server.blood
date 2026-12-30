@@ -1,25 +1,15 @@
 namespace valleybuiltcrossfit
 
 priv const FINISH_MS: u64 = 4_000u64
+pub const MAX_WAITING: u64 = 1_024u64
 
-priv fn new_cache_lock(reactors: u64) -> std.sync.Mutex<gantry.web.PageCache> {
-    std.sync.Mutex.new(gantry.web.PageCache.for_workers(reactors))
-}
-
-priv fn drop_cache_lock(move m: std.sync.Mutex<gantry.web.PageCache>) {
-    let _ = std.sync.Mutex.into_inner(move m)
-}
-
-pub layer VbcExchange(app: App, reactors: u64): http.Exchange needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, gantry.native.Native, http.Client, http.SseHub, gantry.mail.Mailer, PushPressMemory, gantry.web.PeerIps } {
-    let cache_lock: std.sync.Mutex<gantry.web.PageCache> = new_cache_lock(reactors)
-    defer drop_cache_lock(move cache_lock)
-
+pub layer VbcExchange(app: App, cfg: Config, mail_cfg: gantry.mail.Config): http.Exchange needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, gantry.native.Native, http.Client, http.SseHub, gantry.web.PeerIps } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        app.router.register_worker_routes(mut b, ["/schedule", "/admin", "/photos/*rest"])?
+        app.router.register_worker_routes(mut b, ["/schedule", "/wod", "/login", "/passwords/*rest", "/admin", "/admin/*rest", "/photos/*rest"])?
     }
 
     fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
-        app.router.check_body(req) { signed_in(req) }
+        app.router.check_body(req) { signed_in(app.signer, cfg, req) }
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -28,10 +18,7 @@ pub layer VbcExchange(app: App, reactors: u64): http.Exchange needs { sql.Db, st
                 return rel.open_stream(meta.conn_id)
             }
         }
-        let peer_ip = gantry.web.PeerIps.of(meta.conn_id.raw())
-        let owned = gantry.web.copy_request(req)
-        let resp = cache_lock.with { mut cache => handle_request(app, move owned, peer_ip, mut cache) }
-        http.Outcome.Reply(move resp)
+        http.Outcome.Reply(respond(app, cfg, mail_cfg, gantry.web.copy_request(req), gantry.web.PeerIps.of(meta.conn_id.raw())))
     }
 
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
@@ -39,8 +26,60 @@ pub layer VbcExchange(app: App, reactors: u64): http.Exchange needs { sql.Db, st
     }
 }
 
-priv fn signed_in(req: http.Request) -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native } {
+pub layer VbcWorker(app: App, cfg: Config, mail_cfg: gantry.mail.Config): http.WorkerHandler needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, gantry.native.Native, http.Client, gantry.web.PeerIps } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        http.Outcome.Reply(respond(app, cfg, mail_cfg, gantry.web.take_request(mut req), gantry.web.PeerIps.of(meta.conn_id.raw())))
+    }
+}
+
+priv fn respond(
+    app: App,
+    cfg: Config,
+    mail_cfg: gantry.mail.Config,
+    move req: http.Request,
+    peer_ip: str,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, gantry.native.Native, http.Client } {
+    answer(app, move req, peer_ip) { route_id, mut ctx => with_data(app, cfg, mail_cfg, route_id, mut ctx) }
+}
+
+priv fn with_data(
+    app: App,
+    cfg: Config,
+    mail_cfg: gantry.mail.Config,
+    route_id: u32,
+    mut ctx: gantry.web.Context,
+) -> Result<http.Response, gantry.web.Error> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, gantry.native.Native, http.Client } {
+    try {
+        provide { sql.sqlite.Open(cfg.database_path, sql.sqlite.OpenOptions { trusted: true }) } {
+            gantry.db.tune_sqlite_cache_kib(256)
+            provide { gantry.mail.Mailer.Configured(mail_cfg.clone()), PushPressNotebook(saved_notes()) } {
+                let out = answer_from_data(app, route_id, mut ctx)
+                save_notes()
+                out
+            }
+        }
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("vbc: opening the database: $err")
+            .Err(gantry.web.Error.Internal { message: "database error" })
+        }
+    }
+}
+
+priv fn signed_in(signer: gantry.sign.Signer, cfg: Config, req: http.Request) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, gantry.native.Native } {
     let .Some(token) = http.Cookie.get(req.header("Cookie") ?? "", "session") else { return false }
+    if !holds_upload_pass(signer, req.header("Cookie") ?? "", token) { return false }
+    try {
+        provide { sql.sqlite.Open(cfg.database_path, sql.sqlite.OpenOptions { trusted: true }) } { has_session(token) }
+    } catch {
+        err => {
+            std.sys.Stdio.eprintln("vbc: opening the database to check who is uploading: $err")
+            false
+        }
+    }
+}
+
+priv fn has_session(token: str) -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native } {
     try {
         gantry.auth.authenticate(token)?.is_some()
     } catch {
@@ -55,66 +94,30 @@ priv fn signed_in(req: http.Request) -> bool needs { sql.Db, std.sys.Clock, std.
     }
 }
 
-pub layer VbcWorker(
-    app: App,
-    cfg: Config,
-    mail_cfg: gantry.mail.Config,
-): http.WorkerHandler needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, gantry.native.Native, http.Client, PushPressMemory, gantry.web.PeerIps } {
-    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        let peer_ip = gantry.web.PeerIps.of(meta.conn_id.raw())
-        let owned = gantry.web.take_request(mut req)
-        try {
-            provide {
-                sql.sqlite.Open(cfg.database_path.clone(), sql.sqlite.OpenOptions { trusted: true }),
-                gantry.mail.Mailer.Configured(mail_cfg.clone()),
-            } {
-                gantry.db.tune_sqlite_cache_kib(256)
-                let no_cache = gantry.web.PageCache.new()
-                http.Outcome.Reply(handle_request(app, move owned, peer_ip, mut no_cache))
-            }
-        } catch {
-            err => {
-                std.sys.Stdio.eprintln("vbc: opening the database: $err")
-                http.Outcome.Reply(http.Response.text(500u16, "Internal Server Error"))
-            }
-        }
-    }
-}
-
 priv fn serve_reactor(
     app: App,
     cfg: Config,
     mail_cfg: gantry.mail.Config,
     reactors: u64,
     stop: std.sync.WaitFlag,
-) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, gantry.native.Native, http.Client, PushPressMemory } {
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, gantry.native.Native, http.Client } {
     try {
         provide {
-            sql.sqlite.Open(cfg.database_path.clone(), sql.sqlite.OpenOptions { trusted: true }),
-            gantry.mail.Mailer.Configured(mail_cfg.clone()),
             http.SseHub.Memory(http.SseHubConfig {}),
             gantry.web.PeerBook,
-            VbcExchange(app, reactors),
+            VbcExchange(app, cfg, mail_cfg),
             VbcWorker(app, cfg, mail_cfg),
         } {
-            gantry.db.tune_sqlite_cache_kib(if reactors > 1u64 { 256 } else { 2048 })
-            try {
-                gantry.web.serve_until(stop, cfg.addr, gantry.web.ServeOptions { reuseport: reactors > 1u64, drain_ms: FINISH_MS })?
-                true
-            } catch {
-                err => {
-                    std.sys.Stdio.eprintln("valleybuiltcrossfit: server: $err")
-                    false
-                }
-            }
+            gantry.web.serve_until(stop, cfg.addr, gantry.web.ServeOptions { waiting: MAX_WAITING, reuseport: reactors > 1u64, drain_ms: FINISH_MS })?
+            true
         }
     } catch {
         std.sys.IoError { path, kind } => {
             std.sys.Stdio.eprintln("valleybuiltcrossfit: server start: $kind $path")
             false
         }
-        sql_err => {
-            std.sys.Stdio.eprintln("valleybuiltcrossfit: opening the database: $sql_err")
+        err => {
+            std.sys.Stdio.eprintln("valleybuiltcrossfit: server: $err")
             false
         }
     }
@@ -127,7 +130,7 @@ priv fn serve_reactors(
     mail_cfg: gantry.mail.Config,
     reactors: u64,
     stop: std.sync.WaitFlag,
-) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, gantry.native.Native, http.Client, PushPressMemory } {
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, gantry.native.Native, http.Client } {
     if left <= 1u64 { return serve_reactor(app, cfg, mail_cfg, reactors, stop) }
     scope {
         let mine = fork { serve_reactor(app, cfg, mail_cfg, reactors, stop) }
@@ -136,56 +139,43 @@ priv fn serve_reactors(
     }
 }
 
-priv fn run_lane(
-    app: App,
-    database_path: str,
+pub fn work(
+    cfg: Config,
     mail_cfg: gantry.mail.Config,
+    group: str,
     proc_id: str,
-    lane: str,
-    stop: std.sync.WaitFlag,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, gantry.native.Native, http.Client, PushPressMemory } {
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, gantry.native.Native, http.Client } {
+    if !gantry.native.Native.watch_parent() { return 1u8 }
+    let stop = std.sync.WaitFlag.new()
+    defer std.sync.WaitFlag.close(move stop)
     try {
-        provide {
-            sql.sqlite.Open(database_path.clone(), sql.sqlite.OpenOptions { trusted: true }),
-            gantry.mail.Mailer.Configured(mail_cfg.clone()),
-            VbcJobs(app),
-        } {
+        provide { sql.sqlite.Open(cfg.database_path, sql.sqlite.OpenOptions { trusted: true }) } {
             gantry.db.tune_sqlite_cache_kib(256)
-            gantry.jobs.work(proc_id, lane, stop)
+            let signer = match open_signer(cfg) {
+                .Ok(s) => s,
+                .Err(code) => return code,
+            }
+            let app = bare_app(cfg, move signer)
+            if !cfg.is_dev() { app.pages = .Some(gantry.pages.Pages.for_release(cfg.data_dir)?) }
+            for g in job_groups() {
+                if g.name != group { continue }
+                let report = provide { gantry.mail.Mailer.Configured(mail_cfg.clone()), PushPressNotebook(saved_notes()) } {
+                    provide { VbcJobs(app) } { gantry.workers.run_group(g, proc_id, stop, true) }
+                }
+                std.sys.Stdio.write_out("${gantry.workers.report_line(report)}\n")?
+                return 0u8
+            }
+            std.sys.Stdio.eprintln("vbc: no group of jobs named $group")
+            2u8
         }
     } catch {
-        err => std.sys.Stdio.eprintln("vbc: $lane jobs can't run: $err"),
-    }
-}
-
-priv fn run_clock(
-    database_path: str,
-    proc_id: str,
-    stop: std.sync.WaitFlag,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    try {
-        provide { sql.sqlite.Open(database_path.clone(), sql.sqlite.OpenOptions { trusted: true }) } {
-            gantry.db.tune_sqlite_cache_kib(256)
-            gantry.jobs.keep_time(proc_id, recurring_jobs(), stop)
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("vbc: $group jobs: $kind $path")
+            1u8
         }
-    } catch {
-        err => std.sys.Stdio.eprintln("vbc: the clock for jobs can't run: $err"),
-    }
-}
-
-priv fn finish_jobs(proc_id: str) -> bool needs { sql.Db, std.sys.Stdio, std.tasks.Tasks } {
-    try {
-        for _ in 0u64..(FINISH_MS / 100u64) {
-            if gantry.jobs.running(proc_id)? == 0 { break }
-            if !pause(100) { break }
-        }
-        let finished = gantry.jobs.running(proc_id)? == 0
-        gantry.jobs.leave(proc_id)?
-        finished
-    } catch {
         err => {
-            std.sys.Stdio.eprintln("vbc: handing unfinished jobs back: $err")
-            false
+            std.sys.Stdio.eprintln("vbc: $group jobs can't run: $err")
+            1u8
         }
     }
 }
@@ -196,32 +186,26 @@ pub fn serve_site(
     mail_cfg: gantry.mail.Config,
     reactors: u64,
     watcher: std.sys.SignalWatcher,
-) -> bool needs { sql.Db, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, gantry.native.Native, http.Client, PushPressMemory } {
-    let proc_id = std.enc.hex_str(gantry.native.Native.random_bytes(12u64) ?? [])
-    let stop = std.sync.WaitFlag.new()
-    let lanes = job_lanes()
-    let ok = false
-    try {
-        gantry.jobs.heartbeat(proc_id)?
+) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, gantry.native.Native, http.Client } {
+    let program = try {
+        std.sys.Process.self_path()?
     } catch {
-        err => std.sys.Stdio.eprintln("vbc: signing in for background jobs: $err"),
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("vbc: can't find this program to start jobs with: $kind")
+            return false
+        }
     }
+    let stop = std.sync.WaitFlag.new()
+    let ok = false
     scope {
         let serving = fork {
             let served = serve_reactors(reactors, app, cfg, mail_cfg, reactors, stop)
             stop.notify_all()
             served
         }
-        let clock = fork { run_clock(cfg.database_path, proc_id, stop) }
-        let working = fork {
-            std.tasks.for_n_bounded(lanes.len(), lanes.len()) { i =>
-                run_lane(app, cfg.database_path, mail_cfg, proc_id, lanes[i], stop)
-            }
-        }
+        let working = fork { gantry.workers.supervise(job_groups(), program, stop) }
         gantry.web.stop_on_signals(watcher, stop)
         ok = std.tasks.Task.join_ok(move serving)
-        if !finish_jobs(proc_id) { std.os.exit(if ok { 0u8 } else { 1u8 }) }
-        std.tasks.Task.join_ok(move clock)
         std.tasks.Task.join_ok(move working)
     }
     std.sync.WaitFlag.close(move stop)

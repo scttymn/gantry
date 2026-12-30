@@ -505,6 +505,15 @@ priv fn Pipeline.has(p: Pipeline, path: str) -> bool needs { std.sys.Fs } fails 
     try { std.sys.Fs.exists(path)? } catch { e => fail Error.Io(e) }
 }
 
+pub fn Pipeline.is_prepared(p: Pipeline, key: str, natural_width: u32, formats: [Format]) -> bool needs { std.sys.Fs } fails { Error } {
+    for fmt in formats {
+        for w in widths_for(natural_width, p.widths) {
+            if !p.has(p.variant_path(key, w, .Some(fmt)))? { return false }
+        }
+    }
+    p.has(p.placeholder_path(key))?
+}
+
 pub fn Pipeline.prepare(
     p: Pipeline,
     key: str,

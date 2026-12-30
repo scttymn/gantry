@@ -1,7 +1,7 @@
 namespace gantry.jobs
 
 test "enqueue, priority ordering, retry polynomial backoff, and stale fence" {
-    provide { std.sys.Clock.Test, std.sys.SystemStdio, sql.sqlite.Memory } {
+    provide { gantry.native.Live, std.sys.Clock.Test, std.sys.SystemStdio, sql.sqlite.Memory } {
         let _ = gantry.db.migrate(migrations(), "gantry_jobs_migrations")?
 
         assert polynomial_wait_secs(1u64) == 3u64
@@ -42,7 +42,7 @@ test "enqueue, priority ordering, retry polynomial backoff, and stale fence" {
 }
 
 test "crash recovery fails job after 3 dead processes and cron ticks deduplicate" {
-    provide { std.sys.Clock.Test, std.sys.SystemStdio, sql.sqlite.Memory } {
+    provide { gantry.native.Live, std.sys.Clock.Test, std.sys.SystemStdio, sql.sqlite.Memory } {
         let _ = gantry.db.migrate(migrations(), "gantry_jobs_migrations")?
         let jid = enqueue("oom_job", "{}")?
 
@@ -67,7 +67,7 @@ test "crash recovery fails job after 3 dead processes and cron ticks deduplicate
 }
 
 test "the same waiting job is queued once, within the caps" {
-    provide { std.sys.Clock.Test, std.sys.SystemStdio, sql.sqlite.Memory } {
+    provide { gantry.native.Live, std.sys.Clock.Test, std.sys.SystemStdio, sql.sqlite.Memory } {
         migrate()?
         let .Some(first) = enqueue_once("warm", "{}", queue: "photos")? else { assert false; return }
         assert enqueue_once("warm", "{}", queue: "photos")? == .Some(first)
@@ -96,7 +96,7 @@ priv layer PickyHandler: Handler {
 }
 
 test "running a job records how it went" {
-    provide { std.sys.Clock.Test, std.sys.SystemStdio, sql.sqlite.Memory, PickyHandler } {
+    provide { gantry.native.Live, std.sys.Clock.Test, std.sys.SystemStdio, sql.sqlite.Memory, PickyHandler } {
         migrate()?
         let good = enqueue("good", "{}")?
         let bad = enqueue("bad", "{}")?
@@ -112,7 +112,7 @@ test "running a job records how it went" {
 }
 
 test "a stopping process hands its running jobs back" {
-    provide { std.sys.Clock.Test, std.sys.SystemStdio, sql.sqlite.Memory } {
+    provide { gantry.native.Live, std.sys.Clock.Test, std.sys.SystemStdio, sql.sqlite.Memory } {
         migrate()?
         let id = enqueue("sync", "{}")?
         heartbeat("old")?
@@ -124,7 +124,7 @@ test "a stopping process hands its running jobs back" {
 }
 
 test "a job claimed by a process that is not on the list is put back" {
-    provide { std.sys.Clock.Test, std.sys.SystemStdio, sql.sqlite.Memory } {
+    provide { gantry.native.Live, std.sys.Clock.Test, std.sys.SystemStdio, sql.sqlite.Memory } {
         migrate()?
         let lost = enqueue("sync", "{}")?
         heartbeat("old")?
@@ -140,7 +140,7 @@ test "a job claimed by a process that is not on the list is put back" {
 }
 
 test "a recurring job does not pile up behind one that still waits" {
-    provide { std.sys.Clock.Test, std.sys.SystemStdio, sql.sqlite.Memory } {
+    provide { gantry.native.Live, std.sys.Clock.Test, std.sys.SystemStdio, sql.sqlite.Memory } {
         migrate()?
         let tasks = [Recurring { task: "sync", cron: "* * * * *", name: "sync" }]
         for _ in 0..3 {
@@ -154,7 +154,7 @@ test "a recurring job does not pile up behind one that still waits" {
 }
 
 test "job tables a Go app made keep working" {
-    provide { std.sys.Clock.Test, std.sys.SystemStdio, sql.sqlite.Memory } {
+    provide { gantry.native.Live, std.sys.Clock.Test, std.sys.SystemStdio, sql.sqlite.Memory } {
         for ddl in [
             "CREATE TABLE gantry_jobs (id integer PRIMARY KEY AUTOINCREMENT NOT NULL, queue text NOT NULL, name text NOT NULL, args text NOT NULL, priority integer NOT NULL DEFAULT 0, run_at datetime NOT NULL, attempts integer NOT NULL DEFAULT 0, state text NOT NULL DEFAULT 'ready', limit_key text NOT NULL DEFAULT '', claimed_by text NOT NULL DEFAULT '', claimed_at datetime, finished_at datetime, error text NOT NULL DEFAULT '', created_at datetime NOT NULL)",
             "CREATE TABLE gantry_job_processes (id text PRIMARY KEY NOT NULL, heartbeat_at datetime NOT NULL)",
@@ -178,7 +178,7 @@ test "job tables a Go app made keep working" {
     }
 }
 
-priv fn hand_over_a_job(path: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Error, sql.Error, std.tasks.Cancelled } {
+priv fn hand_over_a_job(path: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, gantry.native.Native } fails { Error, sql.Error, std.tasks.Cancelled } {
     provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}) } {
         std.tasks.sleep(std.time.millis(400))?
         let t0 = std.sys.Clock.now()
@@ -192,7 +192,7 @@ priv fn hand_over_a_job(path: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std
 }
 
 test "a lane picks up new work from another connection at once and stops when told" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, gantry.native.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
         let dir = "/tmp/gantry-jobs-lane-${std.sys.Clock.now()}"
         std.sys.Fs.make_dir_all(dir)?
         let path = "$dir/jobs.sqlite3"
@@ -202,7 +202,7 @@ test "a lane picks up new work from another connection at once and stops when to
         scope {
             let lane = fork {
                 try {
-                    provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}), gantry.native.Live, PickyHandler } { work("p", "default", stop) }
+                    provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}), PickyHandler } { work("p", "default", stop) }
                 } catch {
                     err => std.sys.Stdio.eprintln("lane: $err"),
                 }
@@ -226,7 +226,7 @@ test "a lane picks up new work from another connection at once and stops when to
 }
 
 test "a limited job takes one place, and gives it back however it ends" {
-    provide { std.sys.Clock.Test, std.sys.SystemStdio, sql.sqlite.Memory } {
+    provide { gantry.native.Live, std.sys.Clock.Test, std.sys.SystemStdio, sql.sqlite.Memory } {
         migrate()?
         let one = EnqueueOpts { limit_key: "photos" }
         let ways: [str] = ["done", "failed", "stopped", "died", "slow"]
@@ -262,7 +262,7 @@ test "a limited job takes one place, and gives it back however it ends" {
 }
 
 test "per-job limit_max and default limit_key throttling are enforced by run_next without a global arg" {
-    provide { std.sys.Clock.Test, std.sys.SystemStdio, sql.sqlite.Memory, PickyHandler } {
+    provide { gantry.native.Live, std.sys.Clock.Test, std.sys.SystemStdio, sql.sqlite.Memory, PickyHandler } {
         migrate()?
         let a1 = enqueue("good", "{}", EnqueueOpts { limit_key: "deploy", limit_max: 2 })?
         let a2 = enqueue("good", "{}", EnqueueOpts { limit_key: "deploy", limit_max: 2 })?
