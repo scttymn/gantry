@@ -1186,8 +1186,7 @@ pub fn reset_password(
             if n > 0 {
                 let _ = gantry.db.tx_exec_id(tx_id, "DELETE FROM sessions WHERE user_id = $1", [sql.Val.Int(user.id)])?
                 if was_unproved {
-                    let _ = gantry.db.tx_exec_id(tx_id, "DELETE FROM api_tokens WHERE user_id = $1", [sql.Val.Int(user.id)])?
-                    let _ = gantry.db.tx_exec_id(tx_id, "DELETE FROM social_identities WHERE user_id = $1", [sql.Val.Int(user.id)])?
+                    drop_tokens_and_social_tx(tx_id, user.id)?
                 }
             }
             n
@@ -1462,6 +1461,15 @@ priv fn send_quotas(cfg: EmailCodesConfig, email: str, ip: str, extra: Option<Qu
     qs
 }
 
+priv fn drop_tokens_and_social_tx(tx_id: u64, user_id: i64) needs { sql.Db } fails { gantry.db.Error } {
+    if gantry.db.tx_table_exists(tx_id, "api_tokens")? {
+        let _ = gantry.db.tx_exec_id(tx_id, "DELETE FROM api_tokens WHERE user_id = $1", [sql.Val.Int(user_id)])?
+    }
+    if gantry.db.tx_table_exists(tx_id, "social_identities")? {
+        let _ = gantry.db.tx_exec_id(tx_id, "DELETE FROM social_identities WHERE user_id = $1", [sql.Val.Int(user_id)])?
+    }
+}
+
 priv fn prove_email_tx(tx_id: u64, user_id: i64, now_s: i64) -> User needs { sql.Db } fails { gantry.db.Error } {
     let ver_ts = if now_s > 0 { now_s } else { 1 }
     let state_rows = gantry.db.tx_query_rows_id(
@@ -1483,8 +1491,7 @@ priv fn prove_email_tx(tx_id: u64, user_id: i64, now_s: i64) -> User needs { sql
             [sql.Val.Int(user_id)],
         )?
         let _ = gantry.db.tx_exec_id(tx_id, "DELETE FROM sessions WHERE user_id = $1", [sql.Val.Int(user_id)])?
-        let _ = gantry.db.tx_exec_id(tx_id, "DELETE FROM api_tokens WHERE user_id = $1", [sql.Val.Int(user_id)])?
-        let _ = gantry.db.tx_exec_id(tx_id, "DELETE FROM social_identities WHERE user_id = $1", [sql.Val.Int(user_id)])?
+        drop_tokens_and_social_tx(tx_id, user_id)?
     }
     let _ = gantry.db.tx_exec_id(
         tx_id,
