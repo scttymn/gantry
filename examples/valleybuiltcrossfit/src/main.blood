@@ -443,7 +443,8 @@ pub fn answer_from_data(
 ) -> Result<http.Response, gantry.web.Error> needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, gantry.native.Native, http.Client, gantry.mail.Mailer, std.tasks.Tasks, PushPressMemory } {
     let before = content_version()
     let out: Result<http.Response, gantry.web.Error> = try { map_dispatch_error(app, route_id, mut ctx)? }
-    if content_version() != before { remake_pages(app, app.assets, Changed.Everything) }
+    let reads_only = ctx.req.method() is .Get | .Head
+    if !reads_only && content_version() != before { remake_pages(app, app.assets, Changed.Everything) }
     out
 }
 

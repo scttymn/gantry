@@ -16,10 +16,6 @@ priv fn Pages.dir(p: Pages) -> str { std.path.join(p.root, p.release) }
 
 priv fn Pages.file(p: Pages, name: str) -> str { std.path.join(p.dir(), name) }
 
-pub fn Pages.has(p: Pages, name: str) -> bool needs { std.sys.Fs } {
-    std.sys.Fs.exists(p.file(name)) ?? false
-}
-
 pub fn Pages.read(p: Pages, name: str) -> Option<str> needs { std.sys.Fs } {
     try { .Some(std.sys.Fs.read_text(p.file(name))?) } catch { _ => .None }
 }
@@ -42,15 +38,17 @@ pub fn Pages.filled(p: Pages, frame: str, slots: [(str, str)]) -> Option<str> ne
     .Some(out)
 }
 
-pub fn Pages.save(
-    p: Pages,
-    name: str,
-    text: str,
-) needs { std.sys.Fs, gantry.native.Native } fails { std.sys.IoError } {
-    if p.read(name) is .Some(now) && now == text && p.has("$name.gz") { return }
-    let data = std.bytes.of_str(text)
-    gantry.images.write_atomically(p.file("$name.gz"), gantry.compress.gzip_bytes(data))?
-    gantry.images.write_atomically(p.file(name), data)?
+priv fn Pages.saved(p: Pages, name: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.text.from_utf8(gantry.compress.gunzip_bytes(std.sys.Fs.read(p.file("$name.gz"))?)?)?)
+    } catch {
+        _ => .None
+    }
+}
+
+pub fn Pages.save(p: Pages, name: str, text: str) needs { std.sys.Fs, gantry.native.Native } fails { std.sys.IoError } {
+    if p.saved(name) is .Some(now) && now == text { return }
+    gantry.images.write_atomically(p.file("$name.gz"), gantry.compress.gzip_bytes(std.bytes.of_str(text)))?
 }
 
 pub fn Pages.keep(p: Pages, name: str, text: str) needs { std.sys.Fs, gantry.native.Native } fails { std.sys.IoError } {
@@ -60,7 +58,7 @@ pub fn Pages.keep(p: Pages, name: str, text: str) needs { std.sys.Fs, gantry.nat
 
 pub fn Pages.remove(p: Pages, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     for file in [name.clone(), "$name.gz"] {
-        if p.has(file) { std.sys.Fs.remove(p.file(file))? }
+        if std.sys.Fs.exists(p.file(file))? { std.sys.Fs.remove(p.file(file))? }
     }
 }
 
@@ -93,7 +91,7 @@ pub fn Pages.serve(
     content_type: str = "text/html; charset=utf-8",
 ) -> Option<http.Response> needs { std.sys.Fs } {
     try {
-        let st = std.sys.Fs.stat(p.file(name))?
+        let st = std.sys.Fs.stat(p.file("$name.gz"))?
         let etag = "\"${st.len}-${st.modified.ns}\""
         let changed = http.format_date(st.modified)
         let base = http.Response.empty(200u16)
@@ -101,15 +99,19 @@ pub fn Pages.serve(
             .with_header("ETag", etag)
             .with_header("Last-Modified", changed)
             .with_header("Cache-Control", "no-cache")
+            .with_header("Vary", "Accept-Encoding")
         let same = match req.header("If-None-Match") {
             .Some(tags) => gantry.web.etag_matches(tags, etag),
             .None => (req.header("If-Modified-Since") ?? "").trim() == changed,
         }
         if same { return .Some(http.Response { status: 304u16, content_type: "", headers: base.headers, body: http.Body.Empty }) }
-        let gz = gantry.compress.accepts_gzip(req.header("Accept-Encoding") ?? "")
-        let bytes = std.sys.Fs.read(p.file(if gz { "$name.gz" } else { name.clone() }))?
-        let full = http.Response { status: 200u16, content_type: base.content_type, headers: base.headers, body: http.Body.Bytes(move bytes) }
-        .Some(if gz { full.with_header("Content-Encoding", "gzip") } else { full })
+        if req.method() is .Head { return .Some(base) }
+        if !gantry.compress.accepts_gzip(req.header("Accept-Encoding") ?? "") {
+            let .Some(text) = p.saved(name) else { return .None }
+            return .Some(http.Response { status: 200u16, content_type: base.content_type, headers: base.headers, body: http.Body.Text(move text) })
+        }
+        let packed = http.Response { status: 200u16, content_type: base.content_type, headers: base.headers, body: http.Body.Bytes(std.sys.Fs.read(p.file("$name.gz"))?) }
+        .Some(packed.with_header("Content-Encoding", "gzip"))
     } catch {
         std.sys.IoError { .. } => .None,
     }

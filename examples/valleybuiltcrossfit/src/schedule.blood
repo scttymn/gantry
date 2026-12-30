@@ -170,43 +170,63 @@ pub shareable service PushPressMemory {
     fn stay_quiet_until(ms: i64) -> i64
     fn coach(id: str, now_secs: i64) -> Option<str>
     fn keep_coach(id: str, name: str, until_secs: i64)
-    fn changed_notes(now_secs: i64) -> Option<str>
+    fn take_changed() -> Vec<PushPressNote>
 }
 
-@derive(std.Json)
-priv struct CoachNote {
-    id: str
-    name: str
-    until: i64
+@derive(Eq, Show)
+pub struct PushPressNote {
+    pub about: str
+    pub note: str
+    pub until_ms: i64
 }
 
-@derive(std.Json)
+priv const COOLDOWN: str = "cooldown"
+
 priv struct PushPressNotes {
-    quiet_until_ms: i64 = 0
-    coaches: Vec<CoachNote> = []
-    changed: bool = false
+    known: Vec<PushPressNote>
+    changed: Vec<PushPressNote> = []
 }
 
-priv fn new_notes(saved: str) -> std.sync.Mutex<PushPressNotes> {
-    std.sync.Mutex.new(try { std.json.decode<PushPressNotes>(saved)? } catch { std.json.Bad { .. } => PushPressNotes {} })
+priv fn PushPressNotes.find(n: PushPressNotes, about: str) -> Option<PushPressNote> {
+    for one in n.known { if one.about == about { return .Some(one.clone()) } }
+    .None
 }
 
-pub fn saved_notes() -> str needs { sql.Db, std.sys.Stdio } {
+priv fn PushPressNotes.put(mut n: PushPressNotes, one: PushPressNote) {
+    let others: Vec<PushPressNote> = []
+    for old in n.known { if old.about != one.about { others.push(old.clone()) } }
+    others.push(one.clone())
+    n.known = move others
+    n.changed.push(one.clone())
+}
+
+priv fn new_notes(saved: [PushPressNote]) -> std.sync.Mutex<PushPressNotes> {
+    std.sync.Mutex.new(PushPressNotes { known: saved.to_vec() })
+}
+
+pub fn saved_notes() -> Vec<PushPressNote> needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    let out: Vec<PushPressNote> = []
     try {
-        let rows = gantry.db.query_rows("SELECT notes FROM pushpress_notes WHERE id = 1", [])?
-        if rows.items.is_empty() { "" } else { gantry.db.val_str(rows.items[0].vals[0]) }
-    } catch {
-        err => {
-            std.sys.Stdio.eprintln("vbc: reading the PushPress notes: $err")
-            ""
+        for row in gantry.db.query_rows("SELECT about, note, until_ms FROM pushpress_notes WHERE until_ms > $1", [sql.Val.Int(wall_ms())])?.items {
+            out.push(PushPressNote { about: gantry.db.val_str(row.vals[0]), note: gantry.db.val_str(row.vals[1]), until_ms: row.vals[2].as_i64() ?? 0 })
         }
+    } catch {
+        err => std.sys.Stdio.eprintln("vbc: reading the PushPress notes: $err"),
     }
+    out
 }
 
 pub fn save_notes() needs { sql.Db, std.sys.Clock, std.sys.Stdio, PushPressMemory } {
-    let .Some(notes) = PushPressMemory.changed_notes(wall_ms() / 1_000) else { return }
+    let changed = PushPressMemory.take_changed()
+    if changed.is_empty() { return }
     try {
-        let _ = gantry.db.exec("INSERT INTO pushpress_notes (id, notes) VALUES (1, $1) ON CONFLICT(id) DO UPDATE SET notes = excluded.notes", [sql.Val.Text(notes)])?
+        for one in changed {
+            let _ = gantry.db.exec(
+                "INSERT INTO pushpress_notes (about, note, until_ms) VALUES ($1, $2, $3) ON CONFLICT(about) DO UPDATE SET note = excluded.note, until_ms = excluded.until_ms WHERE excluded.until_ms > until_ms",
+                [sql.Val.Text(one.about.clone()), sql.Val.Text(one.note.clone()), sql.Val.Int(one.until_ms)],
+            )?
+        }
+        let _ = gantry.db.exec("DELETE FROM pushpress_notes WHERE until_ms <= $1", [sql.Val.Int(wall_ms())])?
     } catch {
         err => std.sys.Stdio.eprintln("vbc: saving the PushPress notes: $err"),
     }
@@ -216,42 +236,34 @@ priv fn drop_notes(move m: std.sync.Mutex<PushPressNotes>) {
     let _ = std.sync.Mutex.into_inner(move m)
 }
 
-pub layer PushPressNotebook(saved: str): PushPressMemory {
+pub layer PushPressNotebook(saved: Vec<PushPressNote>): PushPressMemory {
     let notes: std.sync.Mutex<PushPressNotes> = new_notes(saved)
     defer drop_notes(move notes)
 
-    fn quiet_until_ms() -> i64 { notes.with { mut n => n.quiet_until_ms } }
+    fn quiet_until_ms() -> i64 { notes.with { mut n => match n.find(COOLDOWN) { .Some(one) => one.until_ms, .None => 0 } } }
     fn stay_quiet_until(ms: i64) -> i64 {
         notes.with { mut n =>
-            if ms > n.quiet_until_ms {
-                n.quiet_until_ms = ms
-                n.changed = true
-            }
-            n.quiet_until_ms
+            let until = match n.find(COOLDOWN) { .Some(one) => one.until_ms, .None => 0 }
+            if ms > until { n.put(PushPressNote { about: COOLDOWN, note: "", until_ms: ms }) }
+            std.num.max<i64>(ms, until)
         }
     }
     fn coach(id: str, now_secs: i64) -> Option<str> {
         notes.with { mut n =>
-            for c in n.coaches { if c.id == id && now_secs < c.until { return .Some(c.name.clone()) } }
-            .None
+            match n.find("coach $id") {
+                .Some(one) => if now_secs * 1_000 < one.until_ms { .Some(one.note) } else { .None },
+                .None => .None,
+            }
         }
     }
     fn keep_coach(id: str, name: str, until_secs: i64) {
-        notes.with { mut n =>
-            let others: Vec<CoachNote> = []
-            for c in n.coaches { if c.id != id { others.push(c.clone()) } }
-            others.push(CoachNote { id: id.clone(), name: name.clone(), until: until_secs })
-            n.coaches = move others
-            n.changed = true
-        }
+        notes.with { mut n => n.put(PushPressNote { about: "coach $id", note: name.clone(), until_ms: until_secs * 1_000 }) }
     }
-    fn changed_notes(now_secs: i64) -> Option<str> {
+    fn take_changed() -> Vec<PushPressNote> {
         notes.with { mut n =>
-            if !n.changed { return .None }
-            n.changed = false
-            let current: Vec<CoachNote> = []
-            for c in n.coaches { if now_secs < c.until { current.push(c.clone()) } }
-            .Some(std.json.encode<PushPressNotes>(PushPressNotes { quiet_until_ms: n.quiet_until_ms, coaches: move current }))
+            let out = n.changed.clone()
+            n.changed = []
+            out
         }
     }
 }

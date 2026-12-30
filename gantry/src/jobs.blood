@@ -503,8 +503,8 @@ pub fn tick_latest(
     .None
 }
 
-pub fn next_tick(tasks: [Recurring]) -> Option<i64> needs { std.sys.Clock } fails { Error } {
-    let now_ns = std.sys.Clock.wall().ns
+pub fn next_tick(tasks: [Recurring], after_secs: i64) -> Option<i64> fails { Error } {
+    let now_ns = after_secs * 1_000_000_000
     let soonest: Option<i64> = .None
     for t in tasks {
         if cron_of(t.cron)?.next_after_utc(now_ns) is .Some(at) {
@@ -535,6 +535,16 @@ pub fn next_due(queues: [str]) -> Option<i64> needs { sql.Db } fails { Error } {
         e => fail Error.Db(e),
     }
     soonest
+}
+
+pub fn prune_hourly() needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { Error } {
+    let hour = wall_secs() / 3_600 * 3_600
+    let first = try {
+        gantry.db.exec("INSERT INTO gantry_job_ticks (task, run_at) VALUES ('gantry.prune', $1) ON CONFLICT (task, run_at) DO NOTHING", [sql.Val.Int(hour)])? > 0
+    } catch {
+        e => fail Error.Db(e),
+    }
+    if first { let _ = prune()? }
 }
 
 priv fn insert_tick(

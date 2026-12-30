@@ -124,6 +124,7 @@ pub layer VbcJobs(app: App): gantry.jobs.Handler needs { sql.Db, http.Client, st
         } catch {
             err => .Err(err.message),
         }
+        save_notes()
         remake_after(app, job, content_version() != before)
         out
     }

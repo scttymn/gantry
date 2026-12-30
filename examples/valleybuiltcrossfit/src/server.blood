@@ -9,7 +9,7 @@ pub layer VbcExchange(app: App, cfg: Config, mail_cfg: gantry.mail.Config): http
     }
 
     fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
-        app.router.check_body(req) { signed_in(cfg, req) }
+        app.router.check_body(req) { req.path().starts_with("/admin/") && signed_in(cfg, req) }
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -159,9 +159,7 @@ pub fn work(
             for g in job_groups() {
                 if g.name != group { continue }
                 let report = provide { gantry.mail.Mailer.Configured(mail_cfg.clone()), PushPressNotebook(saved_notes()) } {
-                    let done = provide { VbcJobs(app) } { gantry.workers.run_group(g, proc_id, stop, true) }
-                    save_notes()
-                    done
+                    provide { VbcJobs(app) } { gantry.workers.run_group(g, proc_id, stop, true) }
                 }
                 std.sys.Stdio.write_out("${gantry.workers.report_line(report)}\n")?
                 return 0u8
