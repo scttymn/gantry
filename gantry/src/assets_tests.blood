@@ -2,7 +2,7 @@ namespace gantry.assets
 
 test "assets fingerprints files, pre-gzips, serves immutable 200 and 304, and generates csp hashes" {
     let a = Assets.new("/assets/")
-    a.register_text("site.css", "body { font-family: system-ui; margin: 0; padding: 1rem; }")
+    a.register_text("site.css", "body { font-family: system-ui; margin: 0; padding: 1rem; }\n".repeat(4))
     a.register_text("app.js", "console.log('gantry blood')")
 
     let css_path = a.path("site.css") ?? ""
@@ -77,4 +77,65 @@ test "assets loads directory, rewrites css url references, bundles css, serves p
         assert presp.status == 200u16
         assert presp.body.as_bytes().len() == 3u64
     }
+}
+
+test "a compressible file is kept once, compressed, and unpacked for a client without gzip" {
+    let a = Assets.new("/assets/")
+    let text = "console.log('gantry blood');\n".repeat(400)
+    let raw = text_bytes(text)
+    a.register("app.js", raw)
+    a.register_public("robots.txt", raw)
+
+    let path = a.path("app.js") ?? ""
+    let .Some(kept) = a.by_digest.get_view(path[8..path.len()].clone()) else { assert false; return }
+    assert kept.packed
+    assert kept.size == raw.len()
+    assert kept.stored.len() < raw.len() / 10
+    assert a.read_bytes("app.js") == .Some(raw.clone())
+    assert a.csp_hash("app.js") == .Some(csp_sha256(raw))
+
+    let plain = gantry.web.test_request("GET", path, [])?
+    let packed = gantry.web.test_request("GET", path, [("Accept-Encoding", "gzip")])?
+    let .Some(p1) = a.serve(plain, path) else { assert false; return }
+    let .Some(p2) = a.serve(packed, path) else { assert false; return }
+    let .Some(p3) = a.serve_public(plain, "/robots.txt") else { assert false; return }
+    let .Some(p4) = a.serve_public(packed, "/robots.txt") else { assert false; return }
+    assert p1.header("ETag") == p2.header("ETag")
+    for r in [p1, p3] {
+        assert r.header("Content-Encoding").is_none()
+        assert r.header("Vary") == .Some("Accept-Encoding")
+        assert r.body.as_bytes() == raw
+    }
+    for r in [p2, p4] {
+        assert r.header("Content-Encoding") == .Some("gzip")
+        assert r.header("Vary") == .Some("Accept-Encoding")
+        assert gantry.compress.gunzip_bytes(r.body.as_bytes())? == raw
+    }
+}
+
+test "a file that compression would not shrink is kept and sent as it is" {
+    let a = Assets.new("/assets/")
+    let empty: Vec<u8> = []
+    a.register("tiny.js", text_bytes("x()"))
+    a.register("empty.js", empty)
+    a.register("icon.png", text_bytes("not really a picture, but never compressed ".repeat(50)))
+    for name in ["tiny.js", "empty.js", "icon.png"] {
+        let path = a.path(name) ?? ""
+        let req = gantry.web.test_request("GET", path, [("Accept-Encoding", "gzip")])?
+        let .Some(resp) = a.serve(req, path) else { assert false; return }
+        assert resp.status == 200u16
+        assert resp.header("Content-Encoding").is_none()
+        assert resp.body.as_bytes() == (a.read_bytes(name) ?? [1u8])
+    }
+}
+
+test "a compressed style sheet is still put into the page" {
+    let a = Assets.new("/assets/")
+    let small = "p { margin: 0; }\n".repeat(100)
+    let large = "p { margin: 0; }\n".repeat(2000)
+    a.register_text("small.css", small)
+    a.register_text("large.css", large)
+    assert a.style_tag("small.css").into_str() == "<style>$small</style>"
+    assert a.style_tag("large.css").into_str().contains("rel=\"stylesheet\"")
+    assert a.style_tag("large.css", 100000u64).into_str() == "<style>$large</style>"
 }

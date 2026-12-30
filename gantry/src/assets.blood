@@ -8,10 +8,12 @@ pub struct Asset {
     pub name: str
     pub digested: str
     pub content_type: str
-    pub body: Vec<u8>
-    pub gzipped: Option<Vec<u8>>
+    pub size: u64
     pub etag: str
     pub csp_hash: str
+    priv stored: Vec<u8>
+    priv packed: bool
+    priv inline_css: str
 }
 
 pub struct Assets {
@@ -71,31 +73,87 @@ pub fn csp_sha256(data: [u8]) -> str {
     "'sha256-$b64'"
 }
 
-pub fn Assets.register(mut a: Assets, name: str, data: [u8]) {
-    let ct = content_type_for(name)
-    let owned: Vec<u8> = []
-    for b in data {
-        owned.push(b)
+priv fn exact_copy(data: [u8]) -> Vec<u8> {
+    let out = Vec.zeroed_u8(data.len())
+    out.copy_from_slice(0u64, data, 0u64, data.len())
+    out
+}
+
+priv fn unpack(gz: [u8], size: u64) -> Option<Vec<u8>> {
+    try {
+        .Some(gantry.compress.gunzip_bytes(gz, size)?)
+    } catch {
+        std.compress.gzip.Error.BadMagic
+            | std.compress.gzip.Error.Corrupt
+            | std.compress.gzip.Error.Truncated
+            | std.compress.gzip.Error.ChecksumMismatch
+            | std.compress.gzip.Error.OutputTooLarge => .None,
     }
-    let sum = std.crypto.sha256(owned)
-    let hex8 = std.enc.hex_32(sum)[0..8].clone()
-    let digested = fingerprint_name(name, hex8)
-    let etag = "\"$hex8\""
-    let hash = csp_sha256(owned)
-    let gz: Option<Vec<u8>> = if gantry.compress.compressible(ct) && !owned.is_empty() {
-        .Some(gantry.compress.gzip_bytes(owned))
+}
+
+priv fn Asset.of(name: str, data: [u8], fingerprinted: bool) -> Asset {
+    let content_type = content_type_for(name)
+    let hex8 = std.enc.hex_32(std.crypto.sha256(data))[0..8].clone()
+    let stored: Vec<u8> = []
+    let packed = false
+    if gantry.compress.compressible(content_type) && data.len() > 0 {
+        let gz = gantry.compress.gzip_bytes(data)
+        if gz.len() < data.len() && (unpack(gz, data.len()) ?? []) == data {
+            stored = exact_copy(gz)
+            packed = true
+        }
+    }
+    if !packed {
+        stored = exact_copy(data)
+    }
+    let inline_css = if packed && content_type.starts_with("text/css") && data.len() <= DEFAULT_INLINE_LIMIT {
+        std.text.from_utf8(exact_copy(data)) ?? ""
     } else {
-        .None
+        ""
     }
-    let asset = Asset {
+    Asset {
         name: name.clone(),
-        digested: digested.clone(),
-        content_type: ct,
-        body: move owned,
-        gzipped: move gz,
-        etag,
-        csp_hash: hash,
+        digested: if fingerprinted { fingerprint_name(name, hex8) } else { name.clone() },
+        content_type,
+        size: data.len(),
+        etag: "\"$hex8\"",
+        csp_hash: csp_sha256(data),
+        stored: move stored,
+        packed,
+        inline_css,
     }
+}
+
+pub fn Asset.body(a: Asset) -> Vec<u8> {
+    if !a.packed {
+        return a.stored.clone()
+    }
+    let body = unpack(a.stored, a.size)
+    assert body.is_some()
+    body ?? []
+}
+
+priv fn Asset.respond(a: Asset, req: http.Request, cache_control: str) -> http.Response {
+    if req.header("If-None-Match") is .Some(inm) {
+        if inm.trim() == a.etag {
+            return http.Response.empty(304u16)
+                .with_header("ETag", a.etag.clone())
+                .with_header("Cache-Control", cache_control)
+        }
+    }
+    let as_packed = a.packed && gantry.compress.accepts_gzip(req.header("Accept-Encoding") ?? "")
+    let body = if as_packed { a.stored.clone() } else { a.body() }
+    let resp = http.Response.bytes(200u16, move body)
+        .with_content_type(a.content_type.clone())
+        .with_header("Vary", "Accept-Encoding")
+        .with_header("ETag", a.etag.clone())
+        .with_header("Cache-Control", cache_control)
+    if as_packed { resp.with_header("Content-Encoding", "gzip") } else { resp }
+}
+
+pub fn Assets.register(mut a: Assets, name: str, data: [u8]) {
+    let asset = Asset.of(name, data, true)
+    let digested = asset.digested.clone()
     a.by_name.insert(name.clone(), digested.clone())
     a.by_digest.insert(move digested, move asset)
 }
@@ -105,40 +163,17 @@ pub fn Assets.register_text(mut a: Assets, name: str, content: str) {
 }
 
 pub fn Assets.register_public(mut a: Assets, name: str, data: [u8]) {
-    let ct = content_type_for(name)
-    let owned: Vec<u8> = []
-    for b in data {
-        owned.push(b)
-    }
-    let sum = std.crypto.sha256(owned)
-    let hex8 = std.enc.hex_32(sum)[0..8].clone()
-    let etag = "\"$hex8\""
-    let hash = csp_sha256(owned)
-    let gz: Option<Vec<u8>> = if gantry.compress.compressible(ct) && !owned.is_empty() {
-        .Some(gantry.compress.gzip_bytes(owned))
-    } else {
-        .None
-    }
-    let asset = Asset {
-        name: name.clone(),
-        digested: name.clone(),
-        content_type: ct,
-        body: move owned,
-        gzipped: move gz,
-        etag,
-        csp_hash: hash,
-    }
-    a.public_files.insert(name.clone(), move asset)
+    a.public_files.insert(name.clone(), Asset.of(name, data, false))
 }
 
 pub fn Assets.read_bytes(a: Assets, name: str) -> Option<Vec<u8>> {
     if a.by_name.get_view(name) is .Some(digested) {
         if a.by_digest.get_view(digested) is .Some(asset) {
-            return .Some(asset.body.clone())
+            return .Some(asset.body())
         }
     }
     if a.public_files.get_view(name) is .Some(asset) {
-        return .Some(asset.body.clone())
+        return .Some(asset.body())
     }
     .None
 }
@@ -242,7 +277,7 @@ pub fn Assets.bundle_css(mut a: Assets, bundle_name: str, names: [str]) {
     for n in names {
         if a.by_name.get_view(n) is .Some(digested) {
             if a.by_digest.get_view(digested) is .Some(asset) {
-                out.push_bytes(asset.body)
+                out.push_bytes(asset.body())
                 out.push_byte('\n')
             }
         }
@@ -257,18 +292,7 @@ pub fn Assets.serve_public(a: Assets, req: http.Request, request_path: str) -> O
     }
     let name = request_path[1..request_path.len()].clone()
     let .Some(asset) = a.public_files.get_view(name) else { return .None }
-    let cc = "public, max-age=86400"
-    if req.header("If-None-Match") is .Some(inm) {
-        if inm.trim() == asset.etag {
-            return .Some(http.Response.empty(304u16).with_header("ETag", asset.etag.clone()).with_header("Cache-Control", cc))
-        }
-    }
-    .Some(
-        http.Response.bytes(200u16, asset.body.clone())
-            .with_content_type(asset.content_type.clone())
-            .with_header("ETag", asset.etag.clone())
-            .with_header("Cache-Control", cc),
-    )
+    .Some(asset.respond(req, "public, max-age=86400"))
 }
 
 pub fn Assets.path(a: Assets, name: str) -> Option<str> {
@@ -285,8 +309,12 @@ pub fn Assets.csp_hash(a: Assets, name: str) -> Option<str> {
 pub fn Assets.style_tag(a: Assets, name: str, inline_limit: u64 = DEFAULT_INLINE_LIMIT) -> html.Html {
     let .Some(digested) = a.by_name.get_view(name) else { return html.Html.empty() }
     let .Some(asset) = a.by_digest.get_view(digested) else { return html.Html.empty() }
-    if asset.body.len() <= inline_limit {
-        let css = std.text.from_utf8(asset.body.clone()) ?? ""
+    if asset.size <= inline_limit {
+        let css = if !asset.inline_css.is_empty() {
+            asset.inline_css.clone()
+        } else {
+            std.text.from_utf8(asset.body()) ?? ""
+        }
         return html.Html.raw_trusted("<style>$css</style>")
     }
     let href = "${a.prefix}$digested"
@@ -325,34 +353,7 @@ pub fn Assets.serve(a: Assets, req: http.Request, request_path: str) -> Option<h
     }
     let digested = request_path[a.prefix.len()..request_path.len()].clone()
     let .Some(asset) = a.by_digest.get_view(digested) else { return .None }
-    let cc = "public, max-age=$YEAR_SECS, immutable"
-    if req.header("If-None-Match") is .Some(inm) {
-        if inm.trim() == asset.etag {
-            return .Some(
-                http.Response.empty(304u16)
-                    .with_header("ETag", asset.etag.clone())
-                    .with_header("Cache-Control", cc),
-            )
-        }
-    }
-    let ae = req.header("Accept-Encoding") ?? ""
-    if asset.gzipped is .Some(gz) && gantry.compress.accepts_gzip(ae) {
-        return .Some(
-            http.Response.bytes(200u16, gz.clone())
-                .with_content_type(asset.content_type.clone())
-                .with_header("Content-Encoding", "gzip")
-                .with_header("Vary", "Accept-Encoding")
-                .with_header("ETag", asset.etag.clone())
-                .with_header("Cache-Control", cc),
-        )
-    }
-    .Some(
-        http.Response.bytes(200u16, asset.body.clone())
-            .with_content_type(asset.content_type.clone())
-            .with_header("ETag", asset.etag.clone())
-            .with_header("Cache-Control", cc)
-            .with_header("Vary", "Accept-Encoding"),
-    )
+    .Some(asset.respond(req, "public, max-age=$YEAR_SECS, immutable"))
 }
 
 pub struct ImportMap {
