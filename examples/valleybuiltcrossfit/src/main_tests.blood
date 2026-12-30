@@ -619,3 +619,14 @@ test "password reset form refuses 6 characters and takes 7" {
         assert signed.user.id == user.id
     }
 }
+
+test "an upload pass works only with the session it was made for" {
+    provide { gantry.native.Live } {
+        let signer = gantry.sign.Signer.from_str("0123456789abcdef0123456789abcdef")?
+        let pass = signer.sign(UPLOAD_PASS, gantry.token.digest("mine"))
+        assert holds_upload_pass(signer, "session=mine; $UPLOAD_PASS=$pass", "mine")
+        assert !holds_upload_pass(signer, "session=other; $UPLOAD_PASS=$pass", "other")
+        assert !holds_upload_pass(signer, "session=mine", "mine")
+        assert !holds_upload_pass(signer, "session=mine; $UPLOAD_PASS=x$pass", "mine")
+    }
+}

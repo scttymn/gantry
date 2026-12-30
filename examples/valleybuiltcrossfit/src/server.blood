@@ -9,7 +9,7 @@ pub layer VbcExchange(app: App, cfg: Config, mail_cfg: gantry.mail.Config): http
     }
 
     fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
-        app.router.check_body(req) { req.path().starts_with("/admin/") && signed_in(cfg, req) }
+        app.router.check_body(req) { signed_in(app.signer, cfg, req) }
     }
 
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
@@ -66,8 +66,9 @@ priv fn with_data(
     }
 }
 
-priv fn signed_in(cfg: Config, req: http.Request) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, gantry.native.Native } {
+priv fn signed_in(signer: gantry.sign.Signer, cfg: Config, req: http.Request) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, gantry.native.Native } {
     let .Some(token) = http.Cookie.get(req.header("Cookie") ?? "", "session") else { return false }
+    if !holds_upload_pass(signer, req.header("Cookie") ?? "", token) { return false }
     try {
         provide { sql.sqlite.Open(cfg.database_path, sql.sqlite.OpenOptions { trusted: true }) } { has_session(token) }
     } catch {

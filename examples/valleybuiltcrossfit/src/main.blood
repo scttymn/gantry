@@ -311,9 +311,29 @@ priv fn current_admin(ctx: gantry.web.Context) -> Option<gantry.auth.User> needs
     }
 }
 
+priv const UPLOAD_PASS: str = "upload_pass"
+
+priv fn give_upload_pass(signer: gantry.sign.Signer, mut ctx: gantry.web.Context) needs { gantry.native.Native } {
+    let token = ctx.cookie("session") ?? ""
+    if holds_upload_pass(signer, ctx.req.header("Cookie") ?? "", token) { return }
+    set_upload_pass(signer, mut ctx, token)
+}
+
+priv fn set_upload_pass(signer: gantry.sign.Signer, mut ctx: gantry.web.Context, token: str) needs { gantry.native.Native } {
+    ctx.set_signed_cookie(signer, UPLOAD_PASS, gantry.token.digest(token), .Some(gantry.auth.DEFAULT_LIFETIME_SECS.to_u64()))
+}
+
+pub fn holds_upload_pass(signer: gantry.sign.Signer, cookies: str, session: str) -> bool needs { gantry.native.Native } {
+    let .Some(pass) = http.Cookie.get(cookies, UPLOAD_PASS) else { return false }
+    signer.verify(UPLOAD_PASS, pass) == .Some(gantry.token.digest(session))
+}
+
 priv fn require_admin_or_redirect(app: App, mut ctx: gantry.web.Context) -> Result<gantry.auth.User, http.Response> needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native } fails { gantry.auth.Error } {
     match current_admin(ctx)? {
-        .Some(u) => .Ok(u),
+        .Some(u) => {
+            give_upload_pass(app.signer, mut ctx)
+            .Ok(u)
+        }
         .None => .Err(ctx.flash_redirect(app.signer, "/login", "alert", "Sign in to continue.")),
     }
 }
@@ -535,7 +555,7 @@ priv fn dispatch_route(
             }
             match res {
                 .Ok(signed) => {
-                    set_session_cookie(mut ctx, signed.token)
+                    set_session_cookie(app.signer, mut ctx, signed.token)
                     ctx.redirect_see_other("/admin")
                 }
                 .Err(gantry.auth.Error.InvalidCredentials)
@@ -558,6 +578,7 @@ priv fn dispatch_route(
                 }
             }
             ctx.clear_cookie("session")
+            ctx.clear_cookie(UPLOAD_PASS)
             ctx.redirect_see_other("/login")
         }
         R_PWD_NEW => {
@@ -633,8 +654,9 @@ priv fn dispatch_route(
     }
 }
 
-priv fn set_session_cookie(mut ctx: gantry.web.Context, token: str) {
+priv fn set_session_cookie(signer: gantry.sign.Signer, mut ctx: gantry.web.Context, token: str) needs { gantry.native.Native } {
     ctx.set_cookie("session", token, .Some(gantry.auth.DEFAULT_LIFETIME_SECS.to_u64()))
+    set_upload_pass(signer, mut ctx, token)
 }
 
 priv fn keep_reset_link_secret(mut ctx: gantry.web.Context) {
@@ -1007,7 +1029,7 @@ priv fn dispatch_admin_route(
                 gantry.auth.set_password(u.id, pwd, app.hash_cfg)?
                 if u.id == me.id {
                     let (_, token) = gantry.auth.create_session(u.id, ctx.client_ip, ctx.req.header("User-Agent") ?? "")?
-                    set_session_cookie(mut ctx, token)
+                    set_session_cookie(app.signer, mut ctx, token)
                 }
             }
             ctx.flash_redirect(app.signer, "/admin/users", "notice", "Admin saved.")

@@ -92,7 +92,9 @@ pub fn Pages.serve(
 ) -> Option<http.Response> needs { std.sys.Fs } {
     try {
         let st = std.sys.Fs.stat(p.file("$name.gz"))?
-        let etag = "\"${st.len}-${st.modified.ns}\""
+        let gz = gantry.compress.accepts_gzip(req.header("Accept-Encoding") ?? "")
+        let kind = if gz { "-gz" } else { "" }
+        let etag = "\"${st.len}-${st.modified.ns}$kind\""
         let changed = http.format_date(st.modified)
         let base = http.Response.empty(200u16)
             .with_content_type(content_type)
@@ -105,8 +107,8 @@ pub fn Pages.serve(
             .None => (req.header("If-Modified-Since") ?? "").trim() == changed,
         }
         if same { return .Some(http.Response { status: 304u16, content_type: "", headers: base.headers, body: http.Body.Empty }) }
-        if req.method() is .Head { return .Some(base) }
-        if !gantry.compress.accepts_gzip(req.header("Accept-Encoding") ?? "") {
+        if req.method() is .Head { return .Some(if gz { base.with_header("Content-Encoding", "gzip") } else { base }) }
+        if !gz {
             let .Some(text) = p.saved(name) else { return .None }
             return .Some(http.Response { status: 200u16, content_type: base.content_type, headers: base.headers, body: http.Body.Text(move text) })
         }

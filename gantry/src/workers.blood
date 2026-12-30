@@ -203,7 +203,7 @@ priv fn stop_late(
         for i in 0u64..b.running.len() {
             if now_s < b.running[i].until { continue }
             out.push(b.running[i].clone())
-            b.running[i].until = std.i64.MAX
+            if !own_process { b.running[i].until = std.i64.MAX }
         }
         out
     }
@@ -220,10 +220,21 @@ priv fn stop_late(
             stopped = true
         } catch {
             gantry.jobs.Error.StaleFence => {}
-            other => fail other,
+            other => {
+                if !stopped { fail other }
+                std.sys.Stdio.eprintln("gantry.workers: ${r.name}: $other")
+            }
         }
     }
     stopped
+}
+
+priv fn leave_logged(proc_id: str) needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    try {
+        gantry.jobs.leave(proc_id)?
+    } catch {
+        err => std.sys.Stdio.eprintln("gantry.workers: signing out: $err"),
+    }
 }
 
 priv fn watch(
@@ -245,7 +256,7 @@ priv fn watch(
                 last_beat = now_s
             }
             if stop_late(g, proc_id, board, now_s, own_process)? {
-                gantry.jobs.leave(proc_id)?
+                leave_logged(proc_id)
                 std.os.exit(STUCK_EXIT)
             }
             if stopping(stop) {
@@ -416,12 +427,12 @@ priv fn supervise_one(
         }
         match report {
             .Some(r) => {
+                gantry.native.Native.bell_ring(if failures > 0 { others } else { r.rang & others })
                 failures = 0
-                gantry.native.Native.bell_ring(r.rang & others)
                 sleep_until(g, r.next, heard, stop)
             }
             .None => {
-                gantry.native.Native.bell_ring(others)
+                if failures == 0 { gantry.native.Native.bell_ring(others) }
                 if failures > 0 && stop.wait_timeout(CRASHING_PAUSE_NS) { return }
                 failures = std.num.min<i64>(failures * 2 + 1, LONGEST_BACKOFF_SECS)
                 sleep_until(g, .Some(gantry.jobs.wall_secs() + failures), heard, stop)
