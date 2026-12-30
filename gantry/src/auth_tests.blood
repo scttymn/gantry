@@ -511,6 +511,32 @@ test "unproven password accounts cannot be pre-hijacked via social login or emai
     }
 }
 
+test "an app without API tokens and social sign-in can still confirm an address, by code and by reset" {
+    provide { std.sys.Clock.Test, std.sys.SystemStdio, gantry.native.Live, sql.sqlite.Memory, gantry.mail.Mailer.DbInbox } {
+        let _ = gantry.db.migrate(migrations(), "gantry_auth_migrations")?
+        let _ = gantry.db.exec("DROP TABLE api_tokens", [])?
+        let _ = gantry.db.exec("DROP TABLE social_identities", [])?
+        std.sys.Clock.Test.advance(std.time.seconds(10_000))
+        let cfg = HashConfig.fast_test()
+        let code_cfg = EmailCodesConfig {
+            key: derive_code_key("", std.bytes.of_str("0123456789abcdef0123456789abcdef")),
+            from: "auth@example.com",
+            signup: true,
+        }
+        let owner = create_user("owner@example.com", "first-password-12345", "first-password-12345", cfg)?
+        let challenge = request_login_code(code_cfg, "owner@example.com", "1.2.3.4")?
+        let code = extract_6_digit(gantry.mail.inbox_messages()?[0].message.text)
+        let signed = sign_in_with_login_code(code_cfg, challenge, code, "1.2.3.4")?
+        assert signed.user.id == owner.id
+        assert authenticate(signed.token)?.is_some()
+
+        let other = create_user("other@example.com", "first-password-12345", "first-password-12345", cfg)?
+        let signer = gantry.sign.Signer.from_str("0123456789abcdef0123456789abcdef")?
+        let changed = reset_password(signer, reset_token(signer, other), "next-password-12345", "next-password-12345", cfg)?
+        assert changed.id == other.id
+    }
+}
+
 test "a new sign-in clears away the ones nobody finished" {
     provide { std.sys.Clock.Test, std.sys.SystemStdio, gantry.native.Live, sql.sqlite.Memory } {
         let _ = gantry.db.migrate(migrations(), "gantry_auth_migrations")?
