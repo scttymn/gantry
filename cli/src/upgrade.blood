@@ -80,11 +80,12 @@ priv fn fetch_gantry(top: str, opts: UpgradeOptions) -> Fetched needs { std.sys.
         io => fail UpgradeError.Io(io),
     }
     let git_dir = std.path.join(base, "gantry.git")
-    let in_copy = ["--git-dir", git_dir.clone(), "--work-tree", dir.clone()]
-    let _ = capture("git", ["init", "--quiet", "--bare", git_dir.clone()], top)?
-    let _ = capture("git", with_args(in_copy, ["fetch", "--quiet", "--depth", "1", "--no-tags", opts.repo.clone(), opts.reference.clone()]), top)?
-    let _ = capture("git", with_args(in_copy, ["checkout", "--quiet", "--force", "--detach", "FETCH_HEAD"]), top)?
-    let commit = capture("git", with_args(in_copy, ["rev-parse", "HEAD"]), top)?.trim().clone()
+    let own_git = ["-u", "GIT_DIR", "-u", "GIT_WORK_TREE", "-u", "GIT_INDEX_FILE", "git"]
+    let in_copy = with_args(own_git, ["--git-dir", git_dir.clone(), "--work-tree", dir.clone()])
+    let _ = capture("env", with_args(own_git, ["init", "--quiet", "--bare", git_dir.clone()]), top)?
+    let _ = capture("env", with_args(in_copy, ["fetch", "--quiet", "--depth", "1", "--no-tags", opts.repo.clone(), opts.reference.clone()]), top)?
+    let _ = capture("env", with_args(in_copy, ["checkout", "--quiet", "--force", "--detach", "FETCH_HEAD"]), top)?
+    let commit = capture("env", with_args(in_copy, ["rev-parse", "HEAD"]), top)?.trim().clone()
     Fetched { dir, commit }
 }
 
