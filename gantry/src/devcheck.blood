@@ -550,10 +550,36 @@ priv fn line_sets_cookie_state(line: str) -> bool {
         || line.contains("\"Set-Cookie\"")
 }
 
-priv fn line_sets_session_cookie_by_hand(line: str) -> bool {
-    line.contains(".set_cookie(\"session\"")
-        || line.contains(".set_cookie(gantry.auth.SESSION_COOKIE")
-        || (line.contains(".set_cookie(") && line.contains("gantry.auth.DEFAULT_"))
+priv fn names_session_cookie(arg: str) -> bool {
+    let name = arg.trim()
+    name == "\"session\"" || name == "SESSION_COOKIE" || name.ends_with(".SESSION_COOKIE")
+}
+
+priv fn passes_session_cookie(code: str, setter: str, name_at: u64) -> bool {
+    let is_before_call = true
+    for call in code.split(setter) {
+        if is_before_call {
+            is_before_call = false
+            continue
+        }
+        let at: u64 = 0
+        for arg in call.split(",") {
+            if at == name_at && names_session_cookie(arg) { return true }
+            at += 1
+        }
+    }
+    false
+}
+
+priv fn sets_session_cookie_by_hand(code: str) -> bool {
+    passes_session_cookie(code, ".set_cookie(", 0u64)
+        || passes_session_cookie(code, ".set_signed_cookie(", 1u64)
+        || (code.contains("remember_session(") && code.contains("DEFAULT_IDLE_SECS"))
+}
+
+priv fn opens_cookie_call(line: str) -> bool {
+    let t = line.trim()
+    t.ends_with(".set_cookie(") || t.ends_with(".set_signed_cookie(") || t.ends_with("remember_session(")
 }
 
 priv fn check_blood_file(
@@ -574,6 +600,8 @@ priv fn check_blood_file(
     let active_cached_arm: str = ""
     let cached_arm_depth: i64 = 0
     let cached_arm_has_block = false
+    let cookie_call: str = ""
+    let cookie_call_line: u64 = 0
     for line in text.lines() {
         line_no += 1
         let t = line.trim()
@@ -623,8 +651,19 @@ priv fn check_blood_file(
                 push_finding(mut findings, exceptions, "dropped-tag", "violation", file, line_no, "html.Buffer.open leaves <$tag> out of the page", "use element_with for $tag")
             }
         }
-        if line_sets_session_cookie_by_hand(line) {
-            push_finding(mut findings, exceptions, "session-cookie", "violation", file, line_no, "sign-in cookie set by hand", "use gantry.auth.remember_session")
+        if opens_cookie_call(line) {
+            cookie_call = line.clone()
+            cookie_call_line = line_no
+        } else if !cookie_call.is_empty() {
+            cookie_call = "$cookie_call $t"
+        } else {
+            cookie_call_line = line_no
+        }
+        let call_goes_on = !cookie_call.is_empty() && !t.starts_with(")")
+        let cookie_code = if cookie_call.is_empty() { line.clone() } else { cookie_call.clone() }
+        if !call_goes_on { cookie_call = "" }
+        if !call_goes_on && sets_session_cookie_by_hand(cookie_code) {
+            push_finding(mut findings, exceptions, "session-cookie", "violation", file, cookie_call_line, "sign-in cookie set by hand", "use gantry.auth.remember_session")
         }
         if line.contains("raw_trusted(") {
             push_finding(mut findings, exceptions, "raw-html", "violation", file, line_no, "raw_trusted bypasses HTML escaping", "use html.Buffer element/text helpers or document an exception")

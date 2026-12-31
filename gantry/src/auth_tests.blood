@@ -87,7 +87,7 @@ test "a session in daily use lasts 90 days, and the browser keeps it as long" {
             }
             let cookie = resp.header("Set-Cookie") ?? ""
             assert cookie.starts_with("$SESSION_COOKIE=$token;")
-            assert cookie.contains("Max-Age=$seconds")
+            assert "$cookie;".contains("; Max-Age=$seconds;") && "$cookie;".contains("; Path=/;")
             assert cookie.contains("HttpOnly") && cookie.contains("Secure") && cookie.contains("SameSite=Lax")
         }
     }

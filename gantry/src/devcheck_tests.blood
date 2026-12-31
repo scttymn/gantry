@@ -58,13 +58,21 @@ test "devcheck wants the sign-in cookie set by Gantry, also on cached routes" {
         for (setter, is_by_hand) in [
             ("ctx.set_cookie(\"session\", token, .Some(60u64))", true),
             ("ctx.set_cookie(gantry.auth.SESSION_COOKIE, token)", true),
-            ("ctx.set_cookie(MY_COOKIE, token, .Some(gantry.auth.DEFAULT_IDLE_SECS.to_u64()))", true),
+            ("ctx.set_cookie(SESSION_COOKIE, token, .Some(gantry.auth.DEFAULT_IDLE_SECS.to_u64()))", true),
+            ("ctx.set_signed_cookie(signer, \"session\", token)", true),
+            ("ctx.set_cookie(\n        gantry.auth.SESSION_COOKIE,\n        token,\n    )", true),
+            ("gantry.auth.remember_session(mut ctx, token, gantry.auth.DEFAULT_IDLE_SECS)", true),
+            ("gantry.auth.remember_session(\n        mut ctx,\n        token,\n        gantry.auth.DEFAULT_IDLE_SECS,\n    )", true),
+            ("ctx.set_cookie(\"prefs\", prefs, .Some(gantry.auth.DEFAULT_LIFETIME_SECS.to_u64()))", false),
+            ("ctx.set_cookie(\n        \"prefs\",\n        \"session\",\n    )", false),
             ("gantry.auth.remember_session(mut ctx, token)", false),
             ("ctx.set_cookie(\"theme\", \"dark\")", false),
         ] {
             std.sys.Fs.make_dir_all("/app/src")?
             std.sys.write_text("/app/src/main.blood", "namespace app\n\npub fn sign_in(mut ctx: gantry.web.Context, token: str) {\n    $setter\n}\n")?
-            assert check_dir("/app").format_text().contains("session-cookie") == is_by_hand
+            let report = check_dir("/app")
+            assert report.format_text().contains("session-cookie") == is_by_hand
+            assert report.strict_failed() == is_by_hand
         }
         std.sys.write_text("/app/src/main.blood", """
 namespace app
