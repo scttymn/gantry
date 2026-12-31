@@ -99,11 +99,6 @@
       "file": "gantry/src/auth.blood",
       "rule": "session-cookie",
       "reason": "remember_session is the one place that sets the sign-in cookie."
-    },
-    {
-      "file": "gantry/src/devcheck.blood",
-      "rule": "session-cookie",
-      "reason": "Devcheck names the calls the rule looks for."
     }
   ]
 }

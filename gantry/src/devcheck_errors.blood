@@ -1293,6 +1293,61 @@ pub fn check_blood_errors(
         i += 1u64
     }
     check_blood_sql_params(file, toks, exceptions, mut findings)
+    if !is_test_file(file) { check_session_cookie_calls(file, toks, exceptions, mut findings) }
+}
+
+priv fn const_names_of(toks: [Tok], value: str) -> Set<str> {
+    let names = Set.new<str>()
+    let n = toks.len()
+    for i in 0u64..n {
+        if toks[i].kind != TokKind.Ident || toks[i].text != "const" || i + 1u64 >= n { continue }
+        let eq = i + 2u64
+        while eq < n && toks[eq].line == toks[i].line && !(toks[eq].kind == TokKind.Sym && toks[eq].text == "=") {
+            eq += 1u64
+        }
+        if eq + 1u64 < n && toks[eq].text == "=" && toks[eq + 1u64].kind == TokKind.Str && toks[eq + 1u64].str_content == value {
+            names.insert(toks[i + 1u64].text.clone())
+        }
+    }
+    names
+}
+
+priv fn mentions_name(toks: [Tok], start: u64, end: u64, name: str) -> bool {
+    for i in start..end {
+        if toks[i].kind == TokKind.Ident && toks[i].text == name { return true }
+    }
+    false
+}
+
+priv fn names_session_cookie(toks: [Tok], start: u64, end: u64, names: Set<str>) -> bool {
+    let last = toks[end - 1u64]
+    if last.kind == TokKind.Str { return end == start + 1u64 && last.str_content == "session" }
+    last.kind == TokKind.Ident && (last.text == "SESSION_COOKIE" || (end == start + 1u64 && names.contains(last.text)))
+}
+
+priv fn check_session_cookie_calls(file: str, toks: [Tok], exceptions: [ExceptionEntry], mut findings: Vec<Finding>) {
+    let names = const_names_of(toks, "session")
+    for i in 1u64..toks.len() {
+        if toks[i].kind != TokKind.Sym || toks[i].text != "(" || toks[i - 1u64].kind != TokKind.Ident { continue }
+        let callee = toks[i - 1u64].text
+        if callee != "set_cookie" && callee != "set_signed_cookie" && callee != "remember_session" { continue }
+        let .Some(close) = find_matching_close(toks, i, "(", ")") else { continue }
+        let is_wrong = if callee == "remember_session" {
+            mentions_name(toks, i + 1u64, close, "DEFAULT_IDLE_SECS")
+        } else {
+            let args = split_top_level_items(toks, i + 1u64, close)
+            let name_at: u64 = if callee == "set_cookie" { 0u64 } else { 1u64 }
+            if args.len() > name_at {
+                let (start, end) = args[name_at]
+                names_session_cookie(toks, start, end, names)
+            } else {
+                false
+            }
+        }
+        if is_wrong {
+            push_finding(mut findings, exceptions, "session-cookie", "violation", file, toks[i].line, "sign-in cookie set by hand", "use gantry.auth.remember_session")
+        }
+    }
 }
 
 priv struct SqlPlaceholderStats {

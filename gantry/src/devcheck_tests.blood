@@ -67,9 +67,16 @@ test "devcheck wants the sign-in cookie set by Gantry, also on cached routes" {
             ("ctx.set_cookie(\n        \"prefs\",\n        \"session\",\n    )", false),
             ("gantry.auth.remember_session(mut ctx, token)", false),
             ("ctx.set_cookie(\"theme\", \"dark\")", false),
+            ("ctx.set_cookie(OWN_NAME, token)", true),
+            ("ctx.set_cookie(OTHER_NAME, token)", false),
+            ("ctx.set_signed_cookie(\n        make_signer(\n            secret,\n        ),\n        \"session\",\n        token,\n    )", true),
+            ("gantry.auth.remember_session(mut ctx,\n        token,\n        gantry.auth.DEFAULT_IDLE_SECS)", true),
+            ("if idle >= gantry.auth.DEFAULT_IDLE_SECS { gantry.auth.remember_session(mut ctx, token) }", false),
+            ("gantry.auth.remember_session(\n        mut ctx,\n        token)\n    other(\n        gantry.auth.DEFAULT_IDLE_SECS,\n    )", false),
+            ("ctx.set_cookie(\n        \"prefs\",\n        prefs)\n    ctx.set_cookie(\"session\", token)", true),
         ] {
             std.sys.Fs.make_dir_all("/app/src")?
-            std.sys.write_text("/app/src/main.blood", "namespace app\n\npub fn sign_in(mut ctx: gantry.web.Context, token: str) {\n    $setter\n}\n")?
+            std.sys.write_text("/app/src/main.blood", "namespace app\n\npriv const OWN_NAME: str = \"session\"\npriv const OTHER_NAME: str = \"theme\"\n\npub fn sign_in(mut ctx: gantry.web.Context, token: str) {\n    $setter\n}\n")?
             let report = check_dir("/app")
             assert report.format_text().contains("session-cookie") == is_by_hand
             assert report.strict_failed() == is_by_hand
