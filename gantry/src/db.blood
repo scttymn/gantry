@@ -657,30 +657,28 @@ pub fn configure_sqlite(opts: SqliteOptions = SqliteOptions {}) needs { sql.Db, 
         return
     }
     tune_sqlite_cache_kib(opts.cache_kib)
-    if opts.readers > 0u64 {
-        if opts.cache_kib > 0 {
-            let kib = opts.cache_kib
-            for _ in 0u64..opts.readers {
-                try {
-                    let _ = query_rows("PRAGMA cache_size = -$kib", [])?
-                } catch {
-                    err => std.sys.Stdio.eprintln("gantry.db.configure_sqlite: failed to set reader PRAGMA cache_size: $err"),
-                }
+    if opts.cache_kib > 0 {
+        let kib = opts.cache_kib
+        for _ in 0u64..opts.readers {
+            try {
+                let _ = query_rows("PRAGMA cache_size = -$kib", [])?
+            } catch {
+                err => std.sys.Stdio.eprintln("gantry.db.configure_sqlite: failed to set reader PRAGMA cache_size: $err"),
             }
         }
-        try {
-            let rows = query_rows("PRAGMA journal_mode", [])?
-            let mode = if !rows.items.is_empty() && !rows.items[0].vals.is_empty() {
-                std.text.ascii_lower_str(val_str(rows.items[0].vals[0]))
-            } else {
-                ""
-            }
-            if mode != "wal" {
-                std.sys.Stdio.eprintln("gantry.db.configure_sqlite: journal_mode is '$mode' (expected wal); WAL readers may fall back to single writer")
-            }
-        } catch {
-            err => std.sys.Stdio.eprintln("gantry.db.configure_sqlite: failed to verify journal_mode: $err"),
+    }
+    try {
+        let rows = query_rows("PRAGMA journal_mode", [])?
+        let mode = if !rows.items.is_empty() && !rows.items[0].vals.is_empty() {
+            std.text.ascii_lower_str(val_str(rows.items[0].vals[0]))
+        } else {
+            ""
         }
+        if mode != "wal" && mode != "memory" {
+            std.sys.Stdio.eprintln("gantry.db.configure_sqlite: journal_mode is '$mode' (expected wal); connections and processes that share this database have to wait for each other")
+        }
+    } catch {
+        err => std.sys.Stdio.eprintln("gantry.db.configure_sqlite: failed to verify journal_mode: $err"),
     }
 }
 
