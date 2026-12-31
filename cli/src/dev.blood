@@ -6,8 +6,19 @@ pub struct AppMeta {
     pub entry: str
 }
 
+pub fn app_folder(root: str) -> str needs { std.sys.Fs } {
+    try {
+        match gantry.setup.load_record(root)? {
+            .Some(r) => std.path.join(root, r.app),
+            .None => root.clone(),
+        }
+    } catch {
+        gantry.setup.Error.Io(_) | gantry.setup.Error.BadRecord { .. } => root.clone(),
+    }
+}
+
 pub fn parse_package_meta(root: str) -> Option<AppMeta> needs { std.sys.Fs } {
-    let path = std.path.join(root, "package.blood")
+    let path = std.path.join(app_folder(root), "package.blood")
     let text = try {
         std.sys.Fs.read_text(path)?
     } catch {

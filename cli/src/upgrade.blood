@@ -1,0 +1,534 @@
+namespace gantry_cli
+
+pub const GANTRY_REPO: str = "https://github.com/scttymn/gantry.git"
+pub const GANTRY_REF: str = "blood"
+pub const UPGRADE_USAGE: str = "usage: gantry upgrade [--check] [--ref REF] [--from REPO] [--app DIR] [--replace FILE]..."
+
+@derive(Eq, Show)
+pub struct UpgradeOptions {
+    pub repo: str = GANTRY_REPO
+    pub reference: str = GANTRY_REF
+    pub app: str = ""
+    pub replace: Vec<str> = []
+    pub check: bool = false
+    pub apply: str = ""
+    pub commit: str = ""
+}
+
+@derive(Show)
+pub enum UpgradeError {
+    Io(std.sys.IoError)
+    Failed { why: str }
+}
+
+pub fn parse_upgrade_options(args: [str]) -> UpgradeOptions fails { UpgradeError } {
+    let opts = UpgradeOptions {}
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--check" {
+            opts.check = true
+            i += 1
+            continue
+        }
+        if i + 1 >= args.len() {
+            fail UpgradeError.Failed { why: UPGRADE_USAGE }
+        }
+        let value = args[i + 1].clone()
+        match a {
+            "--ref" => opts.reference = value,
+            "--from" => opts.repo = value,
+            "--app" => opts.app = value,
+            "--replace" => opts.replace.push(value),
+            "--apply" => opts.apply = value,
+            "--commit" => opts.commit = value,
+            _ => fail UpgradeError.Failed { why: UPGRADE_USAGE },
+        }
+        i += 2
+    }
+    opts
+}
+
+priv fn capture(program: str, args: Vec<str>, cwd: str) -> str needs { std.sys.Process } fails { UpgradeError } {
+    let shown = "$program ${std.text.join(args, " ")}"
+    try {
+        std.sys.Process.run(std.sys.Command {
+            program: program.clone(),
+            args: args.clone(),
+            cwd: cwd.clone(),
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: 300_000_000_000u64,
+        })?.stdout
+    } catch {
+        std.sys.Nonzero { output } => fail UpgradeError.Failed { why: "$shown failed:\n${output.stderr.trim()}" },
+        std.sys.IoError { kind, .. } => fail UpgradeError.Failed { why: "$shown could not run ($kind)" },
+    }
+}
+
+pub struct Fetched {
+    pub dir: str
+    pub commit: str
+}
+
+priv fn fetch_gantry(top: str, opts: UpgradeOptions) -> Fetched needs { std.sys.Fs, std.sys.Process } fails { UpgradeError } {
+    let base = std.path.join(top, ".gantry/upgrade")
+    let dir = std.path.join(base, "gantry")
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        io => fail UpgradeError.Io(io),
+    }
+    let git_dir = std.path.join(base, "gantry.git")
+    let in_copy = ["--git-dir", git_dir.clone(), "--work-tree", dir.clone()]
+    let _ = capture("git", ["init", "--quiet", "--bare", git_dir.clone()], top)?
+    let _ = capture("git", with_args(in_copy, ["fetch", "--quiet", "--depth", "1", "--no-tags", opts.repo.clone(), opts.reference.clone()]), top)?
+    let _ = capture("git", with_args(in_copy, ["checkout", "--quiet", "--force", "--detach", "FETCH_HEAD"]), top)?
+    let commit = capture("git", with_args(in_copy, ["rev-parse", "HEAD"]), top)?.trim().clone()
+    Fetched { dir, commit }
+}
+
+priv fn with_args(first: [str], rest: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in first { out.push(a.clone()) }
+    for a in rest { out.push(a.clone()) }
+    out
+}
+
+pub fn short_commit(commit: str) -> str {
+    if commit.len() > 7 { commit[0..7].clone() } else { commit.clone() }
+}
+
+priv fn folder_of(path: str) -> str {
+    try {
+        std.path.parent(path)?
+    } catch {
+        std.NotFound { .. } => ".",
+    }
+}
+
+pub fn sync_part(from_base: str, to_base: str, part: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let wanted = gantry.setup.files_under(from_base, part)?
+    for rel in wanted {
+        let target = std.path.join(to_base, rel)
+        std.sys.Fs.make_dir_all(folder_of(target))?
+        std.sys.Fs.write(target, std.sys.Fs.read(std.path.join(from_base, rel))?)?
+    }
+    for rel in gantry.setup.files_under(to_base, part)? {
+        let kept = false
+        for w in wanted {
+            if w == rel { kept = true }
+        }
+        if !kept {
+            std.sys.Fs.remove(std.path.join(to_base, rel))?
+        }
+    }
+}
+
+pub fn workspace_members(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let after = text.split("members:")
+    if after.len() < 2 {
+        return out
+    }
+    let inside = after[1].split("]")[0].split("\"")
+    let i: u64 = 1u64
+    while i < inside.len() {
+        out.push(inside[i].clone())
+        i += 2
+    }
+    out
+}
+
+pub fn complete_workspace(text: str) -> Option<str> {
+    let head = text.split("members:")
+    if head.len() != 2 {
+        return .None
+    }
+    let close: u64 = try { head[1].find("]")? } catch { NotFound { .. } => return .None }
+    let members = workspace_members(text)
+    for wanted in ["vendor/gantry", "vendor/cli"] {
+        let has = false
+        for m in members {
+            if m == wanted { has = true }
+        }
+        if !has {
+            members.push(wanted.clone())
+        }
+    }
+    let quoted: Vec<str> = []
+    for m in members { quoted.push("\"$m\"") }
+    let done = "${head[0]}members: [${std.text.join(quoted, ", ")}${head[1][close..head[1].len()]}"
+    let used = gantry.setup.quoted_after(done, "toolchain:")
+    if used.is_empty() {
+        return .None
+    }
+    .Some(done.replace("toolchain: \"$used\"", "toolchain: \"$BLOOD_VERSION\""))
+}
+
+pub fn find_app_dir(top: str) -> str needs { std.sys.Fs } fails { UpgradeError } {
+    let found: Vec<str> = []
+    let workspace = read_or_empty(std.path.join(top, "workspace.blood"))?
+    let members = workspace_members(workspace)
+    if members.is_empty() {
+        members.push(".")
+    }
+    for m in members {
+        if m.starts_with("vendor/") {
+            continue
+        }
+        let manifest = read_or_empty(std.path.join(std.path.join(top, m), "package.blood"))?
+        if manifest.contains("name: \"gantry\"") {
+            found.push(m.clone())
+        }
+    }
+    if found.len() != 1 {
+        fail UpgradeError.Failed { why: "can't tell which folder holds the app (${found.len()} packages use Gantry); name it with --app DIR" }
+    }
+    found[0].clone()
+}
+
+priv fn read_or_empty(path: str) -> str needs { std.sys.Fs } fails { UpgradeError } {
+    try {
+        if !std.sys.Fs.exists(path)? {
+            return ""
+        }
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, path: at } => fail UpgradeError.Io(std.sys.IoError { kind, path: at }),
+        Malformed { .. } => fail UpgradeError.Failed { why: "$path isn't text" },
+    }
+}
+
+@derive(Eq, Show)
+pub enum FileStep {
+    Current
+    Write
+    Kept
+    Differs
+}
+
+pub fn file_step(exists: bool, now: str, recorded: str, wanted: str, replace: bool) -> FileStep {
+    if exists && now == wanted {
+        FileStep.Current
+    } else if !exists || replace || (!recorded.is_empty() && now == recorded) {
+        FileStep.Write
+    } else if recorded == "own:$wanted" {
+        FileStep.Kept
+    } else {
+        FileStep.Differs
+    }
+}
+
+pub fn written_files() -> Vec<(str, str)> {
+    [
+        (gantry.setup.BINSTUB, binstub_script()),
+        (gantry.setup.PUSH_HOOK, pre_push_hook()),
+    ]
+}
+
+pub struct Applied {
+    pub app: str
+    pub notes: Vec<str>
+    pub differs: Vec<(str, str)>
+}
+
+pub fn apply_gantry(top: str, opts: UpgradeOptions) -> Applied needs { std.sys.Fs } fails { UpgradeError } {
+    let old = try {
+        gantry.setup.load_record(top)?
+    } catch {
+        gantry.setup.Error.Io(io) => fail UpgradeError.Io(io),
+        gantry.setup.Error.BadRecord { path } => fail UpgradeError.Failed { why: "$path can't be read; restore it from git" },
+    }
+    for r in opts.replace {
+        let known = false
+        for (path, _) in written_files() {
+            if path == r { known = true }
+        }
+        if !known {
+            fail UpgradeError.Failed { why: "--replace $r: Gantry doesn't write that file" }
+        }
+    }
+    let notes: Vec<str> = []
+    let differs: Vec<(str, str)> = []
+
+    let workspace_path = std.path.join(top, "workspace.blood")
+    let workspace = read_or_empty(workspace_path)?
+    let completed = if workspace.is_empty() { workspace_template() } else {
+        let .Some(done) = complete_workspace(workspace) else {
+            fail UpgradeError.Failed { why: "workspace.blood has no list of members and toolchain to add Gantry to" }
+        }
+        done
+    }
+    let app = if !opts.app.is_empty() {
+        opts.app.clone()
+    } else if old is .Some(r) {
+        r.app.clone()
+    } else {
+        find_app_dir(top)?
+    }
+
+    try {
+        let vendor = std.path.join(top, "vendor")
+        let digest = gantry.setup.digest(opts.apply)?
+        let had = gantry.setup.digest(vendor)?
+        if had != digest {
+            for part in gantry.setup.parts() {
+                std.sys.Fs.make_dir_all(std.path.join(vendor, part))?
+                sync_part(opts.apply, vendor, part)?
+            }
+            if gantry.setup.digest(vendor)? != digest {
+                fail UpgradeError.Failed { why: "the copy in vendor doesn't match Gantry; run the upgrade again" }
+            }
+            let before = if old is .Some(r) { " (was ${short_commit(r.commit)})" } else { "" }
+            notes.push("vendor: Gantry ${short_commit(opts.commit)}$before")
+        }
+        if completed != workspace {
+            std.sys.write_text(workspace_path, completed)?
+            notes.push("workspace.blood: lists vendor/gantry and vendor/cli, Blood $BLOOD_VERSION")
+        }
+
+        let files: Vec<gantry.setup.WrittenFile> = []
+        for (path, content) in written_files() {
+            let full = std.path.join(top, path)
+            let exists = std.sys.Fs.exists(full)?
+            let now = if exists { gantry.setup.sha256_hex(std.sys.Fs.read(full)?) } else { "" }
+            let wanted = gantry.setup.sha256_hex(std.bytes.of_str(content))
+            let recorded = if old is .Some(r) { r.written(path) } else { "" }
+            let replace = false
+            for r in opts.replace {
+                if r == path { replace = true }
+            }
+            let kept_as = wanted.clone()
+            match file_step(exists, now, recorded, wanted, replace) {
+                .Current => {}
+                .Write => {
+                    std.sys.Fs.make_dir_all(folder_of(full))?
+                    std.sys.write_text(full, content)?
+                    notes.push("$path: ${if exists { "replaced" } else { "added" }}")
+                }
+                .Kept => {
+                    kept_as = "own:$wanted"
+                    notes.push("$path: kept yours")
+                }
+                .Differs => {
+                    kept_as = "own:$wanted"
+                    differs.push((path.clone(), content.clone()))
+                }
+            }
+            files.push(gantry.setup.WrittenFile { path: path.clone(), sha256: kept_as })
+        }
+
+        let ignored: Vec<(str, Vec<str>)> = [
+            (".gitignore", [".env", ".gantry/", ".blood/"]),
+            (".dockerignore", [".git", ".env", ".gantry", ".blood"]),
+        ]
+        for (path, lines) in ignored {
+            let full = std.path.join(top, path)
+            let text = read_or_empty(full)?
+            let more = missing_lines(text, lines)
+            if !more.is_empty() {
+                let gap = if text.is_empty() || text.ends_with("\n") { "" } else { "\n" }
+                std.sys.write_text(full, "$text$gap${std.text.join(more, "\n")}\n")?
+                notes.push("$path: added ${std.text.join(more, ", ")}")
+            }
+        }
+
+        let record = gantry.setup.Record { app: app.clone(), commit: opts.commit.clone(), digest, files }
+        let record_text = try {
+            "${std.json.format_pretty(std.json.encode<gantry.setup.Record>(record))?}\n"
+        } catch {
+            std.json.Bad { .. } => fail UpgradeError.Failed { why: "could not write the record" },
+        }
+        let record_path = std.path.join(top, gantry.setup.RECORD)
+        if read_or_empty(record_path)? != record_text {
+            std.sys.write_text(record_path, record_text)?
+            notes.push("${gantry.setup.RECORD}: written")
+        }
+        if raise_exceptions(top, app)? {
+            notes.push("${gantry.setup.CHECK_CONFIG}: moved to the top of the app")
+        }
+    } catch {
+        std.sys.IoError { path, kind } => fail UpgradeError.Io(std.sys.IoError { path, kind }),
+        up => fail up,
+    }
+    Applied { app, notes, differs }
+}
+
+pub fn missing_lines(text: str, wanted: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in wanted {
+        let bare = w.replace("/", "")
+        let has = false
+        for line in text.lines() {
+            if line.trim().replace("/", "") == bare { has = true }
+        }
+        if !has { out.push(w.clone()) }
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct CheckConfig {
+    exceptions: Vec<gantry.devcheck.ExceptionEntry> = []
+}
+
+pub fn raise_exceptions(top: str, app: str) -> bool needs { std.sys.Fs } fails { UpgradeError, std.sys.IoError } {
+    let top_path = std.path.join(top, gantry.setup.CHECK_CONFIG)
+    let at_top = read_or_empty(top_path)?
+    let app_path = std.path.join(std.path.join(top, app), gantry.setup.CHECK_CONFIG)
+    let in_app = if app == "." { "" } else { read_or_empty(app_path)? }
+    if in_app.is_empty() {
+        if at_top.is_empty() {
+            std.sys.write_text(top_path, "{\"exceptions\":[]}\n")?
+        }
+        return false
+    }
+    try {
+        let all = CheckConfig {}
+        if !at_top.is_empty() {
+            all = std.json.decode<CheckConfig>(at_top)?
+        }
+        for e in std.json.decode<CheckConfig>(in_app)?.exceptions {
+            all.exceptions.push(gantry.devcheck.ExceptionEntry { file: "$app/${e.file}", rule: e.rule.clone(), reason: e.reason.clone() })
+        }
+        std.sys.write_text(top_path, "${std.json.format_pretty(std.json.encode<CheckConfig>(all))?}\n")?
+    } catch {
+        std.json.Bad { .. } => fail UpgradeError.Failed { why: "${gantry.setup.CHECK_CONFIG} isn't valid JSON" },
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind },
+    }
+    std.sys.Fs.remove(app_path)?
+    true
+}
+
+priv fn refuse_unsaved_vendor(top: str) needs { std.sys.Fs, std.sys.Process } fails { UpgradeError } {
+    let edited = try {
+        if !gantry.setup.has_vendored(top)? {
+            return
+        }
+        match gantry.setup.load_record(top)? {
+            .Some(r) => gantry.setup.digest(std.path.join(top, "vendor"))? != r.digest,
+            .None => true,
+        }
+    } catch {
+        std.sys.IoError { path, kind } => fail UpgradeError.Io(std.sys.IoError { path, kind }),
+        gantry.setup.Error.Io(io) => fail UpgradeError.Io(io),
+        gantry.setup.Error.BadRecord { path } => fail UpgradeError.Failed { why: "$path can't be read; restore it from git" },
+    }
+    if edited && !capture("git", ["status", "--porcelain", "--", "vendor"], top)?.trim().is_empty() {
+        fail UpgradeError.Failed { why: "vendor has changes that aren't committed; commit or undo them first, so the upgrade can't lose them" }
+    }
+}
+
+priv fn show_difference(top: str, path: str, content: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { UpgradeError } {
+    let offered = std.path.join(top, ".gantry/upgrade/offered")
+    let offered_file = std.path.join(offered, path.replace("/", "-"))
+    try {
+        std.sys.Fs.make_dir_all(offered)?
+        std.sys.write_text(offered_file, content)?
+    } catch {
+        io => fail UpgradeError.Io(io),
+    }
+    must_run("chmod", ["+x", offered_file.clone()], "")?
+    std.sys.Stdio.eprintln("\n$path is your own version, so it stays. Gantry's differs like this:")
+    let _shown = run_inherited("git", ["--no-pager", "diff", "--no-index", "--", path.clone(), offered_file], top)
+    std.sys.Stdio.eprintln("Take Gantry's with: bin/gantry upgrade --replace $path")
+}
+
+priv fn must_run(program: str, args: Vec<str>, cwd: str) needs { std.sys.Process } fails { UpgradeError } {
+    let shown = "$program ${std.text.join(args, " ")}"
+    let code = run_inherited(program, args, cwd)
+    if code != 0u8 {
+        fail UpgradeError.Failed { why: "$shown failed ($code)" }
+    }
+}
+
+priv fn finish_upgrade(top: str, opts: UpgradeOptions) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { UpgradeError } {
+    refuse_unsaved_vendor(top)?
+    let done = apply_gantry(top, opts)?
+    for (path, _) in written_files() {
+        must_run("chmod", ["+x", std.path.join(top, path)], "")?
+    }
+    for (path, content) in done.differs {
+        show_difference(top, path, content)?
+    }
+    for note in done.notes {
+        std.sys.Stdio.eprintln("  $note")
+    }
+    let in_git = try { std.sys.Fs.exists(std.path.join(top, ".git"))? } catch { io => fail UpgradeError.Io(io) }
+    if in_git {
+        must_run("git", ["config", "core.hooksPath", ".githooks"], top)?
+    }
+    must_run("blood", ["pkg", "lock"], top)?
+    must_run("blood", ["check"], top)?
+    let report = gantry.devcheck.check_project(top)
+    std.sys.Stdio.eprintln("\n${report.format_text()}")
+    if report.strict_failed() {
+        std.sys.Stdio.eprintln("Gantry is up to date. The points above are left for you to fix.")
+        return 1u8
+    }
+    std.sys.Stdio.eprintln("Gantry is up to date and nothing is left to fix.")
+    0u8
+}
+
+pub fn is_behind(top: str, newest: str) -> bool needs { std.sys.Fs } fails { UpgradeError } {
+    try {
+        match gantry.setup.load_record(top)? {
+            .Some(r) => r.digest != gantry.setup.digest(newest)?,
+            .None => true,
+        }
+    } catch {
+        std.sys.IoError { path, kind } => fail UpgradeError.Io(std.sys.IoError { path, kind }),
+        gantry.setup.Error.Io(io) => fail UpgradeError.Io(io),
+        gantry.setup.Error.BadRecord { path } => fail UpgradeError.Failed { why: "$path can't be read; restore it from git" },
+    }
+}
+
+pub fn upgrade(root: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { UpgradeError } {
+    let opts = parse_upgrade_options(args)?
+    let top = try { std.sys.Fs.resolve(root)? } catch { io => fail UpgradeError.Io(io) }
+    if !opts.apply.is_empty() {
+        return finish_upgrade(top, opts)?
+    }
+    let newest = fetch_gantry(top, opts)?
+    if opts.check {
+        if is_behind(top, newest.dir)? {
+            std.sys.Stdio.eprintln("Gantry has changed since this app was last upgraded. Run bin/gantry upgrade.")
+            return 1u8
+        }
+        return 0u8
+    }
+    let program = std.path.join(top, ".gantry/upgrade/run")
+    must_run("env", ["-u", "BLOOD_DB", "blood", "build", "gantry_cli.main", "-o", program.clone()], newest.dir)?
+    let pass: Vec<str> = ["upgrade", "--apply", newest.dir.clone(), "--commit", newest.commit.clone()]
+    if !opts.app.is_empty() {
+        pass.push("--app")
+        pass.push(opts.app.clone())
+    }
+    for r in opts.replace {
+        pass.push("--replace")
+        pass.push(r.clone())
+    }
+    run_inherited(program, pass, top)
+}
+
+pub fn run_upgrade(root: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    for needed in ["blood", "git"] {
+        if !has_program(needed) {
+            std.sys.Stdio.eprintln("gantry upgrade: $needed isn't on the PATH")
+            return 1u8
+        }
+    }
+    try {
+        upgrade(root, args)?
+    } catch {
+        UpgradeError.Failed { why } => {
+            std.sys.Stdio.eprintln("gantry upgrade: $why")
+            1u8
+        }
+        UpgradeError.Io(io) => {
+            std.sys.Stdio.eprintln("gantry upgrade: ${io.path}: ${io.kind}")
+            1u8
+        }
+    }
+}

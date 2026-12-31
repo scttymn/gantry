@@ -135,18 +135,32 @@ sums_entry() {
   '
 }
 
+if [ -e .git ] && [ -d .githooks ] && ! git config core.hooksPath >/dev/null 2>&1; then
+  git config core.hooksPath .githooks || die "could not switch on the push guard"
+fi
+
+wanted=""
+if [ -f .gantry-app.json ]; then
+  wanted=$(sed -n 's/.*"digest": *"\([0-9a-f]\{12\}\)[0-9a-f]*".*/\1/p' .gantry-app.json)
+fi
+
 if [ -n "${GANTRY_BIN:-}" ]; then
   [ -x "$GANTRY_BIN" ] || die "GANTRY_BIN ($GANTRY_BIN) isn't executable"
-elif [ -x "$cache/gantry" ]; then
-  GANTRY_BIN="$cache/gantry"
+elif [ -n "$wanted" ] && [ -d vendor/cli ]; then
+  GANTRY_BIN="$cache/gantry-$wanted"
+  if [ ! -x "$GANTRY_BIN" ]; then
+    command -v blood >/dev/null 2>&1 || die "Blood isn't installed, so this app's gantry can't be built"
+    mkdir -p "$cache"
+    printf '%s\n' "bin/gantry: building this app's gantry..." >&2
+    blood build gantry_cli.main -o "$cache/.gantry.$$" >&2 || die "could not build gantry from vendor/cli"
+    mv -f "$cache/.gantry.$$" "$GANTRY_BIN"
+  fi
 elif [ -x "$root/../../bin/gantry" ]; then
   GANTRY_BIN="$root/../../bin/gantry"
-elif [ -x "$root/../bin/gantry" ]; then
-  GANTRY_BIN="$root/../bin/gantry"
 elif command -v gantry >/dev/null 2>&1; then
   GANTRY_BIN=$(command -v gantry)
 else
-  die "no gantry binary found (build it with: blood build gantry_cli.main -o bin/gantry)"
+  die "no gantry found; run gantry upgrade in this app to give it its own"
 fi
 
 if named=$("$GANTRY_BIN" houston-release 2>/dev/null) && printf '%s\n' "$named" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
@@ -198,8 +212,13 @@ exec "$GANTRY_BIN" "$@"
 pub fn pre_push_hook() -> str {
     r#"#!/bin/sh
 set -eu
+
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$root"
+bin/gantry upgrade --check </dev/null
 bin/gantry check --strict </dev/null
-bin/gantry test </dev/null
+image=$(docker build --quiet --target test .)
+docker run --rm --memory 4g "$image" </dev/null
 "#
 }
 
@@ -220,21 +239,26 @@ RUN set -eu; \\
     tar -xzf "$$tmp/$$archive" -C /root/.blood; \\
     ln -sf /root/.blood/blood /root/.blood/bin/blood; \\
     rm -rf "$$tmp"
-ENV PATH="/root/.blood/bin:/root/.blood:/usr/local/bin:/usr/bin:/bin"
+ENV PATH="/root/.blood/bin:/root/.blood:/usr/local/bin:/usr/bin:/bin" BLOOD_DB="/tmp/blood-store"
 WORKDIR /app
+COPY workspace.blood package.lock package.blood ./
+COPY vendor vendor
+COPY src src
+RUN blood pkg fetch && blood build gantry_cli.main -o /usr/local/bin/gantry
 
 FROM toolchain AS dev
-ENV GANTRY_ENV=development ADDR=0.0.0.0:8080 DATA_DIR=/data BLOOD_DB=/tmp/blood-store
-CMD ["bin/gantry", "watch", "--addr", "0.0.0.0:8080"]
+ENV GANTRY_ENV=development ADDR=0.0.0.0:8080 DATA_DIR=/data
+CMD ["gantry", "watch", "--addr", "0.0.0.0:8080"]
 
-FROM toolchain AS test
-ENV GANTRY_ENV=test BLOOD_DB=/tmp/blood-store
+FROM toolchain AS checked
 COPY . .
-CMD ["sh", "-c", "blood check && blood test"]
+RUN gantry check --strict
 
-FROM toolchain AS build
-ENV BLOOD_DB=/tmp/blood-store
-COPY . .
+FROM checked AS test
+ENV GANTRY_ENV=test
+CMD ["sh", "-c", "blood check && blood test src/ --all-reaching"]
+
+FROM checked AS build
 RUN blood build $name.main -o /out/app && mkdir -p /out/data
 
 FROM debian:trixie-slim AS production
@@ -297,7 +321,7 @@ x-houston:
   health: /up
   app_port: 8080
   commands:
-    test: sh -c "blood check && blood test"
+    test: sh -c "blood check && blood test src/ --all-reaching"
     console: { dev: bin/gantry db status, server: /app --db status }
 """
 }
@@ -338,6 +362,21 @@ pub fn generate_error_pages(root: str) -> Vec<str> needs { std.sys.Fs } fails { 
     written
 }
 
+pub fn workspace_template() -> str {
+    """
+Workspace {
+    members: [".", "vendor/gantry", "vendor/cli"]
+    toolchain: "$BLOOD_VERSION"
+    grants: [
+        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["sql.pg", "pg"], caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+}
+"""
+}
+
 pub fn is_valid_app_name(name: str) -> bool {
     if name.is_empty() || name.len() > 63u64 {
         return false
@@ -360,7 +399,6 @@ pub fn scaffold_app(
     name: str,
     base_dir: str,
     postgres: bool = false,
-    gantry_path: str = "../gantry",
 ) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
     if !is_valid_app_name(name) {
         fail std.sys.IoError { path: name.clone(), kind: std.sys.IoKind.Invalid }
@@ -380,8 +418,6 @@ pub fn scaffold_app(
     std.sys.Fs.make_dir_all(std.path.join(root, "migrations"))?
     std.sys.Fs.make_dir_all(std.path.join(root, "test"))?
     std.sys.Fs.make_dir_all(std.path.join(root, "assets/css"))?
-    std.sys.Fs.make_dir_all(std.path.join(root, "bin"))?
-    std.sys.Fs.make_dir_all(std.path.join(root, ".githooks"))?
 
     let pg_dep = if postgres {
         "        Dep { name: \"sql.pg\", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }\n"
@@ -393,7 +429,7 @@ Package {
     name: "$name"
     entry: "$name.main"
     deps: [
-        Dep { name: "gantry", source: .Path { path: "$gantry_path" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "gantry", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "html", source: .Blood }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
@@ -402,12 +438,11 @@ $pg_dep    ]
 }
 """
     std.sys.write_text(std.path.join(root, "package.blood"), manifest)?
-    std.sys.write_text(std.path.join(root, "bin/gantry"), binstub_script())?
-    std.sys.write_text(std.path.join(root, ".githooks/pre-push"), pre_push_hook())?
+    std.sys.write_text(std.path.join(root, "workspace.blood"), workspace_template())?
     std.sys.write_text(std.path.join(root, "Dockerfile"), dockerfile_template(name, postgres))?
     std.sys.write_text(std.path.join(root, "compose.yml"), compose_template(name, postgres))?
-    std.sys.write_text(std.path.join(root, ".gitignore"), ".env\n.gantry/\n*.sqlite3*\nbin/$name\n")?
-    std.sys.write_text(std.path.join(root, ".dockerignore"), ".git\n.env\n.gantry\n*.sqlite3*\n")?
+    std.sys.write_text(std.path.join(root, ".gitignore"), ".env\n.gantry/\n.blood/\n*.sqlite3*\n")?
+    std.sys.write_text(std.path.join(root, ".dockerignore"), ".git\n.env\n.gantry\n.blood\n*.sqlite3*\n")?
     std.sys.write_text(std.path.join(root, ".gantry-check.json"), "{\"exceptions\":[]}\n")?
 
     let secret = try {
@@ -653,22 +688,49 @@ pub fn main() -> u8 {
     let tests_src = """
 namespace $name
 
-test "home page renders and routes match features" {
+priv fn test_config() -> Config {
+    Config {
+        env: "test",
+        addr: "127.0.0.1:8080",
+        database_path: ":memory:",
+        secret_key: "0123456789abcdef0123456789abcdef",
+        site_url: "https://example.com",
+        dev_reload: false,
+        dev_warnings: false,
+    }
+}
+
+test "home page renders" {
     provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, std.sys.Stdio.Null, gantry.native.Live } {
-        let cfg = Config {
-            env: "test",
-            addr: "127.0.0.1:8080",
-            database_path: ":memory:",
-            secret_key: "0123456789abcdef0123456789abcdef",
-            site_url: "https://example.com",
-            dev_reload: false,
-            dev_warnings: false,
-        }
-        let app = build_app(cfg)
+        let app = build_app(test_config())
         let cache = gantry.web.PageCache.new()
         let resp = handle_request(app, gantry.web.test_request("GET", "/")?, "127.0.0.1", mut cache)
         assert resp.status == 200u16
         assert std.text.from_utf8_slice(resp.body.as_bytes())?.contains("Welcome to $name")
+    }
+}
+
+test "every page is in the feature list and opens for the right people" {
+    let yaml = ""
+    provide { std.sys.SystemFs } {
+        yaml = std.sys.Fs.read_text("test/features.yaml")?
+    }
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, std.sys.MemFs, std.sys.Stdio.Null, gantry.native.Live } {
+        let app = build_app(test_config())
+        let cache = gantry.web.PageCache.new()
+        let features = gantry.testkit.parse_features_yaml(yaml)?
+        let report = gantry.testkit.verify_features(app.router.routes(), features) { _role, path, inm =>
+            let headers: Vec<(str, str)> = []
+            if inm is .Some(etag) {
+                headers.push(("If-None-Match", etag.clone()))
+            }
+            try {
+                handle_request(app, gantry.web.test_request("GET", path, headers)?, "127.0.0.1", mut cache)
+            } catch {
+                rejected => http.Response.text(500u16, "$${rejected}")
+            }
+        }
+        assert report.passed
     }
 }
 """

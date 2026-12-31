@@ -289,6 +289,9 @@ pub fn verify_features(
         let errs: Vec<str> = []
         for v in f.visit {
             let roles: Vec<Role> = [Role.Public, Role.SignedIn]
+            if f.role is .Admin {
+                roles.push(Role.Admin)
+            }
             for r in roles {
                 let allowed = r.rank() >= f.role.rank()
                 let resp = visit_as(r, v.path, .None)

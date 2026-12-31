@@ -93,3 +93,17 @@ features:
         assert broken[0].target == "/missing" && broken[0].status == 404u16
     }
 }
+
+test "verify_features opens an admin page as an admin and refuses it to everybody else" {
+    let features = parse_features_yaml("features:\n  - name: office\n    routes: [GET /office]\n    role: admin\n    visit:\n      - path: /office\n        selector: h1\n")?
+    let rt = gantry.web.Router.new()
+    rt.get("/office", 1u32)
+    for (lets_in, passes) in [(Role.Admin, true), (Role.SignedIn, false), (Role.Public, false)] {
+        let report = verify_features(rt.routes(), features) { role, _path, _inm =>
+            if role.rank() >= lets_in.rank() { http.Response.text(200u16, "<h1>Office</h1>") } else { http.Response.status(403u16) }
+        }
+        assert report.passed == passes
+    }
+    let locked_out = verify_features(rt.routes(), features) { _role, _path, _inm => http.Response.status(403u16) }
+    assert !locked_out.passed
+}

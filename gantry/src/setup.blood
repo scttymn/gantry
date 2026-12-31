@@ -1,0 +1,222 @@
+namespace gantry.setup
+
+pub const RECORD: str = ".gantry-app.json"
+pub const CHECK_CONFIG: str = ".gantry-check.json"
+pub const PUSH_HOOK: str = ".githooks/pre-push"
+pub const BINSTUB: str = "bin/gantry"
+pub const FEATURES: str = "test/features.yaml"
+
+@derive(Eq, Show, std.Json)
+pub struct WrittenFile {
+    pub path: str
+    pub sha256: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Record {
+    pub app: str
+    pub commit: str
+    pub digest: str
+    pub files: Vec<WrittenFile> = []
+}
+
+@derive(Eq, Show)
+pub struct Problem {
+    pub file: str
+    pub message: str
+    pub guidance: str
+}
+
+@derive(Show)
+pub enum Error {
+    Io(std.sys.IoError)
+    BadRecord { path: str }
+}
+
+pub fn Record.written(r: Record, path: str) -> str {
+    for f in r.files {
+        if f.path == path {
+            return f.sha256.clone()
+        }
+    }
+    ""
+}
+
+pub fn parts() -> Vec<str> {
+    ["gantry", "cli"]
+}
+
+pub fn sha256_hex(bytes: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+pub fn has_vendored(top: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists(std.path.join(top, "vendor/gantry/package.blood"))?
+}
+
+pub fn app_top(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    for up in ["", "..", "../.."] {
+        let dir = if up.is_empty() { root.clone() } else { std.path.join(root, up) }
+        if std.sys.Fs.exists(std.path.join(dir, RECORD))? || has_vendored(dir)? {
+            return dir
+        }
+    }
+    root.clone()
+}
+
+pub fn load_record(top: str) -> Option<Record> needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(top, RECORD)
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return .None,
+        std.sys.IoError { kind, path: at } => fail Error.Io(std.sys.IoError { kind, path: at }),
+        Malformed { .. } => fail Error.BadRecord { path: path.clone() },
+    }
+    try {
+        .Some(std.json.decode<Record>(raw)?)
+    } catch {
+        std.json.Bad { .. } => fail Error.BadRecord { path: path.clone() },
+    }
+}
+
+pub fn files_under(base: str, rel: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for entry in std.sys.Fs.list(std.path.join(base, rel))? {
+        if entry.name.starts_with(".") {
+            continue
+        }
+        let child = "$rel/${entry.name}"
+        match entry.kind {
+            .Dir => {
+                for inner in files_under(base, child)? {
+                    out.push(inner.clone())
+                }
+            }
+            .File => out.push(child),
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn digest(base: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lines = std.bytes.Bytes.new()
+    for part in parts() {
+        if !std.sys.Fs.exists(std.path.join(base, part))? {
+            lines.push_str("missing $part\n")
+            continue
+        }
+        let files = files_under(base, part)?
+        files.sort()
+        for rel in files {
+            lines.push_str("${sha256_hex(std.sys.Fs.read(std.path.join(base, rel))?)}  $rel\n")
+        }
+    }
+    sha256_hex(lines.view_of())
+}
+
+pub fn runs_strict_while_building(dockerfile: str) -> bool {
+    for line in dockerfile.replace("\\\n", " ").lines() {
+        let t = line.trim()
+        if t.starts_with("RUN ") && t.contains("check --strict") {
+            return true
+        }
+    }
+    false
+}
+
+pub fn quoted_after(text: str, key: str) -> str {
+    let parts = text.split(key)
+    if parts.len() < 2 {
+        return ""
+    }
+    let quoted = parts[1].split("\"")
+    if quoted.len() < 3 || !quoted[0].trim().is_empty() {
+        return ""
+    }
+    quoted[1].clone()
+}
+
+priv fn text_or_empty(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? {
+        return ""
+    }
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        Malformed { .. } => fail std.sys.IoError { path: path.clone(), kind: std.sys.IoKind.Invalid },
+        io => fail io,
+    }
+}
+
+pub fn problems(top: str, tests_visit_features: bool) -> Vec<Problem> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<Problem> = []
+    if !has_vendored(top)? {
+        return out
+    }
+    let loaded = try {
+        load_record(top)?
+    } catch {
+        Error.Io(io) => fail io,
+        Error.BadRecord { .. } => {
+            out.push(Problem { file: RECORD, message: "the record of this app's Gantry can't be read", guidance: "run gantry upgrade" })
+            return out
+        }
+    }
+    let .Some(record) = loaded else {
+        out.push(Problem { file: RECORD, message: "this app has no record of which Gantry it uses", guidance: "run gantry upgrade" })
+        return out
+    }
+    if digest(std.path.join(top, "vendor"))? != record.digest {
+        out.push(Problem {
+            file: "vendor",
+            message: "vendor/gantry or vendor/cli isn't the Gantry this app recorded",
+            guidance: "change Gantry itself, then run bin/gantry upgrade; never edit the copy in vendor",
+        })
+    }
+    if !std.sys.Fs.exists(std.path.join(top, BINSTUB))? {
+        out.push(Problem { file: BINSTUB, message: "bin/gantry is missing", guidance: "run gantry upgrade" })
+    }
+    if !text_or_empty(std.path.join(top, PUSH_HOOK))?.contains("check --strict") {
+        out.push(Problem {
+            file: PUSH_HOOK,
+            message: "a push doesn't run the strict check",
+            guidance: "take Gantry's push guard with bin/gantry upgrade --replace $PUSH_HOOK, or run bin/gantry check --strict in your own",
+        })
+    }
+    let dockerfile = text_or_empty(std.path.join(top, "Dockerfile"))?
+    if !dockerfile.is_empty() {
+        if !runs_strict_while_building(dockerfile) {
+            out.push(Problem {
+                file: "Dockerfile",
+                message: "a deploy doesn't run the strict check",
+                guidance: "add RUN gantry check --strict to the stage that builds the app, so code that fails it never goes live",
+            })
+        }
+        let wanted = quoted_after(text_or_empty(std.path.join(top, "workspace.blood"))?, "toolchain:")
+        let used = quoted_after(dockerfile, "ver=")
+        if !wanted.is_empty() && !used.is_empty() && wanted != used {
+            out.push(Problem {
+                file: "Dockerfile",
+                message: "the Dockerfile installs Blood $used, but workspace.blood asks for $wanted",
+                guidance: "install the same Blood version in both",
+            })
+        }
+    }
+    let features = std.path.join(record.app, FEATURES)
+    if !std.sys.Fs.exists(std.path.join(top, features))? {
+        out.push(Problem {
+            file: features.clone(),
+            message: "there is no list of the app's pages and who may open them",
+            guidance: "run bin/gantry g features, then set the role of each",
+        })
+    } else if !tests_visit_features {
+        out.push(Problem {
+            file: features.clone(),
+            message: "no test visits the pages in this list",
+            guidance: "call gantry.testkit.verify_features in a test and assert that the report passed",
+        })
+    }
+    out
+}
