@@ -94,6 +94,11 @@
       "rule": "raw-html",
       "file": "gantry/src/pages.blood",
       "reason": "A made page is the site's own escaped output read back from its data folder, and a slot is a fixed comment that marks where a piece goes."
+    },
+    {
+      "file": "gantry/src/devcheck.blood",
+      "rule": "session-cookie",
+      "reason": "The rule names the calls it looks for"
     }
   ]
 }

@@ -165,6 +165,14 @@ pub fn default_rules() -> Vec<RuleInfo> {
             guidance: "cached route sets a cookie or flash message, which cached copies never send",
         },
         RuleInfo {
+            id: "session-cookie",
+            severity: "violation",
+            extensions: [".blood"],
+            no_exceptions: false,
+            purpose: "Keep the browser's sign-in as long as the server's, so nobody is signed out too soon",
+            guidance: "set the sign-in cookie with gantry.auth.remember_session, never with set_cookie and a length of your own",
+        },
+        RuleInfo {
             id: "cross-origin-bypass",
             severity: "violation",
             extensions: [".blood"],
@@ -533,12 +541,19 @@ priv fn line_reads_visitor_state(line: str) -> bool {
 
 priv fn line_sets_cookie_state(line: str) -> bool {
     line.contains(".set_cookie(")
+        || line.contains("auth.remember_session(")
         || line.contains(".set_signed_cookie(")
         || line.contains(".clear_cookie(")
         || line.contains(".set_flash(")
         || line.contains(".flash_redirect(")
         || line.contains(".take_flash(")
         || line.contains("\"Set-Cookie\"")
+}
+
+priv fn line_sets_session_cookie_by_hand(line: str) -> bool {
+    line.contains(".set_cookie(\"session\"")
+        || line.contains(".set_cookie(gantry.auth.SESSION_COOKIE")
+        || (line.contains(".set_cookie(") && line.contains("gantry.auth.DEFAULT_"))
 }
 
 priv fn check_blood_file(
@@ -607,6 +622,9 @@ priv fn check_blood_file(
             if line.contains(".open(\"$tag\"") {
                 push_finding(mut findings, exceptions, "dropped-tag", "violation", file, line_no, "html.Buffer.open leaves <$tag> out of the page", "use element_with for $tag")
             }
+        }
+        if line_sets_session_cookie_by_hand(line) {
+            push_finding(mut findings, exceptions, "session-cookie", "violation", file, line_no, "sign-in cookie set by hand", "use gantry.auth.remember_session")
         }
         if line.contains("raw_trusted(") {
             push_finding(mut findings, exceptions, "raw-html", "violation", file, line_no, "raw_trusted bypasses HTML escaping", "use html.Buffer element/text helpers or document an exception")

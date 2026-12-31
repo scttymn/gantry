@@ -1,5 +1,7 @@
 namespace gantry.auth
 
+pub const SESSION_COOKIE: str = "session"
+priv const LONGEST_COOKIE_SECS: i64 = 34_560_000
 pub const DEFAULT_IDLE_SECS: i64 = 2_592_000
 pub const DEFAULT_LIFETIME_SECS: i64 = 7_776_000
 pub const RESET_VALIDITY_SECS: i64 = 900
@@ -1085,6 +1087,11 @@ pub fn authenticate(
     }
     let user = User { id: uid, email_address: email, password_digest: pwd, verified_at: ver }
     .Some((user, Session { id: sid, user_id: uid, bound_to: stored_bound, created_at, last_seen_at: new_seen }))
+}
+
+pub fn remember_session(mut ctx: gantry.web.Context, raw_token: str, lifetime_secs: i64 = DEFAULT_LIFETIME_SECS) {
+    let lasts = if lifetime_secs > 0 { lifetime_secs } else { LONGEST_COOKIE_SECS }
+    ctx.set_cookie(SESSION_COOKIE, raw_token, .Some(lasts.to_u64()))
 }
 
 pub fn sign_out(raw_token: str) needs { sql.Db, gantry.native.Native } fails { Error } {
