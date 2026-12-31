@@ -279,7 +279,7 @@ pub fn run(
                     std.sys.Stdio.eprintln("gantry new: chmod 600 .env failed with status $env_rc")
                     return env_rc
                 }
-                let upgraded = run_upgrade(created, from_args)
+                let upgraded = run_upgrade(created, from_args, root)
                 if upgraded != 0u8 {
                     return upgraded
                 }

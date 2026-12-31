@@ -116,12 +116,83 @@ pub fn digest(base: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     sha256_hex(lines.view_of())
 }
 
-pub fn runs_strict_while_building(dockerfile: str) -> bool {
+priv struct Stage {
+    name: str
+    needs: Vec<str>
+    runs_strict: bool
+}
+
+priv fn without_comment(line: str) -> str {
+    let t = line.trim()
+    if t.starts_with("#") { "" } else { t.split(" #")[0].trim().clone() }
+}
+
+priv fn build_stages(dockerfile: str) -> Vec<Stage> {
+    let stages: Vec<Stage> = []
     for line in dockerfile.replace("\\\n", " ").lines() {
-        let t = line.trim()
-        if t.starts_with("RUN ") && t.contains("check --strict") {
-            return true
+        let words: Vec<str> = []
+        for w in without_comment(line).split(" ") {
+            if !w.is_empty() { words.push(w.clone()) }
         }
+        if words.len() < 2 {
+            continue
+        }
+        let order = std.text.ascii_lower_str(words[0])
+        if order == "from" {
+            let named = words.len() >= 4 && std.text.ascii_lower_str(words[words.len() - 2]) == "as"
+            let first: u64 = if words[1].starts_with("--") { 2u64 } else { 1u64 }
+            stages.push(Stage {
+                name: if named { words[words.len() - 1].clone() } else { "${stages.len()}" },
+                needs: [words[first].clone()],
+                runs_strict: false,
+            })
+            continue
+        }
+        if stages.is_empty() {
+            continue
+        }
+        let last = stages.len() - 1
+        if order == "copy" {
+            for w in words {
+                if w.starts_with("--from=") {
+                    stages[last].needs.push(w[7..w.len()].clone())
+                }
+            }
+        }
+        if order == "run" && without_comment(line).contains("check --strict") {
+            stages[last].runs_strict = true
+        }
+    }
+    stages
+}
+
+pub fn runs_strict_while_building(dockerfile: str) -> bool {
+    let stages = build_stages(dockerfile)
+    if stages.is_empty() {
+        return false
+    }
+    let wanted: Vec<str> = [stages[stages.len() - 1].name.clone()]
+    let at: u64 = 0u64
+    while at < wanted.len() {
+        for s in stages {
+            if s.name != wanted[at] {
+                continue
+            }
+            if s.runs_strict {
+                return true
+            }
+            for n in s.needs {
+                if !wanted.contains(n) { wanted.push(n.clone()) }
+            }
+        }
+        at += 1
+    }
+    false
+}
+
+priv fn hook_runs_strict(hook: str) -> bool {
+    for line in hook.lines() {
+        if without_comment(line).contains("check --strict") { return true }
     }
     false
 }
@@ -152,7 +223,8 @@ priv fn text_or_empty(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoE
 
 pub fn problems(top: str, tests_visit_features: bool) -> Vec<Problem> needs { std.sys.Fs } fails { std.sys.IoError } {
     let out: Vec<Problem> = []
-    if !has_vendored(top)? {
+    let vendored = has_vendored(top)?
+    if !vendored && !std.sys.Fs.exists(std.path.join(top, RECORD))? {
         return out
     }
     let loaded = try {
@@ -178,7 +250,7 @@ pub fn problems(top: str, tests_visit_features: bool) -> Vec<Problem> needs { st
     if !std.sys.Fs.exists(std.path.join(top, BINSTUB))? {
         out.push(Problem { file: BINSTUB, message: "bin/gantry is missing", guidance: "run gantry upgrade" })
     }
-    if !text_or_empty(std.path.join(top, PUSH_HOOK))?.contains("check --strict") {
+    if !hook_runs_strict(text_or_empty(std.path.join(top, PUSH_HOOK))?) {
         out.push(Problem {
             file: PUSH_HOOK,
             message: "a push doesn't run the strict check",
@@ -195,7 +267,7 @@ pub fn problems(top: str, tests_visit_features: bool) -> Vec<Problem> needs { st
             })
         }
         let wanted = quoted_after(text_or_empty(std.path.join(top, "workspace.blood"))?, "toolchain:")
-        let used = quoted_after(dockerfile, "ver=")
+        let used = quoted_after(dockerfile, " ver=")
         if !wanted.is_empty() && !used.is_empty() && wanted != used {
             out.push(Problem {
                 file: "Dockerfile",

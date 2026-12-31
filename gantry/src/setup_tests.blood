@@ -1,5 +1,19 @@
 namespace gantry.setup
 
+priv const GOOD_DOCKERFILE: str = """
+FROM debian AS tools
+RUN set -eu; \\
+    driver="x"; ver="0.0.26"; \\
+    fetch
+FROM tools AS checked
+RUN cd web && \\
+    gantry check --strict
+FROM checked AS build
+RUN build
+FROM debian:slim
+COPY --from=build /out/app /app
+"""
+
 priv fn write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let folder = try { std.path.parent(path)? } catch { std.NotFound { .. } => "/" }
     std.sys.Fs.make_dir_all(folder)?
@@ -17,7 +31,7 @@ priv fn complete_app(top: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     write("$top/workspace.blood", "Workspace {\n    toolchain: \"0.0.26\"\n}\n")?
     write("$top/bin/gantry", "#!/bin/sh\n")?
     write("$top/.githooks/pre-push", "bin/gantry check --strict\n")?
-    write("$top/Dockerfile", "RUN ver=\"0.0.26\"; \\\n    fetch\nRUN cd web && \\\n    gantry check --strict\n")?
+    write("$top/Dockerfile", GOOD_DOCKERFILE)?
     write("$top/web/test/features.yaml", "features:\n")?
     write("$top/web/src/main_tests.blood", "namespace shop\n\ntest \"pages\" {\n    assert gantry.testkit.verify_features(routes, features) { r, p, i => page(r, p, i) }.passed\n}\n")?
     keep_record(top, digest("$top/vendor")?)?
@@ -54,8 +68,11 @@ test "code that doesn't carry its own Gantry is left alone" {
 
 test "strict names each missing piece and takes no exception for it" {
     for (file, broken, reported) in [
-        ("Dockerfile", "RUN ver=\"0.0.26\"\nCMD gantry check --strict\n", "Dockerfile"),
-        ("Dockerfile", "RUN ver=\"0.0.25\"\nRUN gantry check --strict\n", "Dockerfile"),
+        ("Dockerfile", GOOD_DOCKERFILE.replace("RUN cd web", "CMD cd web"), "Dockerfile"),
+        ("Dockerfile", GOOD_DOCKERFILE.replace("RUN cd web", "# RUN cd web"), "Dockerfile"),
+        ("Dockerfile", GOOD_DOCKERFILE.replace("FROM checked AS build", "FROM tools AS build"), "Dockerfile"),
+        ("Dockerfile", GOOD_DOCKERFILE.replace("0.0.26", "0.0.25"), "Dockerfile"),
+        (".githooks/pre-push", "# bin/gantry check --strict\n", ".githooks/pre-push"),
         (".githooks/pre-push", "bin/gantry test\n", ".githooks/pre-push"),
         ("web/src/main_tests.blood", "namespace shop\n", "web/test/features.yaml"),
         (".gantry-app.json", "{", ".gantry-app.json"),
@@ -74,6 +91,7 @@ test "strict names each missing piece and takes no exception for it" {
         (".githooks/pre-push", ".githooks/pre-push"),
         ("web/test/features.yaml", "web/test/features.yaml"),
         ("vendor/cli/package.blood", "vendor"),
+        ("vendor/gantry/package.blood", "vendor"),
     ] {
         provide { std.sys.MemFs } {
             complete_app("/shop")?
