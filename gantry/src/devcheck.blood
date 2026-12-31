@@ -220,6 +220,14 @@ pub fn default_rules() -> Vec<RuleInfo> {
             purpose: "Keep SQL placeholders and bound parameter counts matching so queries never fail at runtime with usage errors",
             guidance: "pass exactly as many sql.Val elements as the SQL query has parameters (reused $1 counts as 1 parameter, and numbered placeholders $1..$$N must not skip numbers)",
         },
+        RuleInfo {
+            id: "gantry-setup",
+            severity: "violation",
+            extensions: [],
+            no_exceptions: true,
+            purpose: "Keep an app that carries its own copy of Gantry complete: an unedited copy, a push and a deploy that run this check, and a tested list of its pages",
+            guidance: "run bin/gantry upgrade, then fix what it lists",
+        },
     ]
 }
 
@@ -249,7 +257,7 @@ priv fn load_exceptions(root: str) -> Vec<ExceptionEntry> needs { std.sys.Fs } {
 }
 
 priv fn is_excepted(exceptions: [ExceptionEntry], file: str, rule_id: str) -> bool {
-    if rule_id == "comments" || rule_id == "ignored-error" || rule_id == "sql-params" || rule_id == "dropped-tag" {
+    if rule_id == "comments" || rule_id == "ignored-error" || rule_id == "sql-params" || rule_id == "dropped-tag" || rule_id == "gantry-setup" {
         return false
     }
     for e in exceptions {
@@ -687,6 +695,7 @@ priv fn check_dir_inner(
 
     let findings: Vec<Finding> = []
     let scanned: u64 = 0u64
+    let visits_features = false
     for rel in files {
         let is_js = rel.ends_with(".js")
         let is_sql = rel.ends_with(".sql")
@@ -698,6 +707,9 @@ priv fn check_dir_inner(
         if is_blood {
             if blood_texts.lookup(rel) is .Some(text) {
                 scanned += 1
+                if rel.ends_with("_tests.blood") && text.contains("verify_features(") {
+                    visits_features = true
+                }
                 check_blood_file(rel, text, catalog, cached_ids, exceptions, mut findings)
             }
             continue
@@ -724,6 +736,7 @@ priv fn check_dir_inner(
         }
     }
 
+    check_setup(root, visits_features, mut findings)
     let violations: u64 = 0u64
     let advice: u64 = 0u64
     for f in findings {
@@ -743,13 +756,37 @@ priv fn check_dir_inner(
     (rep, move blood_files, move exceptions)
 }
 
+priv fn top_or_root(root: str) -> str needs { std.sys.Fs } {
+    try {
+        gantry.setup.app_top(root)?
+    } catch {
+        std.sys.IoError { .. } => root.clone(),
+    }
+}
+
+priv fn check_setup(root: str, visited: bool, mut findings: Vec<Finding>) needs { std.sys.Fs } {
+    let found: Vec<gantry.setup.Problem> = try {
+        gantry.setup.problems(root, visited)?
+    } catch {
+        std.sys.IoError { path, kind } => [gantry.setup.Problem {
+            file: path.clone(),
+            message: "could not be read ($kind)",
+            guidance: "make the file readable and run the check again",
+        }],
+    }
+    for p in found {
+        push_finding(mut findings, [], "gantry-setup", "violation", p.file, 1u64, p.message, p.guidance)
+    }
+}
+
 pub fn check_dir(root: str) -> Report needs { std.sys.Fs } {
     let cat = FnCatalog.new()
-    let (rep, _, _) = check_dir_inner(root, mut cat)
+    let (rep, _, _) = check_dir_inner(top_or_root(root), mut cat)
     rep
 }
 
-pub fn check_project(root: str) -> Report needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+pub fn check_project(start: str) -> Report needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let root = top_or_root(start)
     let cat = load_compiler_catalog(root)
     let (rep, blood_files, exceptions) = check_dir_inner(root, mut cat)
     merge_blood_lint_findings(root, blood_files, exceptions, mut rep.findings)

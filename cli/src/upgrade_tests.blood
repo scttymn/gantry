@@ -1,0 +1,185 @@
+namespace gantry_cli
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = try { std.path.parent(path)? } catch { std.NotFound { .. } => "/" }
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.write_text(path, text)?
+}
+
+priv fn newer_gantry() needs { std.sys.Fs } fails { std.sys.IoError } {
+    put("/new/gantry/package.blood", "Package { name: \"gantry\" }\n")?
+    put("/new/gantry/src/web.blood", "namespace gantry.web\n")?
+    put("/new/cli/package.blood", "Package { name: \"gantry_cli\" }\n")?
+}
+
+priv fn older_app() needs { std.sys.Fs } fails { std.sys.IoError } {
+    put("/shop/workspace.blood", "Workspace {\n    members: [\"rules\", \"web\", \"vendor/gantry\"]\n    toolchain: \"0.0.20\"\n    grants: []\n}\n")?
+    put("/shop/rules/package.blood", "Package { name: \"rules\" }\n")?
+    put("/shop/web/package.blood", "Package {\n    name: \"shop\"\n    entry: \"shop.main\"\n    deps: [ Dep { name: \"gantry\" } ]\n}\n")?
+    put("/shop/vendor/gantry/package.blood", "old\n")?
+    put("/shop/vendor/gantry/src/gone.blood", "namespace gantry.gone\n")?
+    put("/shop/bin/gantry", "#!/bin/sh\nmine\n")?
+    put("/shop/.gitignore", "dist/\n.gantry")?
+    put("/shop/web/.gantry-check.json", "{\"exceptions\":[{\"file\":\"assets/a.js\",\"rule\":\"js-timer\",\"reason\":\"clock\"}]}")?
+}
+
+priv fn options(replace: Vec<str> = []) -> UpgradeOptions {
+    UpgradeOptions { apply: "/new", commit: "1234567890", replace: replace.clone() }
+}
+
+priv fn applied(replace: Vec<str> = []) -> Applied needs { std.sys.Fs } fails { UpgradeError } {
+    let done = apply_gantry("/shop", options(replace))?
+    save_record("/shop", done.record)?
+    done
+}
+
+test "upgrade brings an older app everything a new one has and leaves its own files" {
+    provide { std.sys.MemFs } {
+        newer_gantry()?
+        older_app()?
+        assert is_behind("/shop", "/new")?
+        let first = applied()?
+        assert first.record.app == "web"
+        assert gantry.setup.digest("/shop/vendor")? == gantry.setup.digest("/new")?
+        assert !std.sys.Fs.exists("/shop/vendor/gantry/src/gone.blood")?
+        let workspace = std.sys.Fs.read_text("/shop/workspace.blood")?
+        assert workspace.contains("members: [\"rules\", \"web\", \"vendor/gantry\", \"vendor/cli\"]")
+        assert workspace.contains("toolchain: \"$BLOOD_VERSION\"")
+        assert std.sys.Fs.read_text("/shop/.githooks/pre-push")? == pre_push_hook()
+        assert std.sys.Fs.read_text("/shop/.gitignore")? == "dist/\n.gantry\n.env\n.blood/\n"
+        assert !std.sys.Fs.exists("/shop/web/.gantry-check.json")?
+        assert std.sys.Fs.read_text("/shop/.gantry-check.json")?.contains("web/assets/a.js")
+        assert parse_package_meta("/shop") == .Some(AppMeta { name: "shop", entry: "shop.main" })
+        assert first.differs.len() == 1u64 && first.differs[0].0 == "bin/gantry"
+        assert std.sys.Fs.read_text("/shop/bin/gantry")? == "#!/bin/sh\nmine\n"
+        assert !is_behind("/shop", "/new")?
+
+        let record = std.sys.Fs.read_text("/shop/.gantry-app.json")?
+        let second = applied()?
+        assert second.notes == ["bin/gantry: kept yours"]
+        assert second.differs.is_empty()
+        assert std.sys.Fs.read_text("/shop/.gantry-app.json")? == record
+
+        let third = applied(["bin/gantry"])?
+        assert third.notes[0] == "bin/gantry: replaced"
+        assert std.sys.Fs.read_text("/shop/bin/gantry")? == binstub_script()
+        assert applied()?.notes.is_empty()
+
+        put("/new/gantry/src/web.blood", "namespace gantry.web\n\npub fn more() {}\n")?
+        assert is_behind("/shop", "/new")?
+    }
+}
+
+test "a file is replaced only when it is Gantry's own or asked for, and a kept one is shown once per change" {
+    for (exists, now, recorded, wanted, replace, step) in [
+        (false, "", "", "new", false, FileStep.Write),
+        (true, "new", "", "new", false, FileStep.Current),
+        (true, "old", "old", "new", false, FileStep.Write),
+        (true, "mine", "old", "new", false, FileStep.Differs),
+        (true, "mine", "", "new", false, FileStep.Differs),
+        (true, "mine", "own:new", "new", false, FileStep.Kept),
+        (true, "mine", "own:old", "new", false, FileStep.Differs),
+        (true, "mine", "own:new", "new", true, FileStep.Write),
+    ] {
+        assert file_step(exists, now, recorded, wanted, replace) == step
+    }
+}
+
+test "upgrade refuses what it can't do safely, before it writes anything" {
+    for (path, text, opts) in [
+        ("/shop/workspace.blood", "Workspace {}\n", options()),
+        ("/shop/.gantry-app.json", "{", options()),
+        ("/shop/rules/package.blood", "Package { deps: [ Dep { name: \"gantry\" } ] }\n", options()),
+        ("/shop/README.md", "shop\n", options(["Dockerfile"])),
+    ] {
+        provide { std.sys.MemFs } {
+            newer_gantry()?
+            older_app()?
+            put(path, text)?
+            let refused = try {
+                let _ = apply_gantry("/shop", opts)?
+                false
+            } catch {
+                UpgradeError.Failed { .. } => true,
+                other => fail other,
+            }
+            assert refused
+            assert std.sys.Fs.read_text("/shop/vendor/gantry/package.blood")? == "old\n"
+        }
+    }
+}
+
+test "upgrade options" {
+    let opts = parse_upgrade_options(["--check", "--ref", "x", "--from", "/repo", "--replace", "a", "--replace", "b"])?
+    assert opts.check && opts.reference == "x" && opts.repo == "/repo" && opts.replace == ["a", "b"]
+    assert parse_upgrade_options([])? == UpgradeOptions {}
+    for bad in ["--ref", "nonsense"] {
+        let refused = try {
+            let _ = parse_upgrade_options([bad.clone()])?
+            false
+        } catch {
+            UpgradeError.Failed { .. } => true,
+            other => fail other,
+        }
+        assert refused
+    }
+}
+
+test "a new app compiles, passes its own tests and passes strict" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("gantry-new-app-test")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let app = scaffold_app("shop", std.r#test.TempDir.path(dir))?
+        let here = std.sys.Fs.resolve(".")?
+        let made = apply_gantry(app, UpgradeOptions { apply: here, commit: "test" })?
+        assert made.differs.is_empty()
+        save_record(app, made.record)?
+        std.sys.Fs.write(std.path.join(app, "package.lock"), std.sys.Fs.read("package.lock")?)?
+        assert run_inherited("env", ["-u", "BLOOD_DB", "blood", "check"], app) == 0u8
+        assert run_inherited("env", ["-u", "BLOOD_DB", "blood", "test", "src/", "--all-reaching"], app) == 0u8
+        assert !gantry.devcheck.check_dir(app).strict_failed()
+    }
+}
+
+test "an upgrade that stops halfway still counts as behind, shows its differences again and can be run again" {
+    provide { std.sys.MemFs } {
+        newer_gantry()?
+        older_app()?
+        assert has_own_vendor("/shop", "/new")?
+        let stopped = apply_gantry("/shop", options())?
+        assert stopped.differs.len() == 1u64
+        assert is_behind("/shop", "/new")?
+        assert !has_own_vendor("/shop", "/new")?
+        assert applied()?.differs.len() == 1u64
+        assert !is_behind("/shop", "/new")?
+        put("/shop/vendor/cli/src/mine.blood", "namespace gantry_cli\n")?
+        assert has_own_vendor("/shop", "/new")?
+        std.sys.Fs.remove("/shop/vendor/gantry/package.blood")?
+        assert has_own_vendor("/shop", "/new")?
+    }
+}
+
+test "the app's folder is understood however it is written, and its exceptions survive" {
+    for (written, folder) in [("./", "."), (".", "."), ("web/", "web"), ("./web", "web"), ("sites//shop", "sites/shop")] {
+        assert tidy_folder(written) == folder
+    }
+    provide { std.sys.MemFs } {
+        newer_gantry()?
+        older_app()?
+        put("/shop/.gantry-check.json", "{\"exceptions\":[{\"file\":\"top.js\",\"rule\":\"js-timer\",\"reason\":\"clock\"}]}")?
+        let _ = apply_gantry("/shop", UpgradeOptions { apply: "/new", app: "./" })?
+        assert std.sys.Fs.read_text("/shop/.gantry-check.json")?.contains("top.js")
+        let _ = apply_gantry("/shop", UpgradeOptions { apply: "/new", app: "./web/" })?
+        let all = std.sys.Fs.read_text("/shop/.gantry-check.json")?
+        assert all.contains("\"top.js\"") && all.contains("\"web/assets/a.js\"")
+    }
+}
+
+test "a folder given with --from is looked up from where the command was typed" {
+    provide { std.sys.MemFs } {
+        newer_gantry()?
+        assert repo_from("/shop", "/new")? == "/new"
+        assert repo_from("/", "new")? == "/new"
+        assert repo_from("/shop", GANTRY_REPO)? == GANTRY_REPO
+    }
+}

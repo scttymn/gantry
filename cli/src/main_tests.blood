@@ -15,11 +15,10 @@ test "cli scaffold_app writes complete houston + blood gantry app layout in memf
         let root = scaffold_app("shop", "/apps", true)?
         assert root == "/apps/shop"
         assert std.sys.Fs.exists("/apps/shop/package.blood")?
-        assert std.sys.Fs.exists("/apps/shop/bin/gantry")?
+        assert std.sys.Fs.read_text("/apps/shop/workspace.blood")?.contains("vendor/cli")
         assert std.sys.Fs.exists("/apps/shop/Dockerfile")?
         assert std.sys.Fs.exists("/apps/shop/compose.yml")?
         assert std.sys.Fs.exists("/apps/shop/.env")?
-        assert std.sys.Fs.exists("/apps/shop/.githooks/pre-push")?
         assert std.sys.Fs.exists("/apps/shop/src/config.blood")?
         assert std.sys.Fs.exists("/apps/shop/src/main.blood")?
         assert std.sys.Fs.exists("/apps/shop/test/features.yaml")?
@@ -41,12 +40,12 @@ test "cli scaffold_app writes complete houston + blood gantry app layout in memf
         assert main_txt.contains("gantry.web.serve_until")
         assert !main_txt.contains("\"127.0.0.1\"")
 
-        let binstub = std.sys.Fs.read_text("/apps/shop/bin/gantry")?
+        let binstub = binstub_script()
         assert binstub.contains("SHA256SUMS")
         assert binstub.contains("must use https://")
 
         let df = std.sys.Fs.read_text("/apps/shop/Dockerfile")?
-        assert df.contains("bin/gantry") && df.contains("watch")
+        assert gantry.setup.runs_strict_while_building(df) && df.contains("watch")
         assert !df.contains("SHA256SUMS")
         assert df.contains("want=$BLOOD_SHA256_X86_64 ;;") && df.contains("want=$BLOOD_SHA256_ARM64 ;;")
         assert df.contains("echo \"$$want  $$tmp/$$archive\" | sha256sum -c -")
@@ -119,6 +118,14 @@ test "cli generators write migrations, resources, auth, storage, api-tokens, fea
         std.sys.write_text("/proj/src/extra.blood", "namespace x\n")?
         let fp2 = tree_fingerprint("/proj")
         assert fp1 != fp2
+    }
+}
+
+test "the example apps start gantry the way a new app does" {
+    provide { std.sys.SystemFs } {
+        for app in ["blog", "valleybuiltcrossfit"] {
+            assert std.sys.Fs.read_text("examples/$app/bin/gantry")? == binstub_script()
+        }
     }
 }
 

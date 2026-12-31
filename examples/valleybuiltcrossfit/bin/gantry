@@ -50,18 +50,33 @@ sums_entry() {
   '
 }
 
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+if [ -e .git ] && [ -d .githooks ] && command -v git >/dev/null 2>&1 && ! git config --local core.hooksPath >/dev/null 2>&1; then
+  git config --local core.hooksPath .githooks || die "could not switch on the push guard"
+fi
+
+wanted=""
+if [ -f .gantry-app.json ]; then
+  wanted=$(sed -n 's/.*"digest": *"\([0-9a-f]\{12\}\)[0-9a-f]*".*/\1/p' .gantry-app.json | head -n 1)
+fi
+
 if [ -n "${GANTRY_BIN:-}" ]; then
   [ -x "$GANTRY_BIN" ] || die "GANTRY_BIN ($GANTRY_BIN) isn't executable"
-elif [ -x "$cache/gantry" ]; then
-  GANTRY_BIN="$cache/gantry"
+elif [ -n "$wanted" ] && [ -d vendor/cli ]; then
+  GANTRY_BIN="$cache/gantry-$wanted"
+  if [ ! -x "$GANTRY_BIN" ]; then
+    command -v blood >/dev/null 2>&1 || die "Blood isn't installed, so this app's gantry can't be built"
+    mkdir -p "$cache"
+    printf '%s\n' "bin/gantry: building this app's gantry..." >&2
+    blood build gantry_cli.main -o "$cache/.gantry.$$" >&2 || die "could not build gantry from vendor/cli"
+    mv -f "$cache/.gantry.$$" "$GANTRY_BIN"
+  fi
 elif [ -x "$root/../../bin/gantry" ]; then
   GANTRY_BIN="$root/../../bin/gantry"
-elif [ -x "$root/../bin/gantry" ]; then
-  GANTRY_BIN="$root/../bin/gantry"
 elif command -v gantry >/dev/null 2>&1; then
   GANTRY_BIN=$(command -v gantry)
 else
-  die "no gantry binary found (build it with: blood build gantry_cli.main -o bin/gantry)"
+  die "no gantry found; run gantry upgrade in this app to give it its own"
 fi
 
 if named=$("$GANTRY_BIN" houston-release 2>/dev/null) && printf '%s\n' "$named" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then

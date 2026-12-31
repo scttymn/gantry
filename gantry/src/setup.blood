@@ -1,0 +1,312 @@
+namespace gantry.setup
+
+pub const RECORD: str = ".gantry-app.json"
+pub const CHECK_CONFIG: str = ".gantry-check.json"
+pub const PUSH_HOOK: str = ".githooks/pre-push"
+pub const BINSTUB: str = "bin/gantry"
+pub const FEATURES: str = "test/features.yaml"
+
+@derive(Eq, Show, std.Json)
+pub struct WrittenFile {
+    pub path: str
+    pub sha256: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Record {
+    pub app: str
+    pub commit: str
+    pub digest: str
+    pub files: Vec<WrittenFile> = []
+}
+
+@derive(Eq, Show)
+pub struct Problem {
+    pub file: str
+    pub message: str
+    pub guidance: str
+}
+
+@derive(Show)
+pub enum Error {
+    Io(std.sys.IoError)
+    BadRecord { path: str }
+}
+
+pub fn Record.written(r: Record, path: str) -> str {
+    for f in r.files {
+        if f.path == path {
+            return f.sha256.clone()
+        }
+    }
+    ""
+}
+
+pub fn parts() -> Vec<str> {
+    ["gantry", "cli"]
+}
+
+pub fn sha256_hex(bytes: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+pub fn has_vendored(top: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists(std.path.join(top, "vendor/gantry/package.blood"))?
+}
+
+pub fn app_top(root: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    for up in ["", "..", "../.."] {
+        let dir = if up.is_empty() { root.clone() } else { std.path.join(root, up) }
+        if std.sys.Fs.exists(std.path.join(dir, RECORD))? || has_vendored(dir)? {
+            return dir
+        }
+    }
+    root.clone()
+}
+
+pub fn load_record(top: str) -> Option<Record> needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(top, RECORD)
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return .None,
+        std.sys.IoError { kind, path: at } => fail Error.Io(std.sys.IoError { kind, path: at }),
+        Malformed { .. } => fail Error.BadRecord { path: path.clone() },
+    }
+    try {
+        .Some(std.json.decode<Record>(raw)?)
+    } catch {
+        std.json.Bad { .. } => fail Error.BadRecord { path: path.clone() },
+    }
+}
+
+pub fn files_under(base: str, rel: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for entry in std.sys.Fs.list(std.path.join(base, rel))? {
+        if entry.name.starts_with(".") {
+            continue
+        }
+        let child = "$rel/${entry.name}"
+        match entry.kind {
+            .Dir => {
+                for inner in files_under(base, child)? {
+                    out.push(inner.clone())
+                }
+            }
+            .File => out.push(child),
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn digest(base: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lines = std.bytes.Bytes.new()
+    for part in parts() {
+        if !std.sys.Fs.exists(std.path.join(base, part))? {
+            lines.push_str("missing $part\n")
+            continue
+        }
+        let files = files_under(base, part)?
+        files.sort()
+        for rel in files {
+            lines.push_str("${sha256_hex(std.sys.Fs.read(std.path.join(base, rel))?)}  $rel\n")
+        }
+    }
+    sha256_hex(lines.view_of())
+}
+
+priv struct Stage {
+    name: str
+    needs: Vec<str>
+    runs_strict: bool
+}
+
+priv fn without_comment(line: str) -> str {
+    let t = line.replace("\t", " ").trim().clone()
+    let quote = 0u8
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if quote != 0u8 {
+            if c == quote { quote = 0u8 }
+        } else if c == '"' || c == '\'' {
+            quote = c
+        } else if c == '#' && (i == 0u64 || t.byte(i - 1) == ' ') {
+            return t[0..i].trim().clone()
+        }
+    }
+    t
+}
+
+priv fn code_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let code = without_comment(line)
+        if !code.is_empty() { out.push(code) }
+    }
+    out
+}
+
+priv fn build_stages(dockerfile: str) -> Vec<Stage> {
+    let stages: Vec<Stage> = []
+    let steps = std.text.join(code_lines(dockerfile), "\n").replace("\\\n", " ")
+    for step in steps.lines() {
+        let words: Vec<str> = []
+        for w in step.split(" ") {
+            if !w.is_empty() { words.push(w.clone()) }
+        }
+        if words.len() < 2 {
+            continue
+        }
+        let order = std.text.ascii_lower_str(words[0])
+        if order == "from" {
+            let named = words.len() >= 4 && std.text.ascii_lower_str(words[words.len() - 2]) == "as"
+            let first: u64 = if words[1].starts_with("--") { 2u64 } else { 1u64 }
+            stages.push(Stage {
+                name: if named { std.text.ascii_lower_str(words[words.len() - 1]) } else { "" },
+                needs: [std.text.ascii_lower_str(words[first])],
+                runs_strict: false,
+            })
+            continue
+        }
+        if stages.is_empty() {
+            continue
+        }
+        let last = stages.len() - 1
+        if order == "copy" {
+            for w in words {
+                if w.starts_with("--from=") {
+                    stages[last].needs.push(std.text.ascii_lower_str(w[7..w.len()].clone()))
+                }
+            }
+        }
+        if order == "run" && step.contains("check --strict") {
+            stages[last].runs_strict = true
+        }
+    }
+    stages
+}
+
+pub fn runs_strict_while_building(dockerfile: str) -> bool {
+    let stages = build_stages(dockerfile)
+    if stages.is_empty() {
+        return false
+    }
+    let wanted: Vec<u64> = [stages.len() - 1]
+    let at: u64 = 0u64
+    while at < wanted.len() {
+        let stage = wanted[at]
+        if stages[stage].runs_strict {
+            return true
+        }
+        for i in 0..stage {
+            let is_needed = stages[stage].needs.contains("$i") || (!stages[i].name.is_empty() && stages[stage].needs.contains(stages[i].name))
+            if is_needed && !wanted.contains(i) { wanted.push(i) }
+        }
+        at += 1
+    }
+    false
+}
+
+priv fn hook_runs_strict(hook: str) -> bool {
+    for line in code_lines(hook) {
+        if line.contains("check --strict") { return true }
+    }
+    false
+}
+
+pub fn quoted_after(text: str, key: str) -> str {
+    let parts = text.split(key)
+    if parts.len() < 2 {
+        return ""
+    }
+    let quoted = parts[1].split("\"")
+    if quoted.len() < 3 || !quoted[0].trim().is_empty() {
+        return ""
+    }
+    quoted[1].clone()
+}
+
+priv fn text_or_empty(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? {
+        return ""
+    }
+    try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        Malformed { .. } => fail std.sys.IoError { path: path.clone(), kind: std.sys.IoKind.Invalid },
+        io => fail io,
+    }
+}
+
+pub fn problems(top: str, tests_visit_features: bool) -> Vec<Problem> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<Problem> = []
+    let vendored = has_vendored(top)?
+    if !vendored && !std.sys.Fs.exists(std.path.join(top, RECORD))? {
+        return out
+    }
+    let loaded = try {
+        load_record(top)?
+    } catch {
+        Error.Io(io) => fail io,
+        Error.BadRecord { .. } => {
+            out.push(Problem { file: RECORD, message: "the record of this app's Gantry can't be read", guidance: "run gantry upgrade" })
+            return out
+        }
+    }
+    let .Some(record) = loaded else {
+        out.push(Problem { file: RECORD, message: "this app has no record of which Gantry it uses", guidance: "run gantry upgrade" })
+        return out
+    }
+    if digest(std.path.join(top, "vendor"))? != record.digest {
+        out.push(Problem {
+            file: "vendor",
+            message: "vendor/gantry or vendor/cli isn't the Gantry this app recorded",
+            guidance: "change Gantry itself, then run bin/gantry upgrade; never edit the copy in vendor",
+        })
+    }
+    if !std.sys.Fs.exists(std.path.join(top, BINSTUB))? {
+        out.push(Problem { file: BINSTUB, message: "bin/gantry is missing", guidance: "run gantry upgrade" })
+    }
+    if !hook_runs_strict(text_or_empty(std.path.join(top, PUSH_HOOK))?) {
+        out.push(Problem {
+            file: PUSH_HOOK,
+            message: "a push doesn't run the strict check",
+            guidance: "take Gantry's push guard with bin/gantry upgrade --replace $PUSH_HOOK, or run bin/gantry check --strict in your own",
+        })
+    }
+    let dockerfile = text_or_empty(std.path.join(top, "Dockerfile"))?
+    if !dockerfile.is_empty() {
+        if !runs_strict_while_building(dockerfile) {
+            out.push(Problem {
+                file: "Dockerfile",
+                message: "a deploy doesn't run the strict check",
+                guidance: "add RUN gantry check --strict to the stage that builds the app, so code that fails it never goes live",
+            })
+        }
+        let wanted = quoted_after(text_or_empty(std.path.join(top, "workspace.blood"))?, "toolchain:")
+        let used = quoted_after(" ${std.text.join(code_lines(dockerfile), " ").replace(";", " ")}", " ver=")
+        if !wanted.is_empty() && !used.is_empty() && wanted != used {
+            out.push(Problem {
+                file: "Dockerfile",
+                message: "the Dockerfile installs Blood $used, but workspace.blood asks for $wanted",
+                guidance: "install the same Blood version in both",
+            })
+        }
+    }
+    let features = std.path.join(record.app, FEATURES)
+    if !std.sys.Fs.exists(std.path.join(top, features))? {
+        out.push(Problem {
+            file: features.clone(),
+            message: "there is no list of the app's pages and who may open them",
+            guidance: "run bin/gantry g features, then set the role of each",
+        })
+    } else if !tests_visit_features {
+        out.push(Problem {
+            file: features.clone(),
+            message: "no test visits the pages in this list",
+            guidance: "call gantry.testkit.verify_features in a test and assert that the report passed",
+        })
+    }
+    out
+}

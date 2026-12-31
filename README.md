@@ -38,11 +38,25 @@ A full experimental port of [Gantry](../gantry) to [Blood](https://blood-lang.or
   - `gantry.images` — Pure-Blood responsive image pipeline (`pkg/image`: probe, `max_pixels`, never-enlarge resize, WebP/JPEG/PNG encode, inline placeholders, variant cache, `<picture>` tags)
   - `gantry.storage` — Active Storage (`active_storage_blobs` / `active_storage_attachments`, Rails disk layout, `attach`/`store`/`find`/`detach`/`purge`, WebP variant serving, safe `Content-Disposition: attachment` downloads)
   - `gantry.ws` — Room-based WebSocket hub (IP/room limits, single-compile RFC 6455 broadcast via `http.ws_encode_frame`, `drop_oldest`, `broadcast_latest` coalescing)
-  - `gantry.devcheck` — Gantry Strict static analyzer (16 rules, `.gantry-check.json` exceptions, `comments` non-exempt rule, JSON/text reporting, collapsed bottom dev browser panel)
+  - `gantry.devcheck` — Gantry Strict static analyzer (`gantry check --rules` lists the rules, `.gantry-check.json` exceptions, `comments` non-exempt rule, JSON/text reporting, collapsed bottom dev browser panel)
   - `gantry.testkit` — Migration up/down/up testing, YAML `test/features.yaml` verification (route coverage, roles, selectors, ETag/304 cache headers), HTML link crawler
+  - `gantry.setup` — What an app that carries its own copy of Gantry must have, behind the strict rule `gantry-setup`
   - `gantry.verify_spec` — Exhaustive `pkg/verify` model-checking proofs & mutation tests (`MutStaleFence`, `MutNoVersionCheck`)
-- `cli/` — Full `gantry` CLI (`new`, `dev`, `watch`, `check`, `test`, `routes`, `verify`, `db`, `g migration|resource|auth|api-tokens|storage|error-pages|features`, `hooks install`, `secret`, `key`, `console|exec|status|deploy`)
+- `cli/` — Full `gantry` CLI (`new`, `dev`, `watch`, `check`, `test`, `routes`, `verify`, `db`, `g migration|resource|auth|api-tokens|storage|error-pages|features`, `upgrade`, `hooks install`, `secret`, `key`, `console|exec|status|deploy`)
 - `examples/blog/` — Complete Houston-ready & locally runnable blog app (`bin/gantry`, `Dockerfile`, `compose.yml`, `test/features.yaml`, `.gantry-check.json`, full E2E + feature verification tests)
+
+## Apps and upgrades
+
+An app carries its own copy of Gantry in `vendor/gantry` and `vendor/cli`, and its `bin/gantry` is built from that copy. `gantry new NAME` makes such an app. `bin/gantry upgrade`, run in an app of any age:
+
+1. fetches the newest Gantry and copies it into `vendor`
+2. adds what a new app gets and this one lacks, such as `bin/gantry` and the push guard in `.githooks/pre-push`, and switches the guard on
+3. replaces those files only while they are still as Gantry wrote them; it shows how your own version differs and keeps it, unless you say `--replace FILE`
+4. runs `check --strict` and lists what is left to fix in the app
+
+`.gantry-app.json` records which Gantry the app has. The strict rule `gantry-setup` fails when the copy in `vendor` was edited, when a push or a deploy doesn't run the strict check, or when no test visits the pages in `test/features.yaml`. The push guard also runs `bin/gantry upgrade --check`, which fails while a newer Gantry is out.
+
+`--ref REF` takes another branch or tag, `--from REPO` another repository or a folder on this computer.
 
 ## Commands
 

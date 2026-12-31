@@ -20,6 +20,8 @@ Usage:
   gantry g storage                                     Generate Active Storage migration
   gantry g error-pages                                 Generate 400/404/422/500 HTML pages
   gantry g features                                    Add unmapped routes to test/features.yaml
+  gantry upgrade [--check] [--ref REF] [--from REPO]   Bring this app to the newest Gantry and list what is left to fix
+                 [--app DIR] [--replace FILE]
   gantry hooks install                                 Install git pre-push hook (check --strict + test)
   gantry secret                                        Generate a 32-byte hex SECRET_KEY
   gantry key                                           Generate a 32-byte base64 ENCRYPTION_KEYS entry
@@ -180,7 +182,7 @@ priv fn run_generate(root: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.S
                 }
             }
             try {
-                let msg = generate_features_from_routes(root, routes)?
+                let msg = generate_features_from_routes(app_folder(root), routes)?
                 write_out_status("$msg\n")
             } catch {
                 std.sys.IoError { .. } => 1u8,
@@ -235,6 +237,7 @@ pub fn run(
             }
         }
         "check" => run_check(root, rest),
+        "upgrade" => run_upgrade(root, rest, root),
         "g" | "generate" => run_generate(root, rest),
         "new" => {
             if rest.is_empty() {
@@ -244,6 +247,7 @@ pub fn run(
             let name = ""
             let dir = root.clone()
             let postgres = false
+            let from_args: Vec<str> = []
             let i: u64 = 0u64
             while i < rest.len() {
                 let a = rest[i]
@@ -253,6 +257,10 @@ pub fn run(
                 } else if a == "--dir" && i + 1 < rest.len() {
                     i += 1
                     dir = rest[i].clone()
+                } else if (a == "--from" || a == "--ref") && i + 1 < rest.len() {
+                    i += 1
+                    from_args.push(a.clone())
+                    from_args.push(rest[i].clone())
                 } else if name.is_empty() {
                     name = a.clone()
                 } else {
@@ -266,15 +274,14 @@ pub fn run(
             }
             try {
                 let created = scaffold_app(name, dir, postgres)?
-                let chmod_rc = run_inherited("chmod", ["+x", std.path.join(created, "bin/gantry"), std.path.join(created, ".githooks/pre-push")])
-                if chmod_rc != 0u8 {
-                    std.sys.Stdio.eprintln("gantry new: chmod +x failed with status $chmod_rc")
-                    return chmod_rc
-                }
                 let env_rc = run_inherited("chmod", ["600", std.path.join(created, ".env")])
                 if env_rc != 0u8 {
                     std.sys.Stdio.eprintln("gantry new: chmod 600 .env failed with status $env_rc")
                     return env_rc
+                }
+                let upgraded = run_upgrade(created, from_args, root)
+                if upgraded != 0u8 {
+                    return upgraded
                 }
                 write_out_status("created $name in $created\n")
             } catch {

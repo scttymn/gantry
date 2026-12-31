@@ -1,0 +1,131 @@
+namespace gantry.setup
+
+priv const GOOD_DOCKERFILE: str = """
+FROM debian AS tools
+RUN set -eu; \\
+    driver="x"; ver="0.0.26"; \\
+    fetch
+FROM tools AS checked
+RUN cd web && \\
+    gantry check --strict
+FROM checked AS build
+RUN build
+FROM debian:slim
+COPY --from=build /out/app /app
+"""
+
+priv fn write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = try { std.path.parent(path)? } catch { std.NotFound { .. } => "/" }
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.write_text(path, text)?
+}
+
+priv fn keep_record(top: str, digest_of_copy: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write(std.path.join(top, RECORD), std.json.encode<Record>(Record { app: "web", commit: "abc", digest: digest_of_copy.clone() }))?
+}
+
+priv fn complete_app(top: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write("$top/vendor/gantry/package.blood", "Package { name: \"gantry\" }\n")?
+    write("$top/vendor/gantry/src/web.blood", "namespace gantry.web\n")?
+    write("$top/vendor/cli/package.blood", "Package { name: \"gantry_cli\" }\n")?
+    write("$top/workspace.blood", "Workspace {\n    toolchain: \"0.0.26\"\n}\n")?
+    write("$top/bin/gantry", "#!/bin/sh\n")?
+    write("$top/.githooks/pre-push", "bin/gantry check --strict\n")?
+    write("$top/Dockerfile", GOOD_DOCKERFILE)?
+    write("$top/web/test/features.yaml", "features:\n")?
+    write("$top/web/src/main_tests.blood", "namespace shop\n\ntest \"pages\" {\n    assert gantry.testkit.verify_features(routes, features) { r, p, i => page(r, p, i) }.passed\n}\n")?
+    keep_record(top, digest("$top/vendor")?)?
+}
+
+priv fn setup_files(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for f in gantry.devcheck.check_dir(root).findings {
+        if f.rule == "gantry-setup" {
+            assert f.severity == "violation"
+            out.push(f.file.clone())
+        }
+    }
+    out
+}
+
+test "a complete app has nothing to set up, from its top or from the app's own folder" {
+    provide { std.sys.MemFs } {
+        complete_app("/shop")?
+        assert setup_files("/shop").is_empty()
+        assert app_top("/shop/web")? == "/shop/web/.."
+        write("/shop/vendor/gantry/src/web.blood", "namespace gantry.web\n\npub fn mine() {}\n")?
+        assert setup_files("/shop") == ["vendor"]
+        assert setup_files("/shop/web") == ["vendor"]
+    }
+}
+
+test "code that doesn't carry its own Gantry is left alone" {
+    provide { std.sys.MemFs } {
+        write("/lib/src/a.blood", "namespace lib\n")?
+        assert setup_files("/lib").is_empty()
+    }
+}
+
+test "strict names each missing piece and takes no exception for it" {
+    for (file, broken, reported) in [
+        ("Dockerfile", GOOD_DOCKERFILE.replace("RUN cd web", "CMD cd web"), "Dockerfile"),
+        ("Dockerfile", GOOD_DOCKERFILE.replace("RUN cd web", "# RUN cd web"), "Dockerfile"),
+        ("Dockerfile", GOOD_DOCKERFILE.replace("FROM checked AS build", "FROM tools AS build"), "Dockerfile"),
+        ("Dockerfile", GOOD_DOCKERFILE.replace("0.0.26", "0.0.25"), "Dockerfile"),
+        ("Dockerfile", GOOD_DOCKERFILE.replace("; ver=\"0.0.26\"", ";ver=\"0.0.25\""), "Dockerfile"),
+        (".githooks/pre-push", "# bin/gantry check --strict\n", ".githooks/pre-push"),
+        (".githooks/pre-push", "true\t# bin/gantry check --strict\n", ".githooks/pre-push"),
+        (".githooks/pre-push", "bin/gantry test\n", ".githooks/pre-push"),
+        ("web/src/main_tests.blood", "namespace shop\n", "web/test/features.yaml"),
+        (".gantry-app.json", "{", ".gantry-app.json"),
+        ("vendor/cli/src/extra.blood", "namespace gantry_cli\n", "vendor"),
+    ] {
+        provide { std.sys.MemFs } {
+            complete_app("/shop")?
+            write("/shop/.gantry-check.json", "{\"exceptions\":[{\"file\":\"$reported\",\"rule\":\"gantry-setup\",\"reason\":\"no\"}]}")?
+            write("/shop/$file", broken)?
+            assert setup_files("/shop") == [reported.clone()]
+        }
+    }
+    for (file, reported) in [
+        (".gantry-app.json", ".gantry-app.json"),
+        ("bin/gantry", "bin/gantry"),
+        (".githooks/pre-push", ".githooks/pre-push"),
+        ("web/test/features.yaml", "web/test/features.yaml"),
+        ("vendor/cli/package.blood", "vendor"),
+        ("vendor/gantry/package.blood", "vendor"),
+    ] {
+        provide { std.sys.MemFs } {
+            complete_app("/shop")?
+            std.sys.Fs.remove("/shop/$file")?
+            assert setup_files("/shop") == [reported.clone()]
+        }
+    }
+}
+
+test "the digest follows names and contents, and skips hidden files" {
+    provide { std.sys.MemFs } {
+        complete_app("/a")?
+        complete_app("/b")?
+        let same = digest("/a/vendor")?
+        assert digest("/b/vendor")? == same
+        write("/b/vendor/gantry/.DS_Store", "x")?
+        assert digest("/b/vendor")? == same
+        std.sys.Fs.rename("/b/vendor/gantry/src/web.blood", "/b/vendor/gantry/src/wob.blood")?
+        assert digest("/b/vendor")? != same
+    }
+}
+
+test "the strict check is found however a Dockerfile is written" {
+    for text in [
+        GOOD_DOCKERFILE,
+        "FROM debian AS build\nRUN cd web && \\\n    # look first\n    gantry check --strict\nFROM debian\nCOPY --from=0 /app /app\n",
+        "FROM debian AS Checked\nRUN echo \"step #1\" && gantry check --strict\nFROM checked\n",
+        "FROM\tdebian\nRUN\tgantry check --strict\n",
+    ] {
+        assert runs_strict_while_building(text)
+    }
+    for text in ["", "FROM debian AS a\nRUN gantry check --strict\nFROM debian\n", "FROM debian\nRUN true\t# gantry check --strict\n"] {
+        assert !runs_strict_while_building(text)
+    }
+}
