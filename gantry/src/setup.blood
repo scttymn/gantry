@@ -123,15 +123,36 @@ priv struct Stage {
 }
 
 priv fn without_comment(line: str) -> str {
-    let t = line.trim()
-    if t.starts_with("#") { "" } else { t.split(" #")[0].trim().clone() }
+    let t = line.replace("\t", " ").trim().clone()
+    let quote = 0u8
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if quote != 0u8 {
+            if c == quote { quote = 0u8 }
+        } else if c == '"' || c == '\'' {
+            quote = c
+        } else if c == '#' && (i == 0u64 || t.byte(i - 1) == ' ') {
+            return t[0..i].trim().clone()
+        }
+    }
+    t
+}
+
+priv fn code_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let code = without_comment(line)
+        if !code.is_empty() { out.push(code) }
+    }
+    out
 }
 
 priv fn build_stages(dockerfile: str) -> Vec<Stage> {
     let stages: Vec<Stage> = []
-    for line in dockerfile.replace("\\\n", " ").lines() {
+    let steps = std.text.join(code_lines(dockerfile), "\n").replace("\\\n", " ")
+    for step in steps.lines() {
         let words: Vec<str> = []
-        for w in without_comment(line).split(" ") {
+        for w in step.split(" ") {
             if !w.is_empty() { words.push(w.clone()) }
         }
         if words.len() < 2 {
@@ -142,8 +163,8 @@ priv fn build_stages(dockerfile: str) -> Vec<Stage> {
             let named = words.len() >= 4 && std.text.ascii_lower_str(words[words.len() - 2]) == "as"
             let first: u64 = if words[1].starts_with("--") { 2u64 } else { 1u64 }
             stages.push(Stage {
-                name: if named { words[words.len() - 1].clone() } else { "${stages.len()}" },
-                needs: [words[first].clone()],
+                name: if named { std.text.ascii_lower_str(words[words.len() - 1]) } else { "" },
+                needs: [std.text.ascii_lower_str(words[first])],
                 runs_strict: false,
             })
             continue
@@ -155,11 +176,11 @@ priv fn build_stages(dockerfile: str) -> Vec<Stage> {
         if order == "copy" {
             for w in words {
                 if w.starts_with("--from=") {
-                    stages[last].needs.push(w[7..w.len()].clone())
+                    stages[last].needs.push(std.text.ascii_lower_str(w[7..w.len()].clone()))
                 }
             }
         }
-        if order == "run" && without_comment(line).contains("check --strict") {
+        if order == "run" && step.contains("check --strict") {
             stages[last].runs_strict = true
         }
     }
@@ -171,19 +192,16 @@ pub fn runs_strict_while_building(dockerfile: str) -> bool {
     if stages.is_empty() {
         return false
     }
-    let wanted: Vec<str> = [stages[stages.len() - 1].name.clone()]
+    let wanted: Vec<u64> = [stages.len() - 1]
     let at: u64 = 0u64
     while at < wanted.len() {
-        for s in stages {
-            if s.name != wanted[at] {
-                continue
-            }
-            if s.runs_strict {
-                return true
-            }
-            for n in s.needs {
-                if !wanted.contains(n) { wanted.push(n.clone()) }
-            }
+        let stage = wanted[at]
+        if stages[stage].runs_strict {
+            return true
+        }
+        for i in 0..stage {
+            let is_needed = stages[stage].needs.contains("$i") || (!stages[i].name.is_empty() && stages[stage].needs.contains(stages[i].name))
+            if is_needed && !wanted.contains(i) { wanted.push(i) }
         }
         at += 1
     }
@@ -191,8 +209,8 @@ pub fn runs_strict_while_building(dockerfile: str) -> bool {
 }
 
 priv fn hook_runs_strict(hook: str) -> bool {
-    for line in hook.lines() {
-        if without_comment(line).contains("check --strict") { return true }
+    for line in code_lines(hook) {
+        if line.contains("check --strict") { return true }
     }
     false
 }
@@ -267,7 +285,7 @@ pub fn problems(top: str, tests_visit_features: bool) -> Vec<Problem> needs { st
             })
         }
         let wanted = quoted_after(text_or_empty(std.path.join(top, "workspace.blood"))?, "toolchain:")
-        let used = quoted_after(dockerfile, " ver=")
+        let used = quoted_after(" ${std.text.join(code_lines(dockerfile), " ").replace(";", " ")}", " ver=")
         if !wanted.is_empty() && !used.is_empty() && wanted != used {
             out.push(Problem {
                 file: "Dockerfile",

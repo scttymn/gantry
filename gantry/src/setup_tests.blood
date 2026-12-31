@@ -72,7 +72,9 @@ test "strict names each missing piece and takes no exception for it" {
         ("Dockerfile", GOOD_DOCKERFILE.replace("RUN cd web", "# RUN cd web"), "Dockerfile"),
         ("Dockerfile", GOOD_DOCKERFILE.replace("FROM checked AS build", "FROM tools AS build"), "Dockerfile"),
         ("Dockerfile", GOOD_DOCKERFILE.replace("0.0.26", "0.0.25"), "Dockerfile"),
+        ("Dockerfile", GOOD_DOCKERFILE.replace("; ver=\"0.0.26\"", ";ver=\"0.0.25\""), "Dockerfile"),
         (".githooks/pre-push", "# bin/gantry check --strict\n", ".githooks/pre-push"),
+        (".githooks/pre-push", "true\t# bin/gantry check --strict\n", ".githooks/pre-push"),
         (".githooks/pre-push", "bin/gantry test\n", ".githooks/pre-push"),
         ("web/src/main_tests.blood", "namespace shop\n", "web/test/features.yaml"),
         (".gantry-app.json", "{", ".gantry-app.json"),
@@ -111,5 +113,19 @@ test "the digest follows names and contents, and skips hidden files" {
         assert digest("/b/vendor")? == same
         std.sys.Fs.rename("/b/vendor/gantry/src/web.blood", "/b/vendor/gantry/src/wob.blood")?
         assert digest("/b/vendor")? != same
+    }
+}
+
+test "the strict check is found however a Dockerfile is written" {
+    for text in [
+        GOOD_DOCKERFILE,
+        "FROM debian AS build\nRUN cd web && \\\n    # look first\n    gantry check --strict\nFROM debian\nCOPY --from=0 /app /app\n",
+        "FROM debian AS Checked\nRUN echo \"step #1\" && gantry check --strict\nFROM checked\n",
+        "FROM\tdebian\nRUN\tgantry check --strict\n",
+    ] {
+        assert runs_strict_while_building(text)
+    }
+    for text in ["", "FROM debian AS a\nRUN gantry check --strict\nFROM debian\n", "FROM debian\nRUN true\t# gantry check --strict\n"] {
+        assert !runs_strict_while_building(text)
     }
 }

@@ -237,7 +237,7 @@ pub fn run(
             }
         }
         "check" => run_check(root, rest),
-        "upgrade" => run_upgrade(root, rest),
+        "upgrade" => run_upgrade(root, rest, root),
         "g" | "generate" => run_generate(root, rest),
         "new" => {
             if rest.is_empty() {

@@ -444,7 +444,14 @@ pub fn has_own_vendor(top: str, newest: str) -> bool needs { std.sys.Fs } fails 
 }
 
 priv fn refuse_unsaved_vendor(top: str, newest: str) needs { std.sys.Fs, std.sys.Process } fails { UpgradeError } {
-    if has_own_vendor(top, newest)? && !git(["status", "--porcelain", "--ignored", "--", "vendor"], top)?.is_empty() {
+    if !has_own_vendor(top, newest)? {
+        return
+    }
+    let in_git = git(["rev-parse", "--git-dir"], top) catch {
+        UpgradeError.Failed { why } => fail UpgradeError.Failed { why: "vendor isn't the Gantry this app recorded, and without git the upgrade can't tell if you changed it; put the app in git first ($why)" },
+        up => fail up,
+    }
+    if !in_git.is_empty() && !git(["status", "--porcelain", "--ignored", "--", "vendor/gantry", "vendor/cli"], top)?.is_empty() {
         fail UpgradeError.Failed { why: "vendor has changes that aren't committed; commit or undo them first, so the upgrade can't lose them" }
     }
 }
