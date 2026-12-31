@@ -165,6 +165,14 @@ pub fn default_rules() -> Vec<RuleInfo> {
             guidance: "cached route sets a cookie or flash message, which cached copies never send",
         },
         RuleInfo {
+            id: "session-cookie",
+            severity: "violation",
+            extensions: [".blood"],
+            no_exceptions: false,
+            purpose: "Keep the browser's sign-in as long as the server's, so nobody is signed out too soon",
+            guidance: "set the sign-in cookie with gantry.auth.remember_session, never with set_cookie and a length of your own",
+        },
+        RuleInfo {
             id: "cross-origin-bypass",
             severity: "violation",
             extensions: [".blood"],
@@ -533,12 +541,17 @@ priv fn line_reads_visitor_state(line: str) -> bool {
 
 priv fn line_sets_cookie_state(line: str) -> bool {
     line.contains(".set_cookie(")
+        || line.contains("auth.remember_session(")
         || line.contains(".set_signed_cookie(")
         || line.contains(".clear_cookie(")
         || line.contains(".set_flash(")
         || line.contains(".flash_redirect(")
         || line.contains(".take_flash(")
         || line.contains("\"Set-Cookie\"")
+}
+
+priv fn is_test_file(file: str) -> bool {
+    file.ends_with("_tests.blood") || file.ends_with("_spec.blood")
 }
 
 priv fn check_blood_file(
@@ -549,7 +562,7 @@ priv fn check_blood_file(
     exceptions: [ExceptionEntry],
     mut findings: Vec<Finding>,
 ) {
-    let is_test = file.ends_with("_tests.blood") || file.ends_with("_spec.blood")
+    let is_test = is_test_file(file)
     let is_config_or_main = file.ends_with("config.blood") || file.ends_with("main.blood")
     let is_layout = file.contains("layout") || file.contains("shared")
     check_blood_errors(file, text, catalog, exceptions, mut findings)

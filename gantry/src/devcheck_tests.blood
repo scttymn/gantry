@@ -53,6 +53,57 @@ test "devcheck passes clean app and lists rule catalog" {
     }
 }
 
+test "devcheck wants the sign-in cookie set by Gantry, also on cached routes" {
+    provide { std.sys.MemFs } {
+        for (setter, is_by_hand) in [
+            ("ctx.set_cookie(\"session\", token, .Some(60u64))", true),
+            ("ctx.set_cookie(gantry.auth.SESSION_COOKIE, token)", true),
+            ("ctx.set_cookie(SESSION_COOKIE, token, .Some(gantry.auth.DEFAULT_IDLE_SECS.to_u64()))", true),
+            ("ctx.set_signed_cookie(signer, \"session\", token)", true),
+            ("ctx.set_cookie(\n        gantry.auth.SESSION_COOKIE,\n        token,\n    )", true),
+            ("gantry.auth.remember_session(mut ctx, token, gantry.auth.DEFAULT_IDLE_SECS)", true),
+            ("gantry.auth.remember_session(\n        mut ctx,\n        token,\n        gantry.auth.DEFAULT_IDLE_SECS,\n    )", true),
+            ("ctx.set_cookie(\"prefs\", prefs, .Some(gantry.auth.DEFAULT_LIFETIME_SECS.to_u64()))", false),
+            ("ctx.set_cookie(\n        \"prefs\",\n        \"session\",\n    )", false),
+            ("gantry.auth.remember_session(mut ctx, token)", false),
+            ("ctx.set_cookie(\"theme\", \"dark\")", false),
+            ("ctx.set_cookie(OWN_NAME, token)", true),
+            ("ctx.set_cookie(OTHER_NAME, token)", false),
+            ("ctx.set_signed_cookie(\n        make_signer(\n            secret,\n        ),\n        \"session\",\n        token,\n    )", true),
+            ("gantry.auth.remember_session(mut ctx,\n        token,\n        gantry.auth.DEFAULT_IDLE_SECS)", true),
+            ("if idle >= gantry.auth.DEFAULT_IDLE_SECS { gantry.auth.remember_session(mut ctx, token) }", false),
+            ("gantry.auth.remember_session(\n        mut ctx,\n        token)\n    other(\n        gantry.auth.DEFAULT_IDLE_SECS,\n    )", false),
+            ("ctx.set_cookie(\n        \"prefs\",\n        prefs)\n    ctx.set_cookie(\"session\", token)", true),
+        ] {
+            std.sys.Fs.make_dir_all("/app/src")?
+            std.sys.write_text("/app/src/main.blood", "namespace app\n\npriv const OWN_NAME: str = \"session\"\npriv const OTHER_NAME: str = \"theme\"\n\npub fn sign_in(mut ctx: gantry.web.Context, token: str) {\n    $setter\n}\n")?
+            let report = check_dir("/app")
+            assert report.format_text().contains("session-cookie") == is_by_hand
+            assert report.strict_failed() == is_by_hand
+        }
+        std.sys.write_text("/app/src/main.blood", """
+namespace app
+
+pub const ROUTE_HOME: u32 = 1u32
+
+pub fn build(mut rt: gantry.web.Router) {
+    rt.cached_get("/", ROUTE_HOME)
+}
+
+pub fn dispatch(id: u32, mut ctx: gantry.web.Context) -> http.Response {
+    match id {
+        ROUTE_HOME => {
+            gantry.auth.remember_session(mut ctx, "token")
+            ctx.text(200u16, "hi")
+        }
+        _ => ctx.text(404u16, "no"),
+    }
+}
+""")?
+        assert check_dir("/app").format_text().contains("cache-set-cookie")
+    }
+}
+
 test "devcheck enforces development-guard, cached-scope, and cache-set-cookie" {
     provide { std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/badcache/src")?

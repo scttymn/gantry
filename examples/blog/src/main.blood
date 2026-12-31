@@ -209,7 +209,7 @@ priv fn find_post(id: i64) -> Post needs { sql.Db, std.sys.Stdio } fails { gantr
 }
 
 priv fn current_user(ctx: gantry.web.Context) -> Option<gantry.auth.User> needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native } fails { gantry.web.Error } {
-    let .Some(raw_tok) = ctx.cookie("session") else { return .None }
+    let .Some(raw_tok) = ctx.cookie(gantry.auth.SESSION_COOKIE) else { return .None }
     let pair = try {
         gantry.auth.authenticate(raw_tok)?
     } catch {
@@ -413,7 +413,7 @@ priv fn dispatch_route(
                     fail gantry.web.Error.Internal { message: "session failed" }
                 }
             }
-            ctx.set_cookie("session", tok, .Some(gantry.auth.DEFAULT_IDLE_SECS.to_u64()))
+            gantry.auth.remember_session(mut ctx, tok)
             ctx.flash_redirect(app.signer, "/posts", "notice", "Welcome, ${user.email_address}!")
         }
         ROUTE_LOGIN => {
@@ -428,18 +428,18 @@ priv fn dispatch_route(
                     fail gantry.web.Error.Internal { message: "login failed" }
                 }
             }
-            ctx.set_cookie("session", signed.token, .Some(gantry.auth.DEFAULT_IDLE_SECS.to_u64()))
+            gantry.auth.remember_session(mut ctx, signed.token)
             ctx.flash_redirect(app.signer, "/posts", "notice", "Signed in.")
         }
         ROUTE_LOGOUT => {
-            if ctx.cookie("session") is .Some(tok) {
+            if ctx.cookie(gantry.auth.SESSION_COOKIE) is .Some(tok) {
                 try {
                     gantry.auth.sign_out(tok)?
                 } catch {
                     err => std.sys.Stdio.eprintln("blog.logout: failed to revoke session in db: $err")
                 }
             }
-            ctx.clear_cookie("session")
+            ctx.clear_cookie(gantry.auth.SESSION_COOKIE)
             ctx.redirect("/")
         }
         ROUTE_ASSET => {

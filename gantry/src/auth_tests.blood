@@ -63,6 +63,36 @@ test "password auth, hashed sessions, idle expiry, binding, and reset tokens" {
     }
 }
 
+test "a session in daily use lasts 90 days, and the browser keeps it as long" {
+    provide { std.sys.Clock.Test, std.sys.SystemStdio, gantry.native.Live, sql.sqlite.Memory } {
+        let _ = gantry.db.migrate(migrations(), "gantry_auth_migrations")?
+        let user = create_user("daily@example.com", "first-password-12345", "first-password-12345", HashConfig.fast_test())?
+        let (_, token) = create_session(user.id)?
+        for _ in 0..90 {
+            std.sys.Clock.Test.advance(std.time.seconds(DAILY_WINDOW_SECS))
+            assert authenticate(token)?.is_some()
+        }
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert authenticate(token)?.is_none()
+        assert gantry.db.query_rows("SELECT id FROM sessions", [])?.items.is_empty()
+
+        let rt = gantry.web.Router.new()
+        rt.post("/login", 1u32)
+        for (lifetime, seconds) in [(DEFAULT_LIFETIME_SECS, "7776000"), (3_600i64, "3600"), (0i64, "34560000")] {
+            let cache = gantry.web.PageCache.new()
+            let req = gantry.web.test_request("POST", "/login", [("Host", "example.com"), ("Origin", "https://example.com"), ("X-Forwarded-Proto", "https")])?
+            let resp = rt.dispatch(move req, "10.0.0.5", .None, mut cache) { _id, mut ctx =>
+                if lifetime == DEFAULT_LIFETIME_SECS { remember_session(mut ctx, token) } else { remember_session(mut ctx, token, lifetime) }
+                .Ok(ctx.text(200u16, "in"))
+            }
+            let cookie = resp.header("Set-Cookie") ?? ""
+            assert cookie.starts_with("$SESSION_COOKIE=$token;")
+            assert "$cookie;".contains("; Max-Age=$seconds;") && "$cookie;".contains("; Path=/;")
+            assert cookie.contains("HttpOnly") && cookie.contains("Secure") && cookie.contains("SameSite=Lax")
+        }
+    }
+}
+
 test "auth_identities separates emails/passwords from users and enforces email verification" {
     provide { std.sys.Clock.Test, std.sys.SystemStdio, gantry.native.Live, sql.sqlite.Memory } {
         let _ = gantry.db.migrate(migrations(), "gantry_auth_migrations")?

@@ -295,7 +295,7 @@ priv fn build_router(cfg: Config, panel_html: str) -> gantry.web.Router needs { 
 }
 
 priv fn current_admin(ctx: gantry.web.Context) -> Option<gantry.auth.User> needs { sql.Db, std.sys.Clock, std.sys.Stdio, gantry.native.Native } fails { gantry.auth.Error } {
-    let .Some(raw_tok) = ctx.cookie("session") else { return .None }
+    let .Some(raw_tok) = ctx.cookie(gantry.auth.SESSION_COOKIE) else { return .None }
     let pair = try {
         gantry.auth.authenticate(raw_tok)?
     } catch {
@@ -314,7 +314,7 @@ priv fn current_admin(ctx: gantry.web.Context) -> Option<gantry.auth.User> needs
 priv const UPLOAD_PASS: str = "upload_pass"
 
 priv fn give_upload_pass(signer: gantry.sign.Signer, mut ctx: gantry.web.Context) needs { gantry.native.Native } {
-    let token = ctx.cookie("session") ?? ""
+    let token = ctx.cookie(gantry.auth.SESSION_COOKIE) ?? ""
     if holds_upload_pass(signer, ctx.req.header("Cookie") ?? "", token) { return }
     set_upload_pass(signer, mut ctx, token)
 }
@@ -570,14 +570,14 @@ priv fn dispatch_route(
             }
         }
         R_LOGOUT => {
-            if ctx.cookie("session") is .Some(tok) {
+            if ctx.cookie(gantry.auth.SESSION_COOKIE) is .Some(tok) {
                 try {
                     gantry.auth.sign_out(tok)?
                 } catch {
                     auth_err => std.sys.Stdio.eprintln("vbc: sign_out failed while clearing session cookie: $auth_err"),
                 }
             }
-            ctx.clear_cookie("session")
+            ctx.clear_cookie(gantry.auth.SESSION_COOKIE)
             ctx.clear_cookie(UPLOAD_PASS)
             ctx.redirect_see_other("/login")
         }
@@ -655,7 +655,7 @@ priv fn dispatch_route(
 }
 
 priv fn set_session_cookie(signer: gantry.sign.Signer, mut ctx: gantry.web.Context, token: str) needs { gantry.native.Native } {
-    ctx.set_cookie("session", token, .Some(gantry.auth.DEFAULT_LIFETIME_SECS.to_u64()))
+    gantry.auth.remember_session(mut ctx, token)
     set_upload_pass(signer, mut ctx, token)
 }
 
