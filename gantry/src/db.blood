@@ -138,8 +138,9 @@ priv fn skip_quoted_or_comment(s: str, at: u64) -> u64 {
     let c = s.byte(at)
     let next = if at + 1 < s.len() { s.byte(at + 1) } else { 0 }
     let i = at + 1
-    if c == '\'' || c == '"' || c == '`' {
-        while i < s.len() && s.byte(i) != c { i += 1 }
+    if c == '\'' || c == '"' || c == '`' || c == '[' {
+        let end = if c == '[' { ']' } else { c }
+        while i < s.len() && s.byte(i) != end { i += 1 }
         return i + 1
     }
     if c == '-' && next == '-' {
@@ -188,7 +189,7 @@ priv fn is_numbered_in_order(s: str) -> bool {
     let highest: u64 = 0
     let from: u64 = 0
     while next_placeholder(s, from) is .Some(p) {
-        if p.number > highest + 1 { return false }
+        if p.number > highest + 1 || s.byte(p.at + 1) == '0' { return false }
         if p.number > highest { highest = p.number }
         from = p.at + 1
     }
