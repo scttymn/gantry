@@ -1,0 +1,87 @@
+namespace gantry.db
+
+priv fn words(statement: str, values: [str]) -> str needs { sql.Db } fails { Error } {
+    let params: Vec<sql.Val> = []
+    for v in values { params.push(sql.Val.Text(v.clone())) }
+    let out = ""
+    for v in query_rows(statement, params)?.items[0].vals { out = "$out${val_str(v)} " }
+    out.trim()
+}
+
+test "a numbered placeholder gets the value with its number, whatever the order" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let values = ["one", "two", "three", "four"]
+        assert words("SELECT $1, $2, $3, $4", values)? == "one two three four"
+        assert words("SELECT $1, $4, $1, $2, $3", values)? == "one four one two three"
+        assert words("SELECT $4, $3, $2, $1", values)? == "four three two one"
+        assert words("SELECT $1, $2, $1, $3, $4, $2", values)? == "one two one three four two"
+        assert words("SELECT ?1, ?4, ?2, ?3", values)? == "one four two three"
+        assert words("SELECT ?, ?, ?, ?", values)? == "one two three four"
+    }
+}
+
+test "a query out of order can run again with other values" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        for (first, second) in [("a", "b"), ("c", "d"), ("a", "b")] {
+            assert words("SELECT $2, $1", [first.clone(), second.clone()])? == "$second $first"
+        }
+    }
+}
+
+test "a skipped number keeps its value, and a missing value or a blank numbered zero is an error" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        assert words("SELECT $1, $3", ["one", "two", "three"])? == "one three"
+        assert words("SELECT $01, $1, $2", ["one", "two"])? == "one one two"
+        for (statement, values) in [("SELECT $1, $3", ["one", "two"]), ("SELECT $0, $1", ["one", "two"])] {
+            let refused = try {
+                let _ = words(statement, values)?
+                false
+            } catch {
+                Error.Sql(_) => true,
+                other => fail other,
+            }
+            assert refused
+        }
+    }
+}
+
+test "more than nine placeholders keep their numbers" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        let values = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"]
+        assert words("SELECT $11, $10, $1, $2, $3, $4, $5, $6, $7, $8, $9", values)? == "k j a b c d e f g h i"
+    }
+}
+
+test "an update out of order changes the right row, alone and in a transaction" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.SystemStdio } {
+        let _ = exec("CREATE TABLE seats (room TEXT, player TEXT, state TEXT, at TEXT)", [])?
+        for room in ["R1", "R2"] {
+            let _ = exec("INSERT INTO seats (room, player, state, at) VALUES ($1, $2, 'open', '')", [sql.Val.Text(room.clone()), sql.Val.Text("ann")])?
+        }
+        let update = "UPDATE seats SET state = $1, at = $4 WHERE player = $2 AND room = $3"
+        let changed = exec(update, [sql.Val.Text("taken"), sql.Val.Text("ann"), sql.Val.Text("R2"), sql.Val.Text("noon")])?
+        assert changed == 1
+        assert words("SELECT state, at FROM seats WHERE room = $1", ["R2"])? == "taken noon"
+        assert words("SELECT state FROM seats WHERE room = $1", ["R1"])? == "open"
+        let in_tx = tx_write({ tx_id => tx_exec_id(tx_id, update, [sql.Val.Text("left"), sql.Val.Text("ann"), sql.Val.Text("R1"), sql.Val.Text("dusk")])? })?
+        assert in_tx == 1
+        assert words("SELECT state, at FROM seats WHERE room = $1", ["R1"])? == "left dusk"
+    }
+}
+
+test "only real placeholders are renumbered" {
+    for s in ["SELECT $1, $2, $1", "SELECT '$9', $1", "SELECT 'open $2", "SELECT 1", "SELECT a$5, $1", "-- $4\nSELECT $1", "SELECT 1 AS [$9], $1", ""] {
+        assert is_numbered_in_order(s)
+    }
+    for (written, sent) in [
+        ("SELECT $2, $1", "SELECT ?2, ?1"),
+        ("SELECT 'it''s $9', \"$8\", `$7`, $2, $1", "SELECT 'it''s $9', \"$8\", `$7`, ?2, ?1"),
+        ("SELECT $2 -- don't use $9\n, $1 /* nor '$8 */, $3", "SELECT ?2 -- don't use $9\n, ?1 /* nor '$8 */, ?3"),
+        ("SELECT a$5, $2, $1", "SELECT a$5, ?2, ?1"),
+        ("SELECT 1 AS [a'b], 2 AS [$8], $2, $1", "SELECT 1 AS [a'b], 2 AS [$8], ?2, ?1"),
+        ("SELECT 'é', $2, $1", "SELECT 'é', ?2, ?1"),
+    ] {
+        assert !is_numbered_in_order(written)
+        assert number_by_position(written) == sent
+    }
+}
