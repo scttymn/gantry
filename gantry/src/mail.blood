@@ -781,7 +781,7 @@ priv fn render_reader_fragment(snap: InboxSnapshot) -> str {
             }
             out.push_str("</nav>")
             if snap.show_html {
-                out.push_str("<iframe class=\"html-body\" title=\"HTML email preview\" sandbox=\"\" src=\"$su/html\"></iframe><p class=\"hint\">Remote images, links and active content are blocked in previews.</p>")
+                out.push_str("<iframe class=\"html-body\" title=\"HTML email preview\" sandbox=\"\" src=\"$su/html\"></iframe><p class=\"hint\">Previews show pictures linked from this app. Pasted-in pictures (data:) stay blank here, as they do in Gmail. Other sites’ pictures, links and active content are blocked.</p>")
             } else {
                 out.push_str("<pre class=\"body\">${esc_html(sel.message.text)}</pre>")
             }
@@ -1171,7 +1171,7 @@ pub fn handle_inbox_request(
             let safe_html = sanitize_email_html(sel.message.html)
             return http.Response.text(200u16, safe_html)
                 .with_content_type("text/html; charset=utf-8")
-                .with_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'; sandbox")
+                .with_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action 'none'; sandbox")
                 .with_header("Cache-Control", "no-store")
                 .with_header("Referrer-Policy", "no-referrer")
         }

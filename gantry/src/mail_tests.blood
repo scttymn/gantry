@@ -260,3 +260,26 @@ test "dev inbox requires development mode and a non-empty local host" {
         }
     }
 }
+
+test "the inbox preview shows pictures the app links to, and no pasted-in ones, like Gmail" {
+    provide { std.sys.Clock.Test, std.sys.Stdio.Null, sql.sqlite.Memory, Mailer.DbInbox, gantry.native.Live } {
+        Mailer.send(Message {
+            from: "noreply@example.com",
+            to: "alice@example.com",
+            subject: "Welcome",
+            text: "Hello Alice!",
+            html: "<img src=\"http://localhost/logo.png\">",
+        })?
+        let rt = gantry.web.Router.new()
+        rt.get("/dev/inbox/*path", 1u32)
+        let cache = gantry.web.PageCache.new()
+        let req = gantry.web.test_request("GET", "/dev/inbox/${inbox_messages()?[0].id}/html", [("Host", "localhost")])?
+        let resp = rt.dispatch(move req, "127.0.0.1", .None, mut cache) { _id, mut ctx =>
+            .Ok(handle_inbox_request(ctx, "/dev/inbox", true))
+        }
+        assert resp.status == 200u16
+        let policy = resp.header("Content-Security-Policy") ?? ""
+        assert policy.contains("img-src 'self';")
+        assert !policy.contains("data:")
+    }
+}
