@@ -130,52 +130,126 @@ pub fn stmt_id_for(s: str) -> u64 {
     std.hash.xxh64(std.bytes.of_str(s), 0u64) | 1u64
 }
 
-pub fn query_rows(s: str, params: [sql.Val]) -> sql.Rows needs { sql.Db } fails { Error } {
-    let out = try {
-        sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Query, s, params, stmt_id_for(s))?
+priv fn is_name_byte(c: u8) -> bool {
+    c == '_' || c == '$' || c >= 128 || std.text.is_ascii_alnum(c)
+}
+
+priv fn skip_quoted_or_comment(s: str, at: u64) -> u64 {
+    let c = s.byte(at)
+    let next = if at + 1 < s.len() { s.byte(at + 1) } else { 0 }
+    let i = at + 1
+    if c == '\'' || c == '"' || c == '`' {
+        while i < s.len() && s.byte(i) != c { i += 1 }
+        return i + 1
+    }
+    if c == '-' && next == '-' {
+        while i < s.len() && s.byte(i) != '\n' { i += 1 }
+        return i
+    }
+    if c == '/' && next == '*' {
+        i += 1
+        while i + 1 < s.len() && !(s.byte(i) == '*' && s.byte(i + 1) == '/') { i += 1 }
+        return i + 2
+    }
+    at
+}
+
+@derive(Copy)
+priv struct Placeholder {
+    at: u64
+    number: u64
+}
+
+priv fn next_placeholder(s: str, from: u64) -> Option<Placeholder> {
+    let i = from
+    while i < s.len() {
+        let past = skip_quoted_or_comment(s, i)
+        if past != i {
+            i = past
+            continue
+        }
+        if s.byte(i) != '$' || (i > 0 && is_name_byte(s.byte(i - 1))) {
+            i += 1
+            continue
+        }
+        let at = i
+        let number: u64 = 0
+        i += 1
+        while i < s.len() && i - at < 7 && s.byte(i) >= '0' && s.byte(i) <= '9' {
+            number = number * 10 + (s.byte(i) - '0').to_u64()
+            i += 1
+        }
+        if i > at + 1 && (i == s.len() || !is_name_byte(s.byte(i))) { return Option.Some(Placeholder { at, number }) }
+    }
+    Option.None
+}
+
+priv fn is_numbered_in_order(s: str) -> bool {
+    let highest: u64 = 0
+    let from: u64 = 0
+    while next_placeholder(s, from) is .Some(p) {
+        if p.number > highest + 1 { return false }
+        if p.number > highest { highest = p.number }
+        from = p.at + 1
+    }
+    true
+}
+
+priv fn number_by_position(s: str) -> str {
+    let out = ""
+    let copied: u64 = 0
+    while next_placeholder(s, copied) is .Some(p) {
+        out.push(s[copied..p.at])
+        out.push("?")
+        copied = p.at + 1
+    }
+    out.push(s[copied..s.len()])
+    out
+}
+
+priv fn run(scope: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val]) -> sql.BatchOut needs { sql.Db } fails { Error } {
+    if engine() == Engine.Sqlite && !is_numbered_in_order(s) {
+        return run_as_written(scope, kind, number_by_position(s), params)?
+    }
+    run_as_written(scope, kind, s, params)?
+}
+
+priv fn run_as_written(scope: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val]) -> sql.BatchOut needs { sql.Db } fails { Error } {
+    try {
+        sql.Db.run(scope, kind, s, params, stmt_id_for(s))?
     } catch {
         e => fail Error.Sql(e),
     }
+}
+
+priv fn rows_of(move out: sql.BatchOut) -> sql.Rows {
     match out {
         sql.BatchOut.Rows { rows } => rows,
         sql.BatchOut.Exec { .. } => sql.Rows { columns: [], items: [] },
     }
+}
+
+priv fn changes_of(move out: sql.BatchOut) -> i64 {
+    match out {
+        sql.BatchOut.Exec { changes } => changes,
+        sql.BatchOut.Rows { .. } => 0,
+    }
+}
+
+pub fn query_rows(s: str, params: [sql.Val]) -> sql.Rows needs { sql.Db } fails { Error } {
+    rows_of(run(sql.TxScope.Auto, sql.BatchKind.Query, s, params)?)
 }
 
 pub fn tx_query_rows(tx: sql.Tx, s: str, params: [sql.Val]) -> sql.Rows needs { sql.Db } fails { Error } {
-    let out = try {
-        sql.Db.run(sql.TxScope.In(tx.id()), sql.BatchKind.Query, s, params, stmt_id_for(s))?
-    } catch {
-        e => fail Error.Sql(e),
-    }
-    match out {
-        sql.BatchOut.Rows { rows } => rows,
-        sql.BatchOut.Exec { .. } => sql.Rows { columns: [], items: [] },
-    }
+    tx_query_rows_id(tx.id(), s, params)?
 }
 
 pub fn tx_exec(tx: sql.Tx, s: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { Error } {
-    let out = try {
-        sql.Db.run(sql.TxScope.In(tx.id()), sql.BatchKind.Exec, s, params, stmt_id_for(s))?
-    } catch {
-        e => fail Error.Sql(e),
-    }
-    match out {
-        sql.BatchOut.Exec { changes } => changes,
-        sql.BatchOut.Rows { .. } => 0,
-    }
+    tx_exec_id(tx.id(), s, params)?
 }
 
 pub fn exec(s: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { Error } {
-    let out = try {
-        sql.Db.run(sql.TxScope.Auto, sql.BatchKind.Exec, s, params, stmt_id_for(s))?
-    } catch {
-        e => fail Error.Sql(e),
-    }
-    match out {
-        sql.BatchOut.Exec { changes } => changes,
-        sql.BatchOut.Rows { .. } => 0,
-    }
+    changes_of(run(sql.TxScope.Auto, sql.BatchKind.Exec, s, params)?)
 }
 
 priv fn is_valid_ident(name: str) -> bool {
@@ -355,27 +429,11 @@ priv fn exec_section_in_tx_id(tx_id: u64, script: str) needs { sql.Db } fails { 
 }
 
 pub fn tx_query_rows_id(tx_id: u64, s: str, params: [sql.Val]) -> sql.Rows needs { sql.Db } fails { Error } {
-    let out = try {
-        sql.Db.run(sql.TxScope.In(tx_id), sql.BatchKind.Query, s, params, stmt_id_for(s))?
-    } catch {
-        e => fail Error.Sql(e),
-    }
-    match out {
-        sql.BatchOut.Rows { rows } => rows,
-        sql.BatchOut.Exec { .. } => sql.Rows { columns: [], items: [] },
-    }
+    rows_of(run(sql.TxScope.In(tx_id), sql.BatchKind.Query, s, params)?)
 }
 
 pub fn tx_exec_id(tx_id: u64, s: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { Error } {
-    let out = try {
-        sql.Db.run(sql.TxScope.In(tx_id), sql.BatchKind.Exec, s, params, stmt_id_for(s))?
-    } catch {
-        e => fail Error.Sql(e),
-    }
-    match out {
-        sql.BatchOut.Exec { changes } => changes,
-        sql.BatchOut.Rows { .. } => 0,
-    }
+    changes_of(run(sql.TxScope.In(tx_id), sql.BatchKind.Exec, s, params)?)
 }
 
 pub fn tx_write<T>(body: u64 -> T from { body } fails E) -> T needs { sql.Db, std.sys.Stdio } fails { Error, E } {
